@@ -291,7 +291,7 @@ class CodexAdapter(AgentAdapter):
                     await self._proc.call(
                         "initialize",
                         {
-                            "clientInfo": {"name": "studiolo-agent-node", "version": "0.9.14"},
+                            "clientInfo": {"name": "studiolo-agent-node", "version": "0.9.15"},
                             "capabilities": {"experimentalApi": True},
                         },
                         timeout=30.0,

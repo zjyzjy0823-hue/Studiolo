@@ -273,3 +273,19 @@
 | 日期 | 变更 |
 |---|---|
 | 2026-11-28 | 初版：基于 Codex 0.171.0 / OpenCode 1.19.6 实测 |
+
+---
+
+## 发布核对（v0.9.15）
+
+- [x] Codex / OpenCode 原生协议接入
+- [x] 审批、steer、fork、todo、context、MCP/skills/config/account/quota
+- [x] epoch pendingForms/approvals/todos 恢复
+- [x] 断流/500/HTML 200/初始化超时 chaos 回归
+- [x] 真实 Codex / OpenCode E2E（各 1 次审批）
+- [x] Python 全量 480 passed
+- [x] `npm run test:fleet` 74 passed
+- [x] `npm run build` 通过
+- [x] 版本号统一到 0.9.15
+- [x] 发布说明 `docs/release-v0.9.15.md`
+- [ ] 推送分支 / 合并 main / 发布 Release（待 JY 确认）

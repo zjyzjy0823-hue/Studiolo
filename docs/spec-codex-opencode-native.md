@@ -324,7 +324,7 @@ interface ProviderRuntime {
 
 ```json
 {
-  "clientInfo": {"name": "studiolo", "title": "Studiolo", "version": "0.9.14"},
+  "clientInfo": {"name": "studiolo", "title": "Studiolo", "version": "0.9.15"},
   "capabilities": {
     "experimentalApi": true,
     "optOutNotificationMethods": ["turn/diff/updated"],

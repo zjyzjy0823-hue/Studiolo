@@ -26,8 +26,7 @@
 | M4b | 政策开关 + chaos 回归 | `96e59a9` | 定向 21 passed；根 `.venv` 全量 457 passed | ✅ |
 | M4b2 | 指标/耗时/脱敏日志 | `5094993` | 定向 22 passed；根 `.venv` 全量 470 passed | ✅ |
 | M4c | epoch 表单/todo + 忙时 steer | `5302483` | `test:fleet` 74 passed；build 通过；全量 480 passed | ✅ |
-| M4d | 发布检查 | — | 待开工 | ⬜ |
-| M4d | 发布检查 | — | 待开工 | ⬜ |
+| M4d | 发布检查 | 待提交 | 版本 0.9.15；480 Python / 74 fleet / build / 真实 E2E | ✅ |
 
 ---
 
