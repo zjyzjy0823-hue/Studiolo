@@ -79,6 +79,12 @@ _CONFIG_SECRET_KEYS = frozenset({
     "api_key", "apikey", "token", "secret", "password", "credential", "authorization", "cookie",
 })
 _CONFIG_SECRET_FRAGMENTS = ("token", "secret", "password", "credential", "authorization", "cookie", "api_key", "apikey")
+_PROVIDER_READS = {
+    "provider.account.read": ("read_account", "ProviderAccountSnapshot", "account", "账号信息"),
+    "provider.usage.read": ("read_usage", "ProviderUsageSnapshot", "usage", "用量信息"),
+    "provider.auth.read": ("read_auth_status", "ProviderAuthSnapshot", "auth", "认证状态"),
+    "provider.service.status": ("service_status", "ProviderServiceSnapshot", "service", "服务状态"),
+}
 IDLE_TRANSCRIPT_INTERVAL_SECONDS = 2.0
 
 
@@ -1245,6 +1251,19 @@ class AgentNodeDaemon:
                     "provider": provider,
                     "config": _redact_config(config),
                 })
+            elif cmd in _PROVIDER_READS:
+                method, snapshot_type, field_name, label = _PROVIDER_READS[cmd]
+                read = getattr(adapter, method, None)
+                if read is None:
+                    raise ValueError(f"当前适配器不支持{label}")
+                try:
+                    result = read() if cmd == "provider.service.status" else await read()
+                except Exception:
+                    # Upstream error text may contain credentials.
+                    raise ValueError(f"上游读取{label}失败") from None
+                if result is None:
+                    raise ValueError(f"上游未返回{label}")
+                await send_back({"type": snapshot_type, "provider": provider, field_name: result})
             elif cmd == "rules.list":
                 sid = str(frame.get("sessionId") or "")
                 target_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))

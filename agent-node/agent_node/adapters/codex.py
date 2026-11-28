@@ -330,6 +330,53 @@ class CodexAdapter(AgentAdapter):
             self._quota_cache = (time.monotonic(), result)
             return result
 
+    async def _read_account_rpc(self, method: str) -> dict[str, Any] | None:
+        try:
+            proc = await self._ensure_proc()
+            result = await proc.call(method, {}, timeout=10)
+        except JsonRpcError as err:
+            if err.code != -32601:
+                raise
+            return None
+        except TimeoutError:
+            return None
+        return result if isinstance(result, dict) else None
+
+    async def read_account(self) -> dict[str, Any] | None:
+        result = await self._read_account_rpc("account/read")
+        account = result.get("account") if result is not None else None
+        if not isinstance(account, dict):
+            return None
+        snapshot = {key: account.get(key) for key in ("type", "email", "planType", "workspaceName")}
+        if any(value is not None and not isinstance(value, str) for value in snapshot.values()):
+            return None
+        return snapshot
+
+    async def read_usage(self) -> dict[str, Any] | None:
+        result = await self._read_account_rpc("account/usage/read")
+        if result is None or not isinstance(result.get("summary"), dict):
+            return None
+        fields = ("lifetimeTokens", "peakDailyTokens", "longestRunningTurnSec",
+                  "currentStreakDays", "longestStreakDays")
+        summary = {key: result["summary"][key] for key in fields if key in result["summary"]}
+        if any(value is not None and type(value) is not int for value in summary.values()):
+            return None
+
+        buckets = result.get("dailyUsageBuckets")
+        if buckets is None:
+            buckets = []
+        if not isinstance(buckets, list):
+            return None
+        daily = []
+        for bucket in buckets[-90:]:
+            if not isinstance(bucket, dict):
+                return None
+            date, tokens = bucket.get("startDate"), bucket.get("tokens")
+            if not isinstance(date, str) or type(tokens) is not int:
+                return None
+            daily.append({"date": date, "tokens": tokens})
+        return {"summary": summary, "daily": daily}
+
     async def list_models(self) -> list[dict[str, Any]]:
         proc = await self._ensure_proc()
         result = await proc.call("model/list", {"limit": 100})

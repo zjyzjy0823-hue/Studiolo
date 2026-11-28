@@ -320,6 +320,74 @@ class OpenCodeAdapter(AgentAdapter):
         options = {"transport": self._transport} if self._transport is not None else {}
         return httpx.AsyncClient(auth=self._auth, timeout=httpx.Timeout(180.0, connect=4.0), **options)
 
+    async def read_auth_status(self) -> dict[str, Any] | None:
+        directory = getattr(self, "_default_cwd", None) or (
+            self.allowed_roots[0] if self.allowed_roots else None
+        )
+        params = {"directory": str(directory)} if directory else None
+        v2_params = {"location[directory]": str(directory)} if directory else None
+
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            for candidate in ("/api", "") if prefix else ("",):
+                try:
+                    response = await c.get(
+                        f"{self.serve_url}{candidate}/provider",
+                        params=v2_params if candidate else params, timeout=6,
+                    )
+                    catalog = self._optional_json(response)
+                except httpx.HTTPError:
+                    continue
+                if not isinstance(catalog, dict):
+                    continue
+                rows = catalog.get("all", catalog.get("data") if candidate else None)
+                if isinstance(rows, list):
+                    break
+            else:
+                return None
+
+            try:
+                response = await c.get(
+                    f"{self.serve_url}{prefix}/provider/auth",
+                    params=v2_params if prefix else params, timeout=6,
+                )
+                if prefix and response.status_code == 404:
+                    response = await c.get(f"{self.serve_url}/provider/auth", params=params, timeout=6)
+                methods = self._optional_json(response)
+            except httpx.HTTPError:
+                methods = None
+
+        connected = catalog.get("connected")
+        default = catalog.get("default")
+        auth_methods = {}
+        if isinstance(methods, dict):
+            for provider_id, entries in methods.items():
+                if isinstance(entries, list):
+                    auth_methods[provider_id] = [
+                        {key: method[key] for key in ("type", "label", "name") if isinstance(method.get(key), str)}
+                        for method in entries if isinstance(method, dict)
+                    ]
+        return {
+            "providers": [row["id"] for row in rows if isinstance(row, dict)
+                          and isinstance(row.get("id"), str) and row["id"]],
+            "connected": [item for item in connected if isinstance(item, str)] if isinstance(connected, list) else [],
+            "default": {key: model for key, model in default.items() if isinstance(model, str)}
+            if isinstance(default, dict) else {},
+            "authMethods": auth_methods,
+        }
+
+    def service_status(self) -> dict[str, Any]:
+        proc = self._managed_proc
+        running = proc is not None and proc.returncode is None
+        url = urlsplit(self.serve_url)
+        return {
+            "serveUrl": url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl(),
+            "autoStart": bool(self.auto_start),
+            "managed": proc is not None,
+            "running": running,
+            "pid": proc.pid if running else None,
+        }
+
     async def read_subscription_quota(self) -> dict[str, Any]:
         async with self._quota_lock:
             if self._quota_cache and time.monotonic() - self._quota_cache[0] < 60:
