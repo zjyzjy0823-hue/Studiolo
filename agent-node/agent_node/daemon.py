@@ -2036,7 +2036,7 @@ class AgentNodeDaemon:
                 sid = str(frame.get("sessionId") or "")
                 text = str(frame.get("text") or "").strip()
                 steer_fn = getattr(adapter, "steer", None)
-                if provider != "hermes" or not text or steer_fn is None:
+                if not text or steer_fn is None:
                     await send_back({"type": "SteerRejected", "sessionId": sid,
                                      "code": "unsupported", "message": "当前 Agent 不支持插话"})
                     return

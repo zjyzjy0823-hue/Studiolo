@@ -2,11 +2,12 @@
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 from uuid import uuid4
@@ -38,6 +39,16 @@ from .codex_server_requests import (
 from .jsonrpc import JsonRpcError, StdioJsonRpcProcess, server_request_id
 
 logger = logging.getLogger(__name__)
+
+MIN_CODEX_VERSION = (0, 149, 0)
+
+
+def _parse_codex_version(text: str) -> tuple[int, int, int] | None:
+    match = re.match(r"\s*(?:codex-cli\s+)?([0-9]+)\.([0-9]+)\.([0-9]+)(?=$|[\s+-])", text)
+    if match is None:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
 
 
 @dataclass
@@ -239,23 +250,39 @@ class CodexAdapter(AgentAdapter):
             if await self._proc.start():
                 self._initialized = False
             if not self._initialized:
-                await self._proc.call(
-                    "initialize",
-                    {
-                        "clientInfo": {"name": "studiolo-agent-node", "version": "0.9.14"},
-                        "capabilities": {"experimentalApi": True},
-                    },
-                )
+                try:
+                    await self._proc.call(
+                        "initialize",
+                        {
+                            "clientInfo": {"name": "studiolo-agent-node", "version": "0.9.14"},
+                            "capabilities": {"experimentalApi": True},
+                        },
+                        timeout=30.0,
+                    )
+                except TimeoutError as err:
+                    try:
+                        await self._proc.stop()
+                    finally:
+                        self._proc = None
+                        self._initialized = False
+                    raise RuntimeError("Codex app-server initialize timed out") from err
+                except JsonRpcError as err:
+                    if "already initialized" not in err.message.lower():
+                        raise
                 await self._proc.notify("initialized")
                 self._initialized = True
             return self._proc
 
     async def probe(self) -> AdapterProbe:
-        return probe_cli_binary(
+        probe = probe_cli_binary(
             self.provider,
             self.command,
-            ("chat", "history", "approval", "worktree", "models", "read-only", "files", "diff", "checkpoints", "todos", "subscription-quota", "context-compact"),
+            ("chat", "history", "approval", "worktree", "models", "read-only", "files", "diff", "checkpoints", "todos", "subscription-quota", "context-compact", "steer"),
         )
+        version = _parse_codex_version(probe.version)
+        if version is not None and version < MIN_CODEX_VERSION:
+            return replace(probe, status="unavailable")
+        return probe
 
     async def read_subscription_quota(self) -> dict[str, Any]:
         async with self._quota_lock:
@@ -522,6 +549,18 @@ class CodexAdapter(AgentAdapter):
             transport_closed.cancel()
             turn.done.cancel()
             await asyncio.gather(transport_closed, return_exceptions=True)
+
+    async def steer(self, *, session_id: str, text: str) -> bool:
+        turn = self._turns.get(session_id)
+        if not turn or turn.done.done() or not turn.run_id:
+            return False
+        proc = await self._ensure_proc()
+        await proc.call("turn/steer", {
+            "threadId": session_id,
+            "expectedTurnId": turn.run_id,
+            "input": [{"type": "text", "text": text}],
+        })
+        return True
 
     async def cancel(self, *, session_id: str, run_id: str | None = None) -> None:
         if self._proc is None:
