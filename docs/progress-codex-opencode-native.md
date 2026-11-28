@@ -18,9 +18,10 @@
 | M2d | OpenCode 2.x 会话模型切换 + 变体校验 | `f370e19` | 定向 40 passed / 1 pre-existing；全量 307 passed / 1 pre-existing | ✅ |
 | M2e | OpenCode v2 断流 durable history 对账 | `f80a1c1` | 定向 27 passed / 1 pre-existing；全量 319 passed / 1 pre-existing | ✅ |
 | M3a | Codex MCP 只读状态 | `b1a85e3` | 根 `.venv` 全量 331 passed；`mcp` capability 已声明 | ✅ |
-| M3b | Codex/OpenCode fork/revert/checkpoint | — | 待开工 | ⬜ |
-| M3c | Skills/Config（两 provider） | — | 待开工 | ⬜ |
-| M3d | auth/额度面板/2.x service | — | 待开工 | ⬜ |
+| M3b | Codex/OpenCode 原生 fork 接口 | `f85702d` | 定向 36 passed；根 `.venv` 全量 352 passed | ✅ |
+| M3c | 前端切换原生 fork（失败回退上下文种子） | — | 待开工 | ⬜ |
+| M3d | Skills/Config（两 provider） | — | 待开工 | ⬜ |
+| M3e | auth/额度面板/2.x service | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
 ---
@@ -132,6 +133,17 @@
 | 降级 | ✅ | 方法不存在/超时/坏响应 → `[]` |
 | capability | ✅ | `probe()` 声明 `mcp`，前端会发起 `mcp.list` |
 | 写操作 | ⬜ | MCP 连接/断开/工具调用仍未接 |
+
+### M3b 落地（原生 fork 接口）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| Codex `thread/fork` | ✅ | 支持 `lastTurnId` / `name` / `excludeTurns` |
+| OpenCode 1.x fork | ✅ | `POST /session/{id}/fork`，可选 `messageID` |
+| OpenCode 2.x fork | ⬜ | 无直接端点，返回 `None` |
+| daemon `session.fork` | ✅ | 返回 `SessionForked`，登记 checkout |
+| 前端切换 | ⬜ | 仍走上下文种子 fork，下一步接 |
+| revert | ⬜ | 本阶段未做，语义复杂 |
 
 ### 契约与测试
 
