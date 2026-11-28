@@ -52,11 +52,17 @@ export function createSessionSync(opts: {
 
   async function readSnapshot(sessionKey: string): Promise<void> {
     const result = rpcResult(await opts.rpc('session.snapshot', { sessionKey }))
-    if (typeof result.epoch !== 'string' || !result.epoch || !result.snapshot) {
+    if (typeof result.epoch !== 'string' || !result.epoch ||
+      !result.snapshot || typeof result.snapshot !== 'object' || Array.isArray(result.snapshot)) {
       throw new Error('Invalid session snapshot response')
     }
     const lastSeq = readSeq(result.lastSeq, 0)
-    opts.apply(sessionKey, result.snapshot)
+    opts.apply(sessionKey, {
+      ...result.snapshot,
+      pendingForms: result.pendingForms ?? [],
+      pendingApprovals: result.pendingApprovals ?? [],
+      todos: result.todos ?? [],
+    })
     lastSeqBySession.set(sessionKey, { epoch: result.epoch, lastSeq })
   }
 

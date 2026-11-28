@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
@@ -364,6 +364,52 @@ def test_daemon_mock_approval_and_handoff_and_stdio_jsonrpc(tmp_path):
             await rpc.stop()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(("method", "steer_result", "event_type", "code", "message"), [
+    ("prompt.send", True, "SteerAccepted", "", "已转为插话"),
+    ("prompt.send", False, "SteerRejected", "not_redirected", "当前会话运行中，插话未被接受"),
+    ("prompt.send", RuntimeError("x" * 250), "SteerRejected", "failed", "x" * 200),
+    ("prompt.send", None, "Failed", "node_execution_error", "当前会话已有任务运行中"),
+    ("handoff.send", True, "Failed", "node_execution_error", "当前会话已有任务运行中"),
+])
+def test_busy_session_only_steers_prompts(tmp_path, monkeypatch, method, steer_result, event_type, code, message):
+    async def run():
+        config = NodeConfig("http://127.0.0.1:8000", "local-test", (tmp_path,),
+                            direct=DirectTransferConfig(enabled=False))
+        adapter = MockAdapter((tmp_path,))
+        steer = AsyncMock(side_effect=steer_result) if isinstance(steer_result, Exception) else AsyncMock(return_value=steer_result)
+        if steer_result is not None:
+            monkeypatch.setattr(adapter, "steer", steer, raising=False)
+        send_prompt = AsyncMock()
+        monkeypatch.setattr(adapter, "send_prompt", send_prompt)
+        checkpoint = Mock()
+        monkeypatch.setattr("agent_node.daemon.create_git_checkpoint", checkpoint)
+        daemon = AgentNodeDaemon(config, adapters={"mock": adapter}, staging_dir=tmp_path)
+        key = ("mock", "busy-session")
+        daemon._active_runs.add(key)
+        ws = AsyncMock()
+        command = {"type": method, "provider": "mock", "sessionId": key[1], "text": " Follow up ",
+                   "requestId": "request", "commandId": "command"}
+        await daemon.handle_command(ws, command)
+        ws.send.assert_awaited_once()
+        frame = json.loads(ws.send.await_args.args[0])
+        assert (frame["type"], frame["code"], frame["message"]) == (event_type, code, message)
+        assert frame["sessionId"] == key[1]
+        assert frame["requestId"] == "request"
+
+        if method == "prompt.send" and steer_result is not None:
+            await daemon.handle_command(ws, command)
+            assert json.loads(ws.send.await_args.args[0])["type"] == "DuplicateIgnored"
+            steer.assert_awaited_once_with(session_id=key[1], text=" Follow up ")
+        else:
+            steer.assert_not_awaited()
+        send_prompt.assert_not_awaited()
+        checkpoint.assert_not_called()
+        assert key in daemon._active_runs
+        assert key not in daemon._session_streams
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("case", ["first", "legacy", "empty", "unsupported", "error", "timeout", "older"])

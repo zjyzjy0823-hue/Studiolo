@@ -10,7 +10,12 @@ import { mapEpochSnapshotMessage } from '../src/services/epochSnapshot.ts'
 import { buildThreadRenderItems } from '../src/services/messageSegments.ts'
 import { createSessionSync, fetchOlder, readSyncMode } from '../src/services/sessionSync.ts'
 
-const snapshot = { messages: [{ role: 'assistant', text: '回答' }] }
+const snapshot = {
+  messages: [{ role: 'assistant', text: '回答' }],
+  pendingForms: [],
+  pendingApprovals: [],
+  todos: [],
+}
 const event = (seq, text = String(seq)) => ({ seq, text })
 const opened = (epoch = 'one', lastSeq = 2) => ({ epoch, lastSeq, snapshot })
 const page = (events, hasMore = false, epoch = 'one') => ({ epoch, events, hasMore })

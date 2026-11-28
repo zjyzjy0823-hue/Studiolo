@@ -3829,6 +3829,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           lastSeq?: number
           running?: boolean
           runId?: string
+          pendingForms?: FleetWsEvent[]
+          pendingApprovals?: FleetWsEvent[]
+          todos?: TodoItem[]
         }
         // The event-log cursor and live stream cursor count different frames.
         if (state.buffer.at(-1) !== tail || !Array.isArray(snapshot.messages) ||
@@ -3869,8 +3872,19 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...sess,
           requestId,
           messages,
+          todos: snapshot.todos,
           ...(historyCursor !== undefined ? { historyCursor } : {}),
         }, messages, cacheCursor)
+        const session = { nodeId: sess.nodeId, provider: sess.provider, sessionId: sess.sessionId }
+        if (Array.isArray(snapshot.pendingForms)) {
+          dismissSessionForms(sKey, new Set(snapshot.pendingForms.map(event => event.formId)
+            .filter((id): id is string => typeof id === 'string')))
+          for (const form of snapshot.pendingForms) applyWsEvent({ ...form, ...session })
+        }
+        if (Array.isArray(snapshot.pendingApprovals)) {
+          dismissSessionApprovals(sKey, new Set(snapshot.pendingApprovals.map(event => event.callId)))
+          for (const approval of snapshot.pendingApprovals) applyWsEvent({ ...approval, ...session })
+        }
         clearSubscribe(sKey)
         void flushOutbox()
       },

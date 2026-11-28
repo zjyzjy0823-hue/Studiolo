@@ -78,7 +78,8 @@ def test_node_snapshot_and_event_pages(make_node, provider):
             snapshot = await rpc(node, "session.snapshot", sessionId=session)
             assert snapshot == {"sessionId": session, "epoch": log.epoch, "source": "node",
                                 "lastSeq": events[-1]["seq"], "snapshot": asdict(fold(events)),
-                                "incomplete": False, "hasMoreBefore": False, "beforeCursor": None}
+                                "incomplete": False, "hasMoreBefore": False, "beforeCursor": None,
+                                "pendingForms": [], "pendingApprovals": [], "todos": []}
             args = {"sessionId": session, "epoch": log.epoch}
             page = await rpc(node, "session.events.since", **args, lastSeq=0)
             assert page == {**args, "source": "node", "events": events, "hasMore": False}
@@ -544,7 +545,8 @@ def test_gateway_without_ready_epoch_uses_node_side_log(make_node, wire_adapter)
                 snapshot = await rpc(node, "session.snapshot", sessionId=session)
                 assert snapshot == {"sessionId": session, "source": "node", "epoch": log.epoch,
                                     "lastSeq": events[-1]["seq"], "snapshot": asdict(fold(events)),
-                                    "incomplete": True, "hasMoreBefore": False, "beforeCursor": None}
+                                    "incomplete": True, "hasMoreBefore": False, "beforeCursor": None,
+                                    "pendingForms": [], "pendingApprovals": [], "todos": []}
                 old = await rpc(node, "session.events.since", sessionId=session, epoch="old-gateway", lastSeq=100)
                 assert old == {"sessionId": session, "source": "node", "epoch": log.epoch,
                                "events": [], "hasMore": False, "snapshotRequired": True}

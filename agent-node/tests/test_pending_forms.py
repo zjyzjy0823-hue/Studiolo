@@ -71,6 +71,57 @@ def test_pending_forms_replay_and_resolution_are_scoped(make_node):
     asyncio.run(run())
 
 
+def test_epoch_snapshot_scopes_pending_forms_and_approvals(make_node, monkeypatch):
+    monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", "1")
+
+    async def run():
+        node = make_node()
+        for provider, session_id in [("mock", "first"), ("mock", "second"), ("opencode", "first")]:
+            emit, _ = node._build_run_callbacks(AsyncMock(), provider=provider, options={})
+            await emit(form_request(session_id, f"{provider}/{session_id}"))
+            call_id = f"{provider}-{session_id}"
+            node._pending_approval_events[call_id] = {
+                "type": "PermissionRequest", "provider": provider, "sessionId": session_id, "callId": call_id,
+            }
+
+        frame = await command(node, "session.snapshot", "first", _rpcId="snapshot")
+        assert frame["type"] == "SessionReplayResult"
+        assert frame["_rpcId"] == "snapshot"
+        result = frame["result"]
+        assert result["pendingForms"] == [{**form_request("first", "mock/first"), "provider": "mock"}]
+        assert result["pendingApprovals"] == [node._pending_approval_events["mock-first"]]
+        assert result["todos"] == []
+        assert {"pendingForms", "pendingApprovals", "todos"}.isdisjoint(result["snapshot"])
+        events = (await command(node, "session.events.since", "first", _rpcId="events",
+                                epoch=result["epoch"], lastSeq=0))["result"]
+        assert {"pendingForms", "pendingApprovals", "todos"}.isdisjoint(events)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["available", "none", "error", "timeout"])
+def test_epoch_snapshot_reads_todos_with_fallback(make_node, monkeypatch, case):
+    monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", "1")
+    todos = [{"id": "1", "content": "Work", "status": "pending"}]
+
+    async def read_todo(*, session_id):
+        if case == "timeout":
+            await asyncio.Future()
+        if case == "error":
+            raise RuntimeError("todo read failed")
+        return todos if case == "available" else None
+
+    async def run():
+        node = make_node()
+        get_todo = AsyncMock(side_effect=read_todo)
+        monkeypatch.setattr(node.adapters["opencode"], "get_todo", get_todo, raising=False)
+        result = (await command(node, "session.snapshot", "todo-session", "opencode", _rpcId="snapshot"))["result"]
+        assert result["todos"] == (todos if case == "available" else [])
+        get_todo.assert_awaited_once_with(session_id="todo-session")
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reply_fails", [False, True])
 def test_form_reply_clears_pending(make_node, monkeypatch, reply_fails):
     async def run():

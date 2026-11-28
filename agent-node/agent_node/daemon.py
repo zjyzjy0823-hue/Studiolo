@@ -962,6 +962,15 @@ class AgentNodeDaemon:
             if sliced is None:
                 return {**result, "code": "invalid_cursor", "error": "Cursor not found"}
             windowed, has_more_before, next_cursor = sliced
+            adapter = self.adapters.get(provider)
+            get_todo = getattr(adapter, "get_todo", None)
+            todos = None
+            if get_todo is not None:
+                try:
+                    todos = await asyncio.wait_for(get_todo(session_id=session_id), timeout=3)
+                except Exception:
+                    _LOG.debug("Todo snapshot unavailable for provider=%s", provider)
+            key = (provider, session_id)
             return {
                 **result,
                 "epoch": log.epoch,
@@ -970,6 +979,11 @@ class AgentNodeDaemon:
                 "incomplete": provider == "hermes",
                 "hasMoreBefore": has_more_before,
                 "beforeCursor": next_cursor,
+                "pendingForms": [event for (p, s, _), event in self._pending_form_events.items()
+                                 if (p, s) == key],
+                "pendingApprovals": [event for event in self._pending_approval_events.values()
+                                     if (event["provider"], event["sessionId"]) == key],
+                "todos": todos or [],
             }
         if epoch not in (log.epoch, recorded_epoch):
             # Neither an unknown epoch nor a gateway cursor belongs to this node log.
@@ -1978,12 +1992,6 @@ class AgentNodeDaemon:
 
                 eff_req_id = str(req_id or uuid4().hex)
                 session_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))
-                before_tree = await asyncio.to_thread(
-                    create_git_checkpoint, session_dir, self.config.allowed_roots
-                )
-                prompt = PromptEvents(eff_req_id, text, atts) if self._session_event_log is not None else None
-                base_emit, on_approval = self._build_run_callbacks(ws, provider=provider, options=options)
-                turn_state: dict[str, Any] = {"runId": None, "checkpointed": False}
                 run_key = (provider, sid)
                 # 仅在认领 commandId 前拦截压缩态以返回专属提示。
                 if run_key in self._compacting_sessions:
@@ -1992,8 +2000,30 @@ class AgentNodeDaemon:
                     await send_back({"type": "DuplicateIgnored", "commandId": command_id})
                     return
                 if self._session_busy(run_key):
-                    raise ValueError("当前会话已有任务运行中")
+                    steer_fn = getattr(adapter, "steer", None) if cmd == "prompt.send" else None
+                    if steer_fn is None:
+                        raise ValueError("当前会话已有任务运行中")
+                    try:
+                        ok = await steer_fn(session_id=sid, text=text)
+                    except Exception as exc:
+                        await send_back({"type": "SteerRejected", "sessionId": sid,
+                                         "code": "failed", "message": str(exc)[:200]})
+                        return
+                    await send_back({"type": "SteerAccepted" if ok else "SteerRejected",
+                                     "sessionId": sid, "code": "" if ok else "not_redirected",
+                                     "message": "已转为插话" if ok else "当前会话运行中，插话未被接受"})
+                    return
                 self._active_runs.add(run_key)
+                try:
+                    before_tree = await asyncio.to_thread(
+                        create_git_checkpoint, session_dir, self.config.allowed_roots
+                    )
+                except BaseException:
+                    self._active_runs.discard(run_key)
+                    raise
+                prompt = PromptEvents(eff_req_id, text, atts) if self._session_event_log is not None else None
+                base_emit, on_approval = self._build_run_callbacks(ws, provider=provider, options=options)
+                turn_state: dict[str, Any] = {"runId": None, "checkpointed": False}
                 if provider == "hermes":
                     self._external_run_ids.pop(sid, None)
                 stream = self._session_streams.setdefault(run_key, SessionStream())
@@ -2089,7 +2119,7 @@ class AgentNodeDaemon:
                 except Exception as err:
                     # 运行中收到“新提示”：上游会以「当前会话已有任务运行中」拒绝。
                     # 这里降级为插话，保证用户点发送的每一条消息都能送达（老客户端也能用）。
-                    if "当前会话已有任务运行中" in str(err):
+                    if cmd == "prompt.send" and "当前会话已有任务运行中" in str(err):
                         steered = False
                         steer_text = merge_prompt_with_attachments(text, atts)
                         for name in ("steer", "steer_external"):

@@ -209,6 +209,83 @@ test('会话快照保留历史、去重压缩事件，并将快照分界线留�
   assert.equal(systemEventLabel(compact.systemEvents[0]), '上下文已压缩 · 保留最近 2 轮')
 })
 
+test('epoch 快照恢复待处理表单、审批和 todo，并清除本会话过期状态', async t => {
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { useFleetStore, sessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: key => ({ 'studiolo:access-token': 'test-token', 'studiolo.syncMode': 'epoch' })[key] ?? null,
+      removeItem() {},
+    },
+  })
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+  const pinia = createPinia()
+  t.after(() => disposePinia(pinia))
+  const fleet = useFleetStore(pinia)
+  const session = { nodeId: 'node', provider: 'opencode', sessionId: 'epoch-session' }
+  const key = sessionKey(session.nodeId, session.provider, session.sessionId)
+  fleet.sessionsByKey = { [key]: { ...session, title: '快照会话', cwd: '' } }
+  fleet.wsState = 'online'
+  const form = {
+    type: 'FormRequest', formId: 'epoch-form', title: '补充信息',
+    fields: [{ id: 'choice', type: 'text' }], runId: 'run',
+  }
+  const approval = { type: 'PermissionRequest', callId: 'epoch-approval', command: 'npm run build', runId: 'run' }
+  const todos = [{ id: 'snapshot', content: '快照任务', status: 'pending' }]
+  const liveTodos = [{ id: 'live', content: '实时任务', status: 'in_progress' }]
+  const history = {
+    lastSeq: 2, running: true, runId: 'run',
+    messages: [{ role: 'assistant', turnId: 'run', text: '需要确认' }],
+  }
+  let response = { epoch: 'epoch', lastSeq: 2, snapshot: history, pendingForms: [form], pendingApprovals: [approval], todos }
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    requests.push({ url, method, body: JSON.parse(body) })
+    return Response.json(response)
+  })
+  const reload = async () => {
+    assert.equal(fleet.subscribeSession(key), true)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const cards = field => fleet.messagesBySession[key].flatMap(message => message[field] ?? [])
+
+  await reload()
+  assert.equal(requests.length, 1)
+  assert.ok(requests[0].url.endsWith('/api/v1/fleet/nodes/node/session/snapshot'))
+  assert.equal(requests[0].method, 'POST')
+  assert.deepEqual(requests[0].body, { provider: session.provider, sessionId: session.sessionId })
+  assert.deepEqual(cards('forms').map(card => card.formId), [form.formId])
+  assert.equal(fleet.pendingFormsById[form.formId].status, 'pending')
+  assert.deepEqual(cards('approvals').map(card => card.callId), [approval.callId])
+  assert.equal(fleet.pendingApprovalsList[0].sessionId, session.sessionId)
+  assert.deepEqual(fleet.todosBySession[key], todos)
+
+  fleet.handleWsEvent({ ...session, type: 'TodoUpdated', items: liveTodos })
+  await reload()
+  assert.deepEqual(fleet.todosBySession[key], liveTodos)
+  assert.equal(cards('forms').length, 1)
+  assert.equal(cards('approvals').length, 1)
+
+  response = { ...response, snapshot: { ...history, running: false }, pendingForms: [], pendingApprovals: [], todos: [] }
+  await reload()
+  assert.equal(requests.length, 3)
+  assert.deepEqual(cards('forms'), [])
+  assert.deepEqual(cards('approvals'), [])
+  assert.equal(fleet.pendingFormsById[form.formId], undefined)
+  assert.deepEqual(fleet.pendingApprovalsList, [])
+  assert.deepEqual(fleet.todosBySession[key], [])
+})
+
 test('重连快照按会话恢复跟随意图', async t => {
   const server = await createServer({
     configFile: false,
