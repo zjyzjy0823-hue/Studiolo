@@ -9,21 +9,32 @@ const emit = defineEmits<{ signIn: []; action: [message: string] }>()
 const demo = import.meta.env.DEV && new URLSearchParams(location.search).get('subscription-quota-demo') === '1'
 const fleet = useFleetStore()
 const selectedIds = ref<Partial<Record<SubscriptionQuotaProvider, string>>>({})
-const providers = [{ id: 'codex', label: 'Codex' }, { id: 'opencode', label: 'OpenCode Go' }] as const
+const providers = [
+  { id: 'codex', label: 'Codex' }, { id: 'opencode', label: 'OpenCode Go' }, { id: 'antigravity', label: 'Antigravity' },
+] as const
 const clock = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const percent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
 
 function demoQuota(provider: SubscriptionQuotaProvider): SubscriptionQuota {
   const now = Math.floor(Date.now() / 1000)
-  const windows: SubscriptionQuotaWindow[] = provider === 'codex' ? [
-    { group: 'Codex', kind: 'primary', remainingPercent: 72, windowMinutes: 300, resetsAt: now + 7200 },
-    { group: 'Codex', kind: 'secondary', remainingPercent: 41, windowMinutes: 10080, resetsAt: now + 259200 },
-  ] : [
-    { group: 'OpenCode Go', kind: 'primary', remainingPercent: 84, windowMinutes: 300, resetsAt: now + 10800 },
-    { group: 'OpenCode Go', kind: 'secondary', remainingPercent: 63, windowMinutes: 10080, resetsAt: now + 259200 },
-    { group: 'OpenCode Go', kind: 'monthly', remainingPercent: 46, windowMinutes: null, resetsAt: now + 950400 },
-  ]
-  return { status: 'ready', checkedAt: now, windows }
+  const windows: Record<SubscriptionQuotaProvider, SubscriptionQuotaWindow[]> = {
+    codex: [
+      { group: 'Codex', kind: 'primary', remainingPercent: 72, windowMinutes: 300, resetsAt: now + 7200 },
+      { group: 'Codex', kind: 'secondary', remainingPercent: 41, windowMinutes: 10080, resetsAt: now + 259200 },
+    ],
+    opencode: [
+      { group: 'OpenCode Go', kind: 'primary', remainingPercent: 84, windowMinutes: 300, resetsAt: now + 10800 },
+      { group: 'OpenCode Go', kind: 'secondary', remainingPercent: 63, windowMinutes: 10080, resetsAt: now + 259200 },
+      { group: 'OpenCode Go', kind: 'monthly', remainingPercent: 46, windowMinutes: null, resetsAt: now + 950400 },
+    ],
+    antigravity: [
+      { group: 'Gemini Models', kind: 'primary', remainingPercent: 98.6, windowMinutes: 300, resetsAt: now + 7200 },
+      { group: 'Gemini Models', kind: 'secondary', remainingPercent: 83.8, windowMinutes: 10080, resetsAt: now + 259200 },
+      { group: 'Claude and GPT models', kind: 'primary', remainingPercent: 100, windowMinutes: 300, resetsAt: null },
+      { group: 'Claude and GPT models', kind: 'secondary', remainingPercent: 48.8, windowMinutes: 10080, resetsAt: now + 259200 },
+    ],
+  }
+  return { status: 'ready', checkedAt: now, windows: windows[provider] }
 }
 
 const rows = computed(() => providers.map(provider => {
@@ -52,8 +63,13 @@ function status(row: (typeof rows.value)[number]) {
   if (demo) return '示例数据'
   if (row.busy) return '正在读取额度…'
   if (fleet.coreSignInUrl) return '登录 Core Fleet 后可读取'
-  if (!row.node) return `连接启用 ${row.id === 'opencode' ? 'OpenCode' : 'Codex'} 的 Agent Node 后可读取`
+  if (!row.node) return `连接启用 ${row.id === 'opencode' ? 'OpenCode' : row.label} 的 Agent Node 后可读取`
   if (row.node.status !== 'online' || row.quota?.status === 'offline') return '节点离线'
+  if (row.id === 'antigravity') {
+    if (row.quota?.status === 'no_data') return 'Antigravity 未返回额度'
+    if (row.quota?.status === 'unavailable') return '读取失败，请检查 agy 或地区限制'
+    if (row.quota?.status === 'unsupported') return '当前 Agent Node 版本暂不支持'
+  }
   if (row.quota?.status === 'no_data') return row.id === 'opencode'
     ? '未返回 Go 额度，请检查节点的 Console 登录或 Go API Key'
     : 'Codex 未返回订阅额度'
@@ -86,7 +102,7 @@ function windowLabel(window: SubscriptionQuotaWindow) {
           <option v-for="item in row.nodes" :key="item.id" :value="item.id">{{ item.name }}</option>
         </select>
         <button v-if="row.id === 'codex' && fleet.coreSignInUrl && !demo" class="btn btn-sm btn-subtle quota-action" type="button" @click="emit('signIn')">登录 Core Fleet</button>
-        <button v-if="row.canRead && row.node" class="btn btn-sm btn-subtle quota-action" type="button" :disabled="row.busy" @click="fleet.refreshSubscriptionQuota(row.node.id, row.id)">
+        <button v-if="row.canRead && row.node" class="btn btn-sm btn-subtle quota-action" type="button" :disabled="row.busy" @click="fleet.refreshSubscriptionQuota(row.node.id, row.id, true)">
           <RefreshCw :size="13" aria-hidden="true" /> {{ row.quota?.status === 'unavailable' ? '重试' : '刷新额度' }}
         </button>
         <ExternalLink v-if="row.id === 'opencode'" class="btn btn-sm btn-subtle quota-action" href="https://opencode.ai/console" @action="emit('action', $event)">

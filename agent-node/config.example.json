@@ -22,7 +22,18 @@
     "codex": { "enabled": true, "command": "codex" },
     "opencode": { "enabled": true, "serveUrl": "http://127.0.0.1:4096" },
     "hermes": { "enabled": true, "command": "hermes", "mode": "acp" },
-    "antigravity": { "enabled": true, "command": "agy" },
+    "antigravity": {
+      "enabled": true,
+      "command": "agy",
+      "args": [],
+      "geminiDir": "",
+      "appDataDir": "",
+      "clientInfo": { "name": "studiolo", "version": "0.9.14" },
+      "dangerouslySkipPermissions": false,
+      "minVersion": "1.5.1",
+      "quotaCommand": "",
+      "env": {}
+    },
     "dsh": { "enabled": true, "command": "dsh" },
     "openclaw": { "enabled": false, "gatewayUrl": "ws://127.0.0.1:18789" },
     "mock": { "enabled": false }

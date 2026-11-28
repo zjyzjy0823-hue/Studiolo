@@ -43,8 +43,20 @@ def build_adapter_registry(config: NodeConfig) -> dict[str, AgentAdapter]:
             )
         else:
             registry["hermes"] = HermesAdapter(roots, **common, mode=str(hm.get("mode") or "acp"))
-    if p.get("antigravity", {}).get("enabled", True):
-        registry["antigravity"] = AntigravityAdapter(roots, command=str(p.get("antigravity", {}).get("command") or "agy"))
+    agy = p.get("antigravity", {})
+    if agy.get("enabled", True):
+        registry["antigravity"] = AntigravityAdapter(
+            roots,
+            command=str(agy.get("command") or "agy"),
+            args=agy.get("args") or (),
+            geminiDir=agy.get("geminiDir") or "",
+            appDataDir=agy.get("appDataDir") or "",
+            clientInfo=agy.get("clientInfo"),
+            dangerouslySkipPermissions=agy.get("dangerouslySkipPermissions") is True,
+            minVersion=agy.get("minVersion") or "1.5.1",
+            quotaCommand=str(agy.get("quotaCommand") or ""),
+            env=agy.get("env"),
+        )
     if p.get("dsh", {}).get("enabled", True):
         registry["dsh"] = DshAdapter(roots, command=str(p.get("dsh", {}).get("command") or "dsh"))
     if p.get("openclaw", {}).get("enabled", False):

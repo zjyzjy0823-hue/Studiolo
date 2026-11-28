@@ -28,7 +28,7 @@ export interface FleetUsageDay {
   other: number
 }
 
-export type SubscriptionQuotaProvider = 'codex' | 'opencode'
+export type SubscriptionQuotaProvider = 'codex' | 'opencode' | 'antigravity'
 
 export interface SubscriptionQuotaWindow {
   group: string

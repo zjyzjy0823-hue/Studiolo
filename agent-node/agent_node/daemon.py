@@ -1155,7 +1155,11 @@ class AgentNodeDaemon:
             rpc_id = frame.get("_rpcId")
             if not isinstance(rpc_id, str) or not rpc_id:
                 return
-            result = await adapter.read_subscription_quota() if adapter is not None else {"status": "unsupported"}
+            refresh = getattr(adapter, "refresh_subscription_quota", None) if frame.get("refresh") is True else None
+            if refresh is not None:
+                result = await refresh()
+            else:
+                result = await adapter.read_subscription_quota() if adapter is not None else {"status": "unsupported"}
             await send_back({"type": "SubscriptionQuotaResult", "_rpcId": rpc_id, **result})
             return
 

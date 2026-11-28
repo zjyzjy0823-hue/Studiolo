@@ -4,10 +4,12 @@ import asyncio
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -19,6 +21,7 @@ from .acp_support import (
     normalize_tool_update,
     normalize_usage,
     parse_model_state,
+    parse_quota_payload,
     permission_option_id,
     split_tier,
     update_steps_items,
@@ -39,7 +42,10 @@ from .base import (
 from .jsonrpc import JsonRpcError, JsonRpcServerError, StdioJsonRpcProcess, server_request_id
 
 
-_CAPABILITIES = ("chat", "history", "approval", "worktree", "models", "session-model", "session-effort", "context-usage")
+_CAPABILITIES = (
+    "chat", "history", "approval", "worktree", "models", "session-model", "session-effort",
+    "context-usage", "subscription-quota",
+)
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
 
 
@@ -197,10 +203,12 @@ class AntigravityAdapter(AgentAdapter):
         clientInfo: dict[str, Any] | None = None,
         dangerouslySkipPermissions: bool = False,
         minVersion: str = "1.5.1",
+        quotaCommand: str = "",
         env: dict[str, str] | None = None,
     ) -> None:
         self.allowed_roots = allowed_roots
         self.command = command or "agy"
+        self._quota_command = quotaCommand or self.command
         self._acp_args = ["acp", *args]
         if geminiDir:
             self._acp_args.extend(("--gemini-dir", geminiDir))
@@ -214,6 +222,8 @@ class AntigravityAdapter(AgentAdapter):
         self._proc: StdioJsonRpcProcess | None = None
         self._process_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
+        self._quota_lock = asyncio.Lock()
+        self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._session_capabilities: set[str] = set()
         self._sessions: dict[str, _Session] = {}
         self._loaded_sessions: set[str] = set()
@@ -254,6 +264,38 @@ class AntigravityAdapter(AgentAdapter):
             except (OSError, subprocess.TimeoutExpired):
                 pass
         return AdapterProbe(self.provider, version, status, _CAPABILITIES)
+
+    async def read_subscription_quota(self, *, refresh: bool = False) -> dict[str, Any]:
+        async with self._quota_lock:
+            if refresh:
+                self._quota_cache = None
+            if self._quota_cache and time.monotonic() - self._quota_cache[0] < 60:
+                return self._quota_cache[1]
+
+            result = {"status": "unavailable", "checkedAt": None, "windows": []}
+            try:
+                completed = await asyncio.to_thread(
+                    subprocess.run, [self._quota_command, "-p=/quota", "--output-format", "json"],
+                    env=self._child_env(), capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+                pass
+            else:
+                if completed.returncode == 0:
+                    for line in reversed(completed.stdout.splitlines()):
+                        try:
+                            payload = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue
+                        if isinstance(payload, dict):
+                            result = {**parse_quota_payload(payload), "checkedAt": int(time.time())}
+                        break
+            self._quota_cache = (time.monotonic(), result)
+            return result
+
+    async def refresh_subscription_quota(self) -> dict[str, Any]:
+        return await self.read_subscription_quota(refresh=True)
 
     async def _stop_acp(self) -> None:
         proc, self._proc = self._proc, None

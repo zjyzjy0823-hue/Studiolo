@@ -125,15 +125,18 @@ def test_subscription_quota_is_read_only_and_scoped_to_the_owner(client, users):
     path = f"/api/v1/fleet/nodes/{node['node']['id']}/subscription-quota"
     assert client.post(path, headers=owner).json()["status"] == "offline"
     assert client.post(path, headers=other_workspace).status_code == 404
-    assert client.post(path + "?provider=antigravity", headers=owner).status_code == 422
+    assert client.post(path + "?provider=antigravity", headers=owner).json()["status"] == "offline"
+    assert client.post(path + "?provider=hermes", headers=owner).status_code == 422
 
     window = {"group": "Codex", "kind": "primary", "remainingPercent": 63, "windowMinutes": 300, "resetsAt": 1795000000}
     with client.websocket_connect("/ws/fleet/node") as node_ws:
         node_ws.send_json({"type": "auth", "token": node["nodeToken"], "hello": {"adapters": [
             {"provider": "codex", "status": "ready", "capabilities": ["subscription-quota"]},
             {"provider": "opencode", "status": "unavailable", "capabilities": ["subscription-quota"]},
+            {"provider": "antigravity", "status": "ready", "capabilities": []},
         ]}})
         assert node_ws.receive_json()["type"] == "NodeReady"
+        assert client.post(path + "?provider=antigravity", headers=owner).json()["status"] == "unsupported"
         with ThreadPoolExecutor(max_workers=1) as pool:
             response = pool.submit(client.post, path, headers=owner)
             request = node_ws.receive_json()
@@ -148,6 +151,19 @@ def test_subscription_quota_is_read_only_and_scoped_to_the_owner(client, users):
             monthly = {"group": "OpenCode Go", "kind": "monthly", "remainingPercent": 46, "windowMinutes": None, "resetsAt": 1795000000}
             node_ws.send_json({"type": "SubscriptionQuotaResult", "_rpcId": request["_rpcId"], "status": "ready", "windows": [monthly]})
             assert response.result(timeout=5).json() == {"status": "ready", "checkedAt": None, "windows": [monthly]}
+
+    with client.websocket_connect("/ws/fleet/node") as node_ws:
+        node_ws.send_json({"type": "auth", "token": node["nodeToken"], "hello": {"adapters": [
+            {"provider": "antigravity", "status": "unavailable", "capabilities": ["subscription-quota"]},
+        ]}})
+        assert node_ws.receive_json()["type"] == "NodeReady"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(client.post, path + "?provider=antigravity&refresh=true", headers=owner)
+            request = node_ws.receive_json()
+            assert request["type"] == "subscription.quota.read" and request["provider"] == "antigravity"
+            assert request["refresh"] is True
+            node_ws.send_json({"type": "SubscriptionQuotaResult", "_rpcId": request["_rpcId"], "status": "unavailable"})
+            assert response.result(timeout=5).json() == {"status": "unavailable", "checkedAt": None, "windows": []}
 
 
 def test_encrypted_chunked_blob_transfer_and_range(client, users, tmp_path, monkeypatch):

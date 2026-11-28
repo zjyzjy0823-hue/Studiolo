@@ -79,6 +79,7 @@ def test_probe_only_runs_version_and_help(fake_agy, version, help_text, status):
             assert probe.version == f"Antigravity CLI {version}"
             assert set(probe.capabilities) == {
                 "chat", "history", "approval", "worktree", "models", "session-model", "session-effort", "context-usage",
+                "subscription-quota",
             }
 
     asyncio.run(run())

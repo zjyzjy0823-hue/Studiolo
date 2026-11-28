@@ -202,8 +202,9 @@ def usage_daily(
 
 @router.post("/nodes/{node_id}/subscription-quota", response_model=SubscriptionQuota)
 async def read_subscription_quota(
-    node_id: str, provider: Literal["codex", "opencode"] = "codex",
+    node_id: str, provider: Literal["codex", "opencode", "antigravity"] = "codex",
     user: User = Depends(current_user), db: Session = Depends(get_db),
+    refresh: bool = False,
 ):
     workspace = get_personal_workspace(db, user)
     node = _owned_node(db, workspace.id, node_id)
@@ -212,12 +213,15 @@ async def read_subscription_quota(
         return SubscriptionQuota(status="offline")
     if not any(
         adapter.get("provider") == provider and "subscription-quota" in adapter.get("capabilities", [])
-        and (provider == "opencode" or adapter.get("status") == "ready")
+        and (provider != "codex" or adapter.get("status") == "ready")
         for adapter in connected.adapters
     ):
         return SubscriptionQuota(status="unsupported")
+    command: dict[str, Any] = {"type": "subscription.quota.read", "provider": provider}
+    if provider == "antigravity" and refresh:
+        command["refresh"] = True
     result = await fleet_hub.call_node_rpc(
-        workspace.id, node.id, {"type": "subscription.quota.read", "provider": provider}, timeout=10,
+        workspace.id, node.id, command, timeout=20 if provider == "antigravity" else 10,
     )
     if result.get("code") in ("node_offline", "node_disconnected"):
         return SubscriptionQuota(status="offline")

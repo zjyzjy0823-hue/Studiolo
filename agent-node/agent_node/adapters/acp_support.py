@@ -1,6 +1,8 @@
 """Pure normalizers for Antigravity ACP payloads."""
 
+from datetime import datetime
 import json
+import math
 import re
 from typing import Any
 
@@ -15,6 +17,55 @@ _TOOL_STATUS = {
     "failed": "error",
     "error": "error",
 }
+_QUOTA_WINDOWS = {"5h": ("primary", 300), "weekly": ("secondary", 10080), "monthly": ("monthly", None)}
+
+
+def _quota_reset_epoch(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value)
+        if instant.tzinfo is not None:
+            epoch = int(instant.timestamp())
+            if 0 < epoch <= 253402300799:
+                return epoch
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def parse_quota_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize the print-mode quota response without stamping a read time."""
+    windows: list[dict[str, Any]] = []
+    if payload.get("status") != "SUCCESS":
+        return {"status": "no_data", "windows": windows}
+
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    for group in groups if isinstance(groups, list) else ():
+        if not isinstance(group, dict):
+            continue
+        name, buckets = group.get("name"), group.get("buckets")
+        if not isinstance(name, str) or not name.strip() or len(name) > 100 or not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            window, fraction = bucket.get("window"), bucket.get("remaining_fraction")
+            if not isinstance(window, str) or window not in _QUOTA_WINDOWS:
+                continue
+            if type(fraction) not in (int, float) or (isinstance(fraction, float) and not math.isfinite(fraction)):
+                continue
+            kind, minutes = _QUOTA_WINDOWS[window]
+            windows.append({
+                "group": name, "kind": kind, "windowMinutes": minutes,
+                "remainingPercent": round(max(0.0, min(1.0, fraction)) * 100, 1),
+                "resetsAt": _quota_reset_epoch(bucket.get("reset_time")),
+            })
+            if len(windows) == 16:
+                return {"status": "ready", "windows": windows}
+    return {"status": "ready" if windows else "no_data", "windows": windows}
 
 
 def parse_version(value: str) -> tuple[int, ...]:

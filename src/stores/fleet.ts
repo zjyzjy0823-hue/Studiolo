@@ -305,14 +305,16 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     return fleetRoute.value === route ? report : null
   }
 
-  async function refreshSubscriptionQuota(nodeId: string, provider: SubscriptionQuotaProvider = 'codex') {
+  async function refreshSubscriptionQuota(nodeId: string, provider: SubscriptionQuotaProvider = 'codex', refresh = false) {
     const route = fleetRoute.value
     const key = `${provider}:${nodeId}`
     if (!route || subscriptionQuotaLoading.value[key]) return
     subscriptionQuotaLoading.value[key] = true
     try {
+      const query = new URLSearchParams({ provider })
+      if (refresh && provider === 'antigravity') query.set('refresh', 'true')
       const quota = await apiRequest<SubscriptionQuota>(
-        `/api/v1/fleet/nodes/${encodeURIComponent(nodeId)}/subscription-quota?provider=${provider}`, { method: 'POST' }, route.token, route.origin,
+        `/api/v1/fleet/nodes/${encodeURIComponent(nodeId)}/subscription-quota?${query}`, { method: 'POST' }, route.token, route.origin,
       )
       if (fleetRoute.value === route) subscriptionQuotas.value[key] = quota
     } catch (error) {
