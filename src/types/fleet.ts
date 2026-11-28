@@ -538,6 +538,7 @@ export interface FleetWsEvent {
   subagentSessionId?: string
   media?: MessageMediaItem[]
   items?: TodoItem[]
+  todos?: TodoItem[]
   files?: string[] | DiffFileEntry[]
   summary?: DiffSummary
   isGitRepo?: boolean

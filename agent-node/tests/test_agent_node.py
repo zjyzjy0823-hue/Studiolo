@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import AsyncMock
 
 from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
@@ -363,6 +364,51 @@ def test_daemon_mock_approval_and_handoff_and_stdio_jsonrpc(tmp_path):
             await rpc.stop()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("case", ["first", "legacy", "empty", "unsupported", "error", "timeout", "older"])
+def test_session_history_includes_todos_only_when_available_on_first_page(tmp_path, case):
+    sid = "todo-history"
+    messages = [{"id": "first", "role": "user", "text": "Work"},
+                {"id": "last", "role": "assistant", "text": "Started"}]
+    todos = [{"id": "1", "content": "Work", "status": "pending"}]
+    todo_calls = []
+
+    class TodoAdapter(MockAdapter):
+        async def get_todo(self, *, session_id):
+            todo_calls.append(session_id)
+            if case == "timeout":
+                await asyncio.Future()
+            if case == "error":
+                raise RuntimeError("todo read failed")
+            if case == "unsupported":
+                return None
+            return [] if case == "empty" else todos
+
+    async def run():
+        config = NodeConfig("http://127.0.0.1:8000", "local-test", (tmp_path,),
+                            direct=DirectTransferConfig(enabled=False))
+        adapter = TodoAdapter((tmp_path,))
+        adapter._histories[sid] = messages
+        daemon = AgentNodeDaemon(config, adapters={"mock": adapter}, staging_dir=tmp_path / "stage")
+        ws = AsyncMock()
+        await daemon.handle_command(ws, {
+            "type": "session.history", "provider": "mock", "sessionId": sid, "requestId": "history",
+            "pagination": case != "legacy",
+            **({"beforeCursor": "id:last"} if case == "older" else {}),
+        })
+        ws.send.assert_awaited_once()
+        return json.loads(ws.send.await_args.args[0])
+
+    frame = asyncio.run(run())
+    assert frame["type"] == "SessionHistory"
+    assert frame["requestId"] == "history"
+    assert [message["id"] for message in frame["messages"]] == (["first"] if case == "older" else ["first", "last"])
+    assert todo_calls == ([] if case == "older" else [sid])
+    if case in ("first", "legacy", "empty"):
+        assert frame["todos"] == ([] if case == "empty" else todos)
+    else:
+        assert "todos" not in frame
 
 
 def test_workspace_files_diff_checkpoints_and_session_lifecycle(tmp_path):

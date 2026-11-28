@@ -373,12 +373,12 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     else delete globalThis.localStorage
   })
 
-  function fixture(t) {
+  function fixture(t, provider = 'codex') {
     t.mock.timers.enable({ apis: ['setTimeout'] })
     const pinia = createPinia()
     const fleet = useFleetStore(pinia)
     t.after(() => { fleet.disconnectSocket(); disposePinia(pinia) })
-    const session = { nodeId: 'node', provider: 'codex', sessionId: 'resync' }
+    const session = { nodeId: 'node', provider, sessionId: 'resync' }
     const key = sessionKey(session.nodeId, session.provider, session.sessionId)
     const receive = frame => fleet.handleWsEvent({ ...session, ...frame })
     fleet.sessionsByKey = { [key]: { ...session, title: '测试续传', cwd: '' } }
@@ -642,6 +642,52 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     assert.equal(f.fleet.requestOlderHistory(f.key), true)
     f.history([{ id: 'older', role: 'user', text: 'older' }], { beforeCursor: 'older-cursor' })
     assert.deepEqual(f.fleet.messagesBySession[f.key].map(row => row.id), ['older', 'new'])
+    f.clean()
+  })
+
+  await t.test('OpenCode 首屏恢复并清空 todo，旧请求、分页和运行中保留现有 todo', t => {
+    const f = fixture(t, 'opencode')
+    const saved = [{ id: 'saved', content: 'Saved todo', status: 'pending' }]
+    const live = [{ id: 'live', content: 'Live todo', status: 'in_progress' }]
+
+    const firstRequest = f.fleet.loadSessionHistory(f.key, true)
+    f.history([], { todos: saved, historyCursor: 'older-cursor' })
+    assert.deepEqual(f.fleet.todosBySession[f.key], saved)
+
+    assert.equal(f.fleet.requestOlderHistory(f.key), true)
+    f.history([{ id: 'older', role: 'user', text: 'older' }], { beforeCursor: 'older-cursor', todos: [] })
+    assert.deepEqual(f.fleet.todosBySession[f.key], saved)
+
+    const latestRequest = f.fleet.loadSessionHistory(f.key, true)
+    f.history([], { requestId: firstRequest, todos: [] })
+    assert.equal(f.fleet.pendingHistoryPages[f.key], latestRequest)
+    assert.deepEqual(f.fleet.todosBySession[f.key], saved)
+
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.receive(f.event(2, { type: 'TodoUpdated', items: live }))
+    assert.equal(f.fleet.runningBySession[f.key], 'run')
+    f.history([], { todos: saved })
+    assert.deepEqual(f.fleet.todosBySession[f.key], live)
+
+    f.receive(f.event(3, { type: 'Completed' }))
+    f.fleet.loadSessionHistory(f.key, true)
+    f.history([], { todos: [] })
+    assert.deepEqual(f.fleet.todosBySession[f.key], [])
+    f.clean()
+  })
+
+  await t.test('OpenCode 运行中可恢复未加载的 todo，并保留实时清空结果', t => {
+    const f = fixture(t, 'opencode')
+    const saved = [{ id: 'saved', content: 'Saved todo', status: 'pending' }]
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.fleet.loadSessionHistory(f.key, true)
+    f.history([], { todos: saved })
+    assert.deepEqual(f.fleet.todosBySession[f.key], saved)
+
+    f.receive(f.event(2, { type: 'TodoUpdated', items: [] }))
+    f.fleet.loadSessionHistory(f.key, true)
+    f.history([], { todos: saved })
+    assert.deepEqual(f.fleet.todosBySession[f.key], [])
     f.clean()
   })
 

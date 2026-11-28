@@ -2402,6 +2402,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         } else loadSessionHistory(k, true)
         return
       }
+      if (!frame.beforeCursor && Array.isArray(frame.todos) &&
+        (!runningBySession.value[k] || todosBySession.value[k] === undefined)) {
+        todosBySession.value = { ...todosBySession.value, [k]: frame.todos }
+      }
       if (frame.historyCursor !== undefined) historyCursorBySession.value[k] = frame.historyCursor
       if (frame.messages.length) {
         const hasDetails = frame.messages.some(row => row.thought || row.toolCalls?.length || row.parts?.some(part => part.type !== 'text'))

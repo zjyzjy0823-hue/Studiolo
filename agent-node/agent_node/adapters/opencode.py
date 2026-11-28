@@ -675,6 +675,48 @@ class OpenCodeAdapter(AgentAdapter):
             sid = str(data.get("id") or sid_seed)
             return {"sessionId": sid, "provider": self.provider, "cwd": str(eff_cwd), "worktreePath": wt_path, "title": data.get("title") or sid}
 
+    async def get_todo(self, *, session_id: str) -> list[dict[str, Any]] | None:
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            directory = await self._session_directory(c, prefix, session_id)
+            path = f"/session/{session_id}/todo"
+            prefixes = (prefix, "") if prefix == "/api" else ("",)
+            for candidate in prefixes:
+                params = None if candidate else {"directory": str(directory)}
+                res = await c.get(f"{self.serve_url}{candidate}{path}", params=params)
+                payload = self._optional_json(res)
+                rows = payload.get("data") if isinstance(payload, dict) else payload
+                if isinstance(rows, list):
+                    break
+            else:
+                return None
+
+        statuses = {
+            "in_progress": "in_progress", "in-progress": "in_progress", "running": "in_progress",
+            "done": "completed", "completed": "completed",
+            "cancelled": "cancelled", "canceled": "cancelled", "skipped": "cancelled",
+        }
+        todos: list[dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            content = next((value.strip() for value in (row.get("content"), row.get("title"), row.get("text"))
+                            if isinstance(value, str) and value.strip()), "")
+            if not content:
+                continue
+            item_id = row.get("id")
+            if type(item_id) is not int and not (isinstance(item_id, str) and item_id.strip()):
+                item_id = index
+            status = row.get("status")
+            priority = row.get("priority")
+            todos.append({
+                "id": str(item_id),
+                "content": content,
+                "status": statuses.get(status.strip().lower(), "pending") if isinstance(status, str) else "pending",
+                **({"priority": priority} if priority in ("high", "medium", "low") else {}),
+            })
+        return todos
+
     async def _history_items(self, session_id: str, limit: int) -> list[dict[str, Any]]:
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
@@ -731,9 +773,13 @@ class OpenCodeAdapter(AgentAdapter):
                 **({"capacityTokens": capacity} if capacity else {}),
                 **({"model": model_name} if model_name else {})}
 
-    async def get_context_usage(self, *, session_id: str) -> dict[str, Any] | None:
-        for message in reversed(await self._history_items(session_id, limit=24)):
-            if _opencode_compaction(message):
+    async def _context_usage_from_items(
+        self, items: list[Any], *, stop_at_compaction: bool,
+    ) -> dict[str, Any] | None:
+        for message in reversed(items):
+            if not isinstance(message, dict):
+                continue
+            if stop_at_compaction and _opencode_compaction(message):
                 return None
             info = message.get("info") if isinstance(message.get("info"), dict) else message
             if (info.get("role") or info.get("type")) != "assistant" or info.get("error") or info.get("summary"):
@@ -748,6 +794,25 @@ class OpenCodeAdapter(AgentAdapter):
                     return self._context_usage(info)
                 return usage
         return None
+
+    async def get_context_usage(self, *, session_id: str) -> dict[str, Any] | None:
+        active_items = None
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            if prefix == "/api":
+                await self._session_directory(c, prefix, session_id)
+                try:
+                    res = await c.get(f"{self.serve_url}{prefix}/session/{session_id}/context", timeout=4)
+                    payload = self._optional_json(res)
+                    active_items = payload.get("data") if isinstance(payload, dict) else payload
+                except httpx.HTTPError:
+                    pass
+        if isinstance(active_items, list):
+            usage = await self._context_usage_from_items(active_items, stop_at_compaction=False)
+            if usage is not None:
+                return usage
+        items = await self._history_items(session_id, limit=24)
+        return await self._context_usage_from_items(items, stop_at_compaction=True)
 
     async def get_history(self, *, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
         items = await self._history_items(session_id, limit)

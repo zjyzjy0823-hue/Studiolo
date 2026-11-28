@@ -1500,6 +1500,13 @@ class AgentNodeDaemon:
                             include_last_turn_running=False,
                             anchor_hash=True,
                         )
+                todos = None
+                if not before and hasattr(adapter, "get_todo"):
+                    try:
+                        todos = await asyncio.wait_for(adapter.get_todo(session_id=sid), timeout=3)
+                    except Exception:
+                        _LOG.debug("Todo snapshot unavailable for provider=%s", provider)
+                todo_fields = {"todos": todos} if todos is not None else {}
                 if paginated:
                     await send_back({
                         "type": "SessionHistory", "provider": provider, "sessionId": sid,
@@ -1507,7 +1514,7 @@ class AgentNodeDaemon:
                         "historyCursor": page.before_cursor,
                         "beforeCursor": before,
                         "hasMoreBefore": page.has_more_before,
-                        **effort, **model_fields,
+                        **effort, **model_fields, **todo_fields,
                     })
                 else:
                     await send_back({
@@ -1515,7 +1522,7 @@ class AgentNodeDaemon:
                         "messages": page.messages,
                         "hasMoreBefore": page.has_more_before,
                         "beforeCursor": page.before_cursor,
-                        **effort, **model_fields,
+                        **effort, **model_fields, **todo_fields,
                     })
             elif cmd == "session.context.read":
                 sid = str(frame.get("sessionId") or "")
