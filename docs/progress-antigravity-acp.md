@@ -55,6 +55,20 @@
 | 额度 | `read_subscription_quota()` + `parse_quota_payload` | 15s 超时、60s 缓存、手动刷新；`5h`→primary/300、`weekly`→secondary/10080、`monthly`→monthly |
 | 配置 | `registry.py` + `config.example.json` | `args/geminiDir/appDataDir/clientInfo/minVersion/quotaCommand/env/dangerouslySkipPermissions` 全部透传 |
 
+## 边界检查（2026-11-29 05:40，真实 agy，不花额度）
+
+| 场景 | 结果 |
+|---|---|
+| 空闲会话直接 `cancel` | 正常返回，不崩溃 |
+| 未知 sessionId 发 prompt | 立刻收到 `Failed(code="agy_error")`，**不会挂起**、不会静默成功（上游拒绝）；可选优化：映射成 `session_not_found` |
+| `close()` 连续调用两次 | 幂等，不抛异常 |
+| registry 透传 | `command/args/geminiDir/appDataDir/minVersion/quotaCommand/dangerouslySkipPermissions/clientInfo/env` 全部到达适配器（实测 `vars(adapter)`） |
+| `open_session` 返回字段 | `sessionId/provider/cwd/worktreePath/title/currentModel/currentEffort`，与 daemon 读取的 `meta["sessionId"]` 一致 |
+
+## 门禁说明（backend 全量）
+
+`backend` 全量套件在无 PostgreSQL 的本机环境跑 14 分钟未结束（疑似等待外部依赖），因此未作为本次门禁；改动面用与 fleet 相关的 4 个测试文件覆盖：`test_fleet_relay_and_blobs / test_fleet_hermes_media / test_fleet_hub_backpressure / test_fleet_session_replay` → **36 passed**。
+
 ## 已知限制（评审确认，不阻塞验收）
 
 1. **「本会话允许」由 daemon 层记忆命令实现**：`daemon.py:766-772` 把界面的 `allow_session` 转成 `allow_once` 并记进 `_session_allowed_commands`，因此 Adapter 的 `allow_always` 分支只在直接调用时可达。与 Hermes 行为一致，不是缺陷。
