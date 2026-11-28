@@ -38,12 +38,14 @@ class StdioJsonRpcProcess:
         on_notification: NotificationHandler | None = None,
         on_request: ServerRequestHandler | None = None,
         auto_start: bool = True,
+        env: dict[str, str] | None = None,
     ) -> None:
         self.command = command
         self.cwd = cwd
         self.on_notification = on_notification
         self.on_request = on_request
         self.auto_start = auto_start
+        self.env = env
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._next_id = 1
@@ -80,6 +82,7 @@ class StdioJsonRpcProcess:
             proc = await asyncio.create_subprocess_exec(
                 *self.command,
                 cwd=str(self.cwd),
+                env=self.env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
