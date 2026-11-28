@@ -13,7 +13,8 @@
 | M1a | Codex/OpenCode P0 正确性 + Phase 0 契约快照 | `22419c6` | 51 定向测试通过；全量 244 passed / 1 pre-existing；真实 OpenCode 1.19.6 probe 通过 | ✅ |
 | M1b | Pending form 回放 + 快照后重挂 + 前端对账 | `8878f73` | Python 249 passed / 1 pre-existing；`test:fleet` 69 passed；`npm run build` 通过 | ✅（epoch 模式待补） |
 | M2a | Codex steer + initialize 超时/版本门 | `0adba4e` | 定向 101 passed / 1 pre-existing；全量 264 passed / 1 pre-existing | ✅ |
-| M2b | Codex plan/reasoning/diff；OpenCode context/history/todo/SSE 水位/模型 | — | 待开工 | ⬜ |
+| M2b | Codex reasoning/MCP progress/patchUpdated | `f1b7fdc` | 定向 26 passed / 1 pre-existing；全量 275 passed / 1 pre-existing | ✅ |
+| M2c | OpenCode context/history/todo/SSE 水位/模型；Codex plan delta | — | 待开工 | ⬜ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -78,6 +79,15 @@
 | 版本门 | ✅ | `<0.149.0` → unavailable |
 | `prompt.send` 忙时降级 | 🟡 | 并发守卫会先返回 Failed；前端已走 `prompt.steer`，老客户端路径未改 |
 
+### M2b 落地（Codex 事件）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| reasoning summary/text | ✅ | 同一 item 二选一；先到 channel 的所有 chunk 都发 |
+| MCP progress | ✅ | `item/mcpToolCall/progress` → `ToolCallUpdate` running + deltaOutput |
+| patchUpdated | ✅ | `fileChange/patchUpdated` → `DiffSnapshot`（path/status/additions/deletions/patch） |
+| plan delta | 🟡 | experimental，仅 debug；`turn/plan/updated` 仍是完整计划来源 |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -96,7 +106,7 @@
 1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
-4. **M2b**：Codex plan/reasoning/patch 事件；OpenCode context/history/todo/per-session SSE 水位；模型/审批三元组。
+4. **M2c**：OpenCode context/history/todo/per-session SSE 水位/模型；Codex plan delta 是否要流式展示；审批三元组。
 5. **M3**：fork/revert/MCP/skills/config/auth/额度面板/2.x service。
 
 ## 已知环境问题（非本次回归）
