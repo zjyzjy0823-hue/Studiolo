@@ -15,7 +15,8 @@
 | M2a | Codex steer + initialize 超时/版本门 | `0adba4e` | 定向 101 passed / 1 pre-existing；全量 264 passed / 1 pre-existing | ✅ |
 | M2b | Codex reasoning/MCP progress/patchUpdated | `f1b7fdc` | 定向 26 passed / 1 pre-existing；全量 275 passed / 1 pre-existing | ✅ |
 | M2c | OpenCode todo 恢复 + active context 用量 | `29491b9` | Python 297 passed / 1 pre-existing；`test:fleet` 71 passed；build 通过 | ✅ |
-| M2d | OpenCode per-session SSE 水位/重连对账；模型变体校验 | — | 待开工 | ⬜ |
+| M2d | OpenCode 2.x 会话模型切换 + 变体校验 | `f370e19` | 定向 40 passed / 1 pre-existing；全量 307 passed / 1 pre-existing | ✅ |
+| M2e | OpenCode per-session SSE 水位/重连对账 | — | 待开工 | ⬜ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -99,6 +100,16 @@
 | 前端 todo 恢复 | ✅ | 非运行态写入；运行中保留实时 TodoUpdated；空数组清空 |
 | active context 用量 | ✅ | 2.x 优先 `/api/session/{id}/context`，失败回退消息历史 |
 
+### M2d 落地（OpenCode model）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 2.x `set_session_model` | ✅ | `POST /api/session/{id}/model`，返回 `currentModel` |
+| 1.x 切模型 | ⬜ | 无直接端点，返回 `None`；prompt body 仍可带 model |
+| 模型档位缓存 | ✅ | `list_models()` 合并 `efforts` 到 `_model_efforts` |
+| 非法 variant | ✅ | prompt 前抛 `ValueError`，消息含可选档位 |
+| 未知模型 | ✅ | 不校验，交服务端判断 |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -117,7 +128,7 @@
 1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
-4. **M2d**：OpenCode per-session SSE 水位/重连对账；模型变体校验；Codex plan delta 是否流式展示。
+4. **M2e**：OpenCode per-session SSE 水位/重连对账；Codex plan delta 是否流式展示。
 5. **M3**：fork/revert/MCP/skills/config/auth/额度面板/2.x service。
 
 ## 已知环境问题（非本次回归）
