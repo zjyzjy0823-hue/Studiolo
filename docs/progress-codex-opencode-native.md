@@ -25,7 +25,8 @@
 | M4a | 真实 E2E 冒烟 + 托管启动就绪 | `0fe4b0b` | 真实审批 Codex 1 / OpenCode 1；全量 436 passed | ✅ |
 | M4b | 政策开关 + chaos 回归 | `96e59a9` | 定向 21 passed；根 `.venv` 全量 457 passed | ✅ |
 | M4b2 | 指标/耗时/脱敏日志 | `5094993` | 定向 22 passed；根 `.venv` 全量 470 passed | ✅ |
-| M4c | epoch 尾巴 / 忙时降级 | — | 待开工 | ⬜ |
+| M4c | epoch 表单/todo + 忙时 steer | `5302483` | `test:fleet` 74 passed；build 通过；全量 480 passed | ✅ |
+| M4d | 发布检查 | — | 待开工 | ⬜ |
 | M4d | 发布检查 | — | 待开工 | ⬜ |
 
 ---
@@ -215,6 +216,17 @@
 | 耗时 | ✅ | 最近 200 样本，count/avg/p95/max |
 | daemon 快照 | ✅ | `provider.metrics.snapshot`，只读 |
 | 脱敏 | ✅ | 指标只存数字，不存 token/email/config |
+
+### M4c 落地（epoch / steer）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| epoch 快照 pendingForms | ✅ | 节点本地快照返回并按会话过滤 |
+| epoch 快照 pendingApprovals | ✅ | 同上 |
+| epoch 快照 todos | ✅ | adapter `get_todo`，3s 超时，失败空数组 |
+| 前端恢复 | ✅ | 表单/审批挂回消息，todo 恢复 |
+| 空数组清理 | ✅ | 服务端已无 pending 时清旧卡片 |
+| 忙时 prompt.send | ✅ | 有 `steer` 自动转插话；无则原错误 |
 
 ### 契约与测试
 
