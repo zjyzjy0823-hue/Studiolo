@@ -189,6 +189,8 @@ jobs:
         working-directory: deploy/edge-relay
   desktop-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -223,7 +225,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: studiolo-desktop-windows
-          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
+      - name: Attach Windows installer and signature to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (-not (gh release view "$env:GITHUB_REF_NAME" 2>$null)) {
+            Write-Host "No release for $env:GITHUB_REF_NAME yet — artifact only."
+            exit 0
+          }
+          $installer = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer missing' }
+          $files = @($installer.FullName)
+          $sig = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*.exe.sig' | Select-Object -First 1
+          if ($sig) {
+            $files += $sig.FullName
+          } else {
+            Write-Warning 'Updater signature missing; latest.json will not include windows-x86_64.'
+          }
+          gh release upload "$env:GITHUB_REF_NAME" @files --clobber
   desktop-macos:
     # Intel x64 与 Apple Silicon 各自在原生 runner 上出包（sidecar 由 PyInstaller 构建，不能交叉编译）
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
@@ -325,6 +349,44 @@ jobs:
               src-tauri/target/*/release/bundle/macos/*.app.tar.gz \
               src-tauri/target/*/release/bundle/macos/*.app.tar.gz.sig \
               --clobber
+          else
+            echo "No release for $GITHUB_REF_NAME yet — artifact only."
+          fi
+  release-manifest:
+    # 等两平台产物齐了再生成 updater 清单；Windows 的 .exe.sig 必须进 latest.json
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop-windows, desktop-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: studiolo-desktop-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate updater manifest
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/make-latest-json.mjs \
+            --version "$VERSION" \
+            --release-dir release-assets \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            --notes "Studiolo v${VERSION}" \
+            --output release-assets/latest.json
+          ls -lh release-assets
+      - name: Attach latest.json to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/latest.json --clobber
           else
             echo "No release for $GITHUB_REF_NAME yet — artifact only."
           fi
