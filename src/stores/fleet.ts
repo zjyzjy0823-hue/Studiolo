@@ -549,6 +549,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     provider: AdapterProvider
     requestId: string
     onOpened?: (key: string) => void
+    fallback?: () => void
     options?: RunOptions
     initialPrompt?: string
     initialAttachments?: ArtifactRef[]
@@ -2189,7 +2190,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }
       const index = pendingOpenQueue.findIndex(p => p.requestId === frame.requestId)
       if (index >= 0) {
-        pendingOpenQueue.splice(index, 1)
+        const [pendingOpen] = pendingOpenQueue.splice(index, 1)
+        if (pendingOpen.fallback) {
+          pendingOpen.fallback()
+          return
+        }
         lastError.value = frame.message || '无法创建会话'
         return
       }
@@ -2333,7 +2338,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       return
     }
 
-    if (etype === 'SessionOpened' && nodeId && frame.sessionId) {
+    if ((etype === 'SessionOpened' || etype === 'SessionForked') && nodeId && frame.sessionId) {
       const k = sessionKey(nodeId, provider, frame.sessionId)
       const existing = sessionsByKey.value[k]
       const initialTitle =
@@ -5382,45 +5387,101 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       ...m,
       streaming: false,
     }))
-    const requestId = createRequestId()
     const contextSeed = buildForkContextSeed(sliced, sess.title)
 
-    openSession({
-      nodeId: sess.nodeId,
-      provider: sess.provider,
-      cwd: sess.worktreePath || sess.cwd || undefined,
-      requestId,
-      inheritFromKey: sKey,
-      onOpened(newKey) {
-        messagesBySession.value = {
-          ...messagesBySession.value,
-          [newKey]: [
-            ...sliced,
-            {
-              id: `sys-fork-${Date.now()}`,
-              role: 'system',
-              nodeId: sess.nodeId,
-              provider: sess.provider,
-              text: `已从「${sess.title}」分叉出独立会话（已自动继承前情上下文）`,
-              createdAt: Date.now(),
-            },
-          ],
-        }
-        if (contextSeed) {
-          forkSeedBySession.value = { ...forkSeedBySession.value, [newKey]: contextSeed }
-        }
-        if (sessionsByKey.value[newKey]) {
-          sessionsByKey.value = {
-            ...sessionsByKey.value,
-            [newKey]: { ...sessionsByKey.value[newKey], title: `${sess.title} (分支)` },
+    const openSeed = () => {
+      const requestId = createRequestId()
+      try {
+        openSession({
+          nodeId: sess.nodeId,
+          provider: sess.provider,
+          cwd: sess.worktreePath || sess.cwd || undefined,
+          requestId,
+          inheritFromKey: sKey,
+          onOpened(newKey) {
+            messagesBySession.value = {
+              ...messagesBySession.value,
+              [newKey]: [
+                ...sliced,
+                {
+                  id: `sys-fork-${Date.now()}`,
+                  role: 'system',
+                  nodeId: sess.nodeId,
+                  provider: sess.provider,
+                  text: `已从「${sess.title}」分叉出独立会话（已自动继承前情上下文）`,
+                  createdAt: Date.now(),
+                },
+              ],
+            }
+            if (contextSeed) {
+              forkSeedBySession.value = { ...forkSeedBySession.value, [newKey]: contextSeed }
+            }
+            if (sessionsByKey.value[newKey]) {
+              sessionsByKey.value = {
+                ...sessionsByKey.value,
+                [newKey]: { ...sessionsByKey.value[newKey], title: `${sess.title} (分支)` },
+              }
+            }
+            activeSessionKey.value = newKey
+            if (followUpPrompt?.trim()) {
+              void sendPromptToSession(newKey, followUpPrompt.trim(), [], runSettings.value[newKey], true)
+            }
+          },
+        })
+      } catch (err) {
+        lastError.value = err instanceof Error && err.message ? err.message : '无法创建分叉会话'
+      }
+    }
+
+    const target = list[upToIndex]
+    const nativeId =
+      sess.provider === 'codex'
+        ? target?.runId
+        : sess.provider === 'opencode' && target?.id?.startsWith('msg')
+          ? target.id
+          : undefined
+    // Native fork only applies when branching at the tail; earlier messages fall back to the context seed.
+    if (target && nativeId && upToIndex >= list.length - 1) {
+      const requestId = createRequestId()
+      pendingOpenQueue.push({
+        nodeId: sess.nodeId,
+        provider: sess.provider,
+        requestId,
+        fallback: openSeed,
+        onOpened(newKey) {
+          messagesBySession.value = { ...messagesBySession.value, [newKey]: [] }
+          if (sessionsByKey.value[newKey]) {
+            sessionsByKey.value = {
+              ...sessionsByKey.value,
+              [newKey]: { ...sessionsByKey.value[newKey], title: `${sess.title} (分支)` },
+            }
           }
-        }
-        activeSessionKey.value = newKey
-        if (followUpPrompt?.trim()) {
-          void sendPromptToSession(newKey, followUpPrompt.trim(), [], runSettings.value[newKey], true)
-        }
-      },
-    })
+          activeSessionKey.value = newKey
+          loadSessionHistory(newKey, true)
+          if (followUpPrompt?.trim()) {
+            void sendPromptToSession(newKey, followUpPrompt.trim(), [], runSettings.value[newKey], true)
+          }
+        },
+      })
+      const sent = sendWsCommand({
+        type: 'session.fork',
+        nodeId: sess.nodeId,
+        provider: sess.provider,
+        sessionId: sess.sessionId,
+        requestId,
+        ...(sess.provider === 'codex'
+          ? { lastTurnId: nativeId }
+          : { messageId: nativeId }),
+      })
+      if (!sent) {
+        const index = pendingOpenQueue.findIndex(item => item.requestId === requestId)
+        if (index >= 0) pendingOpenQueue.splice(index, 1)
+        openSeed()
+      }
+      return
+    }
+
+    openSeed()
   }
 
   function exportSessionMarkdown(sKey?: string): string {

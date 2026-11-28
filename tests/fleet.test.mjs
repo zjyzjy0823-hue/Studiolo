@@ -1229,6 +1229,47 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  await t.test('原生 fork：尾部消息发 session.fork，SessionForked 激活新会话并拉历史', t => {
+    const f = fixture(t)
+    f.fleet.messagesBySession[f.key] = [
+      { id: 'u1', role: 'user', runId: 'turn-1', nodeId: 'node', provider: 'codex', text: 'hi', createdAt: 1 },
+      { id: 'a1', role: 'assistant', runId: 'turn-1', nodeId: 'node', provider: 'codex', text: 'hello', createdAt: 2 },
+    ]
+    f.fleet.forkSessionFromMessage(f.key, 1)
+    const fork = f.requests('session.fork').at(-1)
+    assert.ok(fork, '尾部消息应走原生 fork')
+    assert.equal(fork.lastTurnId, 'turn-1')
+    assert.equal(f.requests('session.open').length, 0, '原生 fork 不应再开上下文种子会话')
+
+    f.receive({ type: 'SessionForked', sessionId: 'forked', requestId: fork.requestId, title: '分支', cwd: '' })
+    const newKey = sessionKey('node', 'codex', 'forked')
+    assert.equal(f.fleet.activeSessionKey, newKey)
+    assert.deepEqual(f.fleet.messagesBySession[newKey], [])
+    const historyReq = f.requests('session.history').at(-1)
+    assert.equal(historyReq.sessionId, 'forked')
+    f.receive({ type: 'SessionHistory', sessionId: 'forked', requestId: historyReq.requestId, messages: [] })
+    f.clean()
+  })
+
+  await t.test('原生 fork 失败：自动回退上下文种子 fork', t => {
+    const f = fixture(t)
+    f.fleet.messagesBySession[f.key] = [
+      { id: 'u1', role: 'user', runId: 'turn-1', nodeId: 'node', provider: 'codex', text: 'hi', createdAt: 1 },
+      { id: 'a1', role: 'assistant', runId: 'turn-1', nodeId: 'node', provider: 'codex', text: 'hello', createdAt: 2 },
+    ]
+    f.fleet.forkSessionFromMessage(f.key, 1)
+    const fork = f.requests('session.fork').at(-1)
+    f.receive({ type: 'Error', requestId: fork.requestId, message: 'unsupported' })
+
+    const open = f.requests('session.open').at(-1)
+    assert.ok(open, '原生 fork 失败后应回退 session.open')
+    f.receive({ type: 'SessionOpened', sessionId: 'seed-new', requestId: open.requestId, title: '新对话', cwd: '' })
+    const newKey = sessionKey('node', 'codex', 'seed-new')
+    assert.equal(f.fleet.activeSessionKey, newKey)
+    assert.ok((f.fleet.messagesBySession[newKey] ?? []).length >= 2, '回退路径应保留本地上下文')
+    f.clean()
+  })
+
 })
 
 test('首页实测用量按代理轮次去重并隔离本机记录', t => {
