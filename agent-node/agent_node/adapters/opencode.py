@@ -36,6 +36,8 @@ from .base import (
 )
 
 _QUIET_TURN_SECONDS = 120.0
+_SERVE_READY_TIMEOUT_SECONDS = 15.0
+_SERVE_READY_POLL_SECONDS = 0.5
 logger = logging.getLogger(__name__)
 
 
@@ -468,10 +470,37 @@ class OpenCodeAdapter(AgentAdapter):
                     break
                 try:
                     async with self._client() as c:
-                        if await self._probe_api_prefix(c) is not None:
-                            return
+                        prefix = await self._probe_api_prefix(c)
                 except Exception:
                     continue
+                if prefix is not None:
+                    await self._wait_serve_ready()
+                    return
+            await self._wait_serve_ready()
+
+    async def _wait_serve_ready(self) -> None:
+        try:
+            async with asyncio.timeout(_SERVE_READY_TIMEOUT_SECONDS), self._client() as client:
+                while True:
+                    try:
+                        prefix = await self._probe_api_prefix(client)
+                        if prefix is not None:
+                            async with client.stream("GET", f"{self.serve_url}{prefix}/provider") as response:
+                                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                                if response.status_code == 200 and (
+                                    content_type == "application/json" or content_type.endswith("+json")
+                                ):
+                                    return
+                                provider_missing = response.status_code == 404
+                            if provider_missing:
+                                async with client.stream("GET", f"{self.serve_url}/global/health") as response:
+                                    if response.status_code == 200:
+                                        return
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(_SERVE_READY_POLL_SECONDS)
+        except TimeoutError:
+            return
 
     async def close(self) -> None:
         proc = self._managed_proc
