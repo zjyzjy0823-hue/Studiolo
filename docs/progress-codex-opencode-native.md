@@ -14,7 +14,8 @@
 | M1b | Pending form 回放 + 快照后重挂 + 前端对账 | `8878f73` | Python 249 passed / 1 pre-existing；`test:fleet` 69 passed；`npm run build` 通过 | ✅（epoch 模式待补） |
 | M2a | Codex steer + initialize 超时/版本门 | `0adba4e` | 定向 101 passed / 1 pre-existing；全量 264 passed / 1 pre-existing | ✅ |
 | M2b | Codex reasoning/MCP progress/patchUpdated | `f1b7fdc` | 定向 26 passed / 1 pre-existing；全量 275 passed / 1 pre-existing | ✅ |
-| M2c | OpenCode context/history/todo/SSE 水位/模型；Codex plan delta | — | 待开工 | ⬜ |
+| M2c | OpenCode todo 恢复 + active context 用量 | `29491b9` | Python 297 passed / 1 pre-existing；`test:fleet` 71 passed；build 通过 | ✅ |
+| M2d | OpenCode per-session SSE 水位/重连对账；模型变体校验 | — | 待开工 | ⬜ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -88,6 +89,16 @@
 | patchUpdated | ✅ | `fileChange/patchUpdated` → `DiffSnapshot`（path/status/additions/deletions/patch） |
 | plan delta | 🟡 | experimental，仅 debug；`turn/plan/updated` 仍是完整计划来源 |
 
+### M2c 落地（OpenCode todo/context）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `get_todo` 1.x | ✅ | `/session/{id}/todo?directory=`，归一化 status/priority/id |
+| `get_todo` 2.x | ✅ | 优先 `/api/session/{id}/todo`，非列表/HTML/404 回退 1.x |
+| history 首屏 todo | ✅ | `SessionHistory.todos`，分页不带；3s 超时不影响历史 |
+| 前端 todo 恢复 | ✅ | 非运行态写入；运行中保留实时 TodoUpdated；空数组清空 |
+| active context 用量 | ✅ | 2.x 优先 `/api/session/{id}/context`，失败回退消息历史 |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -106,7 +117,7 @@
 1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
-4. **M2c**：OpenCode context/history/todo/per-session SSE 水位/模型；Codex plan delta 是否要流式展示；审批三元组。
+4. **M2d**：OpenCode per-session SSE 水位/重连对账；模型变体校验；Codex plan delta 是否流式展示。
 5. **M3**：fork/revert/MCP/skills/config/auth/额度面板/2.x service。
 
 ## 已知环境问题（非本次回归）
