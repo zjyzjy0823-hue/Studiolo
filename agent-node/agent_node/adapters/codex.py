@@ -337,6 +337,67 @@ class CodexAdapter(AgentAdapter):
                  "efforts": [e["reasoningEffort"] for e in row.get("supportedReasoningEfforts", [])]}
                 for row in result.get("data", []) if row.get("model") and not row.get("hidden")]
 
+    async def list_skills(
+        self, *, cwds: list[str] | None = None, force_reload: bool = False,
+    ) -> list[dict[str, Any]]:
+        try:
+            proc = await self._ensure_proc()
+            result = await proc.call("skills/list", {"cwds": cwds or [], "forceReload": force_reload}, timeout=15)
+        except JsonRpcError as err:
+            if err.code != -32601:
+                raise
+            logger.debug("Codex skills/list is not supported")
+            return []
+        except TimeoutError:
+            logger.debug("Codex skills/list timed out")
+            return []
+
+        groups = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(groups, list):
+            return []
+
+        skills: list[dict[str, Any]] = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("skills"), list):
+                continue
+            cwd = group.get("cwd", "")
+            for row in group["skills"]:
+                if not isinstance(row, dict):
+                    continue
+                name = row.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                path = row.get("path")
+                interface = row.get("interface")
+                display_name = interface.get("displayName") if isinstance(interface, dict) else None
+                skills.append({
+                    "id": path or f"{cwd}:{name}",
+                    "name": name,
+                    "title": display_name or name,
+                    "description": row.get("description"),
+                    "source": row.get("scope") or "user",
+                    "path": path,
+                    "enabled": bool(row.get("enabled")),
+                    "pluginId": row.get("pluginId"),
+                    "cwd": cwd,
+                })
+        return skills
+
+    async def read_config(self) -> dict[str, Any] | None:
+        try:
+            proc = await self._ensure_proc()
+            result = await proc.call("config/read", {}, timeout=15)
+        except JsonRpcError as err:
+            if err.code != -32601:
+                raise
+            return None
+        except TimeoutError:
+            return None
+
+        if not isinstance(result, dict) or "config" not in result:
+            return None
+        return {"config": result["config"], "layers": result.get("layers", [])}
+
     async def list_mcp_servers(self) -> list[dict[str, Any]]:
         try:
             proc = await self._ensure_proc()

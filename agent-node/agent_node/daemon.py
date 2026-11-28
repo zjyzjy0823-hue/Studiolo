@@ -75,7 +75,31 @@ from .worktree import current_session_ref, project_identity, recover_session_wor
 
 _LOG = logging.getLogger(__name__)
 _PROJECT_PERMISSION_MODES = ("default", "read", "deny")
+_CONFIG_SECRET_KEYS = frozenset({
+    "api_key", "apikey", "token", "secret", "password", "credential", "authorization", "cookie",
+})
+_CONFIG_SECRET_FRAGMENTS = ("token", "secret", "password", "credential", "authorization", "cookie", "api_key", "apikey")
 IDLE_TRANSCRIPT_INTERVAL_SECONDS = 2.0
+
+
+def _is_secret_config_key(key: object) -> bool:
+    lowered = str(key).lower()
+    return lowered in _CONFIG_SECRET_KEYS or any(fragment in lowered for fragment in _CONFIG_SECRET_FRAGMENTS)
+
+
+def _redact_config(value: Any, depth: int = 0) -> Any:
+    if depth >= 8 and isinstance(value, (dict, list)):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]" if _is_secret_config_key(key) else _redact_config(item, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_config(item, depth + 1) for item in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    return str(value)[:500]
 
 
 @dataclass
@@ -1203,6 +1227,24 @@ class AgentNodeDaemon:
                     await send_back({"type": "McpSnapshot", "provider": provider, "servers": [], "message": "节点无法读取 MCP 服务状态"})
                 else:
                     await send_back({"type": "McpSnapshot", "provider": provider, "servers": servers})
+            elif cmd == "provider.skills.list":
+                fn = getattr(adapter, "list_skills", None)
+                if fn is None:
+                    raise ValueError("当前适配器不支持原生 skills")
+                skills = await fn()
+                await send_back({"type": "ProviderSkillsSnapshot", "provider": provider, "skills": skills})
+            elif cmd == "provider.config.read":
+                fn = getattr(adapter, "read_config", None)
+                if fn is None:
+                    raise ValueError("当前适配器不支持原生 config")
+                config = await fn()
+                if config is None:
+                    raise ValueError("上游未返回配置")
+                await send_back({
+                    "type": "ProviderConfigSnapshot",
+                    "provider": provider,
+                    "config": _redact_config(config),
+                })
             elif cmd == "rules.list":
                 sid = str(frame.get("sessionId") or "")
                 target_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))

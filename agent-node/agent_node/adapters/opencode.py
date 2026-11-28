@@ -1753,6 +1753,53 @@ class OpenCodeAdapter(AgentAdapter):
                 )
             return out
 
+    async def list_skills(self) -> list[dict[str, Any]]:
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            directory = getattr(self, "_default_cwd", None) or (
+                self.allowed_roots[0] if self.allowed_roots else None
+            )
+            directory_key = "location[directory]" if prefix == "/api" else "directory"
+            params = {directory_key: str(directory)} if directory else None
+            res = await c.get(f"{self.serve_url}{prefix}/skill", params=params)
+            data = self._optional_json(res)
+
+        if prefix == "/api":
+            data = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(data, list):
+            return []
+
+        skills: list[dict[str, Any]] = []
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            location = row.get("location")
+            skills.append({
+                "id": location or name,
+                "name": name,
+                "title": name,
+                "description": row.get("description"),
+                "source": "user",
+                "path": location,
+                "enabled": True,
+                "pluginId": None,
+                "cwd": "",
+            })
+        return skills
+
+    async def read_config(self) -> dict[str, Any] | None:
+        directory = getattr(self, "_default_cwd", None) or (
+            self.allowed_roots[0] if self.allowed_roots else None
+        )
+        params = {"directory": str(directory)} if directory else None
+        async with self._client() as c:
+            res = await c.get(f"{self.serve_url}/config", params=params)
+            data = self._optional_json(res)
+        return data if isinstance(data, dict) else None
+
     async def list_mcp_servers(self) -> list[dict[str, Any]]:
         async with self._client() as c:
             for path in ("/api/mcp", "/mcp"):
