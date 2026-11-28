@@ -991,7 +991,8 @@ class HermesWsAdapter(HermesAdapter):
                     self._session_cwds[sid] = path
                 path = self._require_cwd(sid)
             else:
-                params = {"cwd": str(path), "source": "acp"}
+                # Studiolo is a local desktop UI; "acp" was the old stdio adapter's label before the WS migration.
+                params = {"cwd": str(path), "source": "gui" if self._canonical else "desktop"}
                 params["request_id" if self._canonical else "idempotency_key"] = seed
                 result = await connection.call("session.create", params, timeout=30)
                 sid = result.get("stored_session_id") or result.get("session_id")

@@ -71,6 +71,30 @@ def wire_adapter(monkeypatch, tmp_path):
     return make
 
 
+@pytest.mark.parametrize(("canonical", "source"), [(True, "gui"), (False, "desktop")],
+                         ids=["authority", "standalone"])
+def test_create_session_uses_local_ui_source(tmp_path, wire_adapter, canonical, source):
+    create_params = []
+
+    def dispatch(_, request):
+        if request["method"] == "session.create":
+            create_params.append(request["params"])
+            return {"result": {"session_id": "saved", "info": {"cwd": str(tmp_path)}}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=canonical)
+        try:
+            await adapter.open_session(cwd=str(tmp_path))
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+    [params] = create_params
+    assert params["source"] != "acp"
+    assert params["source"] == source
+
+
 @pytest.fixture(params=[
     ("processes", "process.list", {"processes": [{"session_id": "proc_1", "command": "printf hello"}]}),
     ("subagents", "subagent.list", {"subagents": [], "delegations": [{"status": "done"}]}),
