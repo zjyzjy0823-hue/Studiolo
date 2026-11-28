@@ -421,6 +421,40 @@ class CodexAdapter(AgentAdapter):
             "title": thread.get("preview") or f"Codex ({eff_cwd.name})",
         }
 
+    async def fork_session(
+        self, *, session_id: str, last_turn_id: str | None = None, name: str | None = None,
+    ) -> dict[str, Any] | None:
+        params: dict[str, Any] = {"threadId": session_id, "excludeTurns": True}
+        if last_turn_id:
+            params["lastTurnId"] = last_turn_id
+        if name:
+            params["name"] = name
+        try:
+            proc = await self._ensure_proc()
+            result = await proc.call("thread/fork", params, timeout=30)
+        except TimeoutError:
+            return None
+        except JsonRpcError as err:
+            if err.code == -32601:
+                return None
+            raise
+
+        if not isinstance(result, dict):
+            return None
+        thread = result.get("thread")
+        if not isinstance(thread, dict):
+            thread = {}
+        new_id = thread.get("id") or result.get("threadId") or result.get("id")
+        if not new_id:
+            return None
+        return {
+            "sessionId": new_id,
+            "provider": self.provider,
+            "sourceSessionId": session_id,
+            "title": name or thread.get("name") or new_id,
+            "cwd": thread.get("cwd"),
+        }
+
     async def _resume_thread(
         self, proc: StdioJsonRpcProcess, session_id: str, cwd: Path | None = None,
     ) -> dict[str, Any]:

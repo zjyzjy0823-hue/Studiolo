@@ -691,6 +691,33 @@ class OpenCodeAdapter(AgentAdapter):
             sid = str(data.get("id") or sid_seed)
             return {"sessionId": sid, "provider": self.provider, "cwd": str(eff_cwd), "worktreePath": wt_path, "title": data.get("title") or sid}
 
+    async def fork_session(
+        self, *, session_id: str, message_id: str | None = None, name: str | None = None,
+    ) -> dict[str, Any] | None:
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            if prefix == "/api":
+                return None
+            try:
+                directory = await self._session_directory(c, prefix, session_id)
+            except (_SessionNotFound, UnsupportedProtocol):
+                return None
+            res = await c.post(
+                f"{self.serve_url}/session/{session_id}/fork",
+                params={"directory": str(directory)},
+                json={"messageID": message_id} if message_id else {},
+            )
+            data = self._optional_json(res)
+        if not isinstance(data, dict) or not (new_id := data.get("id")):
+            return None
+        return {
+            "sessionId": new_id,
+            "provider": self.provider,
+            "sourceSessionId": session_id,
+            "title": data.get("title") or name or new_id,
+            "cwd": data.get("directory") or str(directory),
+        }
+
     async def set_session_model(self, *, session_id: str, model_id: str) -> dict[str, Any] | None:
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)

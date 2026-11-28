@@ -1432,6 +1432,24 @@ class AgentNodeDaemon:
                 if watch_idle:
                     self._idle_transcripts.setdefault(meta["sessionId"], IdleTranscript())
                 await send_back({"type": "SessionOpened", **meta})
+            elif cmd == "session.fork":
+                sid = str(frame.get("sessionId") or "")
+                if not sid:
+                    raise ValueError("缺少会话 ID")
+                fork_fn = getattr(adapter, "fork_session", None)
+                if fork_fn is None:
+                    raise ValueError("当前适配器不支持原生 fork")
+                fork_args = {"session_id": sid, "name": str(frame.get("title") or "") or None}
+                if provider == "codex":
+                    fork_args["last_turn_id"] = str(frame.get("lastTurnId") or "") or None
+                elif provider == "opencode":
+                    fork_args["message_id"] = str(frame.get("messageId") or "") or None
+                meta = await fork_fn(**fork_args)
+                if not meta:
+                    raise ValueError("上游未接受 fork（可能版本不支持或会话不存在）")
+                if meta.get("cwd"):
+                    meta = await asyncio.to_thread(self._remember_session_checkout, provider, meta, new=True)
+                await send_back({"type": "SessionForked", "provider": provider, "sourceSessionId": sid, **meta})
             elif cmd == "session.history":
                 sid = str(frame.get("sessionId") or "")
                 raw_limit = frame.get("limit")
