@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 import httpx
 import pytest
@@ -183,6 +183,8 @@ def test_opencode_v1_recovers_short_reply_once_and_ignores_old_history(tmp_path)
         def respond(request):
             path = request.url.path
             calls.append(path)
+            if path == "/api/info":
+                return httpx.Response(404)
             if path == "/session":
                 return httpx.Response(200, json=[])
             if path == "/session/session-1":
@@ -617,6 +619,10 @@ def test_opencode_http_sse_adapter(tmp_path):
         fake_oc = FastAPI()
         perm_responses: list[str] = []
 
+        @fake_oc.get("/api/info")
+        def _info():
+            return Response(status_code=404)
+
         @fake_oc.get("/session")
         def _list():
             return [{"id": "oc-1", "title": "OC Demo", "directory": str(tmp_path)}]
@@ -637,10 +643,9 @@ def test_opencode_http_sse_adapter(tmp_path):
             assert any(p.get("type") == "file" and p.get("filename") == "diff.patch" and str(p.get("url", "")).startswith("file://") for p in body["parts"])
             return {"accepted": True}
 
-        @fake_oc.post("/session/{sid}/permissions/{pid}")
-        async def _perm(sid: str, pid: str, request: Request):
-            body = await request.json()
-            perm_responses.append(body.get("response", ""))
+        @fake_oc.post("/permission/{pid}/reply")
+        async def _perm(pid: str, request: Request):
+            perm_responses.append((await request.json())["reply"])
             return {"ok": True}
 
         @fake_oc.get("/event")
@@ -1040,6 +1045,10 @@ def test_opencode_v2_protocol_adapter(tmp_path):
         perm_decisions: list[str] = []
         history_requests: list[str] = []
 
+        @fake_v2.get("/api/info")
+        def _v2_info():
+            return {"version": "2.0.0"}
+
         @fake_v2.get("/api/session")
         def _v2_list():
             return {"data": [
@@ -1089,7 +1098,7 @@ def test_opencode_v2_protocol_adapter(tmp_path):
 
         @fake_v2.post("/api/session/{sid}/permission/{rid}/reply")
         async def _v2_perm(sid: str, rid: str, request: Request):
-            perm_decisions.append((await request.json()).get("decision", ""))
+            perm_decisions.append((await request.json())["reply"])
             return {}
 
         @fake_v2.get("/api/event")
@@ -1141,7 +1150,7 @@ def test_opencode_v2_protocol_adapter(tmp_path):
             event_hooks={"request": [check_timeout]},
         )
         probe = await adapter.probe()
-        assert probe.status == "ready" and probe.version == "serve-v2"
+        assert probe.status == "ready" and probe.version == "opencode-2.x"
         models = await adapter.list_models()
         assert models[0]["id"] == "opencode-go/deepseek-v4.1-flash" and models[0]["label"] == "DeepSeek V4.1 Flash 1017"
         assert models[0]["efforts"] == ["low", "high"]
@@ -1184,6 +1193,10 @@ def test_opencode_v2_agents_mcp_forms_files_and_hermes_acp_parity(tmp_path):
         selected_agents: list[str] = []
         form_replies: list[dict] = []
         uploaded_files: list[dict] = []
+
+        @fake_v2.get("/api/info")
+        def _v2_info():
+            return {"version": "2.0.0"}
 
         @fake_v2.get("/api/session")
         def _v2_sessions():

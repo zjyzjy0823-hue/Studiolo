@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -27,7 +28,16 @@ from .base import (
     probe_cli_binary,
     safe_token_int,
 )
-from .jsonrpc import JsonRpcError, StdioJsonRpcProcess
+from .codex_server_requests import (
+    APPROVAL_METHODS,
+    MCP_ELICITATION,
+    USER_INPUT,
+    UnsupportedServerRequest,
+    build_response,
+)
+from .jsonrpc import JsonRpcError, StdioJsonRpcProcess, server_request_id
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -40,8 +50,15 @@ class ActiveTurn:
     run_id: str = ""
     ready: bool = False
     usage_seen: bool = False
+    last_error: str | None = None
     early: deque[tuple[str, dict[str, Any]]] = field(default_factory=deque)
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+    approvals: dict[int | str, asyncio.Task[Any]] = field(default_factory=dict)
+
+    def cancel_approvals(self) -> None:
+        for task in self.approvals.values():
+            task.cancel()
+        self.approvals.clear()
 
 
 def _map_plan_status(raw: Any) -> str:
@@ -501,6 +518,7 @@ class CodexAdapter(AgentAdapter):
             await turn.done
         finally:
             self._turns.pop(session_id, None)
+            turn.cancel_approvals()
             transport_closed.cancel()
             turn.done.cancel()
             await asyncio.gather(transport_closed, return_exceptions=True)
@@ -549,6 +567,28 @@ class CodexAdapter(AgentAdapter):
             self._quota_cache = None
             return
         thread_id = str(params.get("threadId") or "")
+        if method == "serverRequest/resolved":
+            request_id = params.get("requestId")
+            logger.debug("Codex resolved server request %r for thread %s", request_id, thread_id)
+            if isinstance(request_id, (int, str)):
+                active = self._turns.get(thread_id)
+                task = active.approvals.pop(request_id, None) if active else None
+                if task is not None:
+                    task.cancel()
+                elif self._proc is not None:
+                    # The notification can arrive before the request handler has started.
+                    self._proc.cancel_server_request(request_id)
+            return
+        if method == "thread/status/changed":
+            logger.debug("Codex thread %s status changed to %s", thread_id, params.get("status"))
+            return
+        if method == "turn/started":
+            # send_prompt owns the turn and emits Accepted after its run ID is known.
+            return
+        if method == "error":
+            error = params.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else error
+            logger.warning("Codex error for thread %s (willRetry=%s): %s", thread_id, params.get("willRetry"), message)
         completion = self._compactions.get(thread_id)
         if completion and not completion.done() and method == "item/completed":
             item = params.get("item") or {}
@@ -579,7 +619,12 @@ class CodexAdapter(AgentAdapter):
         async def emit(event: dict[str, Any]) -> None:
             await active.emit({**event, "sessionId": thread_id, "runId": run_id_active, "requestId": req_id_active})
 
-        if method == "item/agentMessage/delta":
+        if method == "error":
+            error = params.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else error
+            if message:
+                active.last_error = str(message)
+        elif method == "item/agentMessage/delta":
             await emit({"type": "TextDelta", "sessionId": thread_id, "text": str(params.get("delta") or "")})
         elif method == "item/reasoning/summaryTextDelta":
             await emit({"type": "ThoughtDelta", "sessionId": thread_id, "text": str(params.get("delta") or "")})
@@ -716,6 +761,7 @@ class CodexAdapter(AgentAdapter):
                     )
                 )
         elif method == "turn/completed":
+            active.cancel_approvals()
             turn = notified_turn
             usage_raw = turn.get("usage") or params.get("usage")
             if isinstance(usage_raw, dict) and not active.usage_seen:
@@ -742,7 +788,7 @@ class CodexAdapter(AgentAdapter):
             if status == "failed":
                 error = turn.get("error")
                 message = error.get("message") if isinstance(error, dict) else error
-                await emit({"type": "Failed", "code": "codex_turn_failed", "message": str(message or "Codex 执行失败")})
+                await emit({"type": "Failed", "code": "codex_turn_failed", "message": active.last_error or str(message or "Codex 执行失败")})
             elif status == "interrupted":
                 await emit({"type": "Failed", "code": "cancelled", "message": "已中断当前 Codex 任务"})
             else:
@@ -750,13 +796,31 @@ class CodexAdapter(AgentAdapter):
             if not active.done.done():
                 active.done.set_result(None)
 
-    async def _on_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        sid = str(params.get("threadId") or "")
-        active = self._turns.get(sid)
-        if "requestApproval" in method and active and not active.done.done():
-            call_id = str(params.get("itemId") or uuid4().hex)
-            cmd = str(params.get("command") or params.get("reason") or method)
-            decision = await active.approve(sid, call_id, cmd, "high")
-            mapped = "accept" if decision == "allow_once" else "acceptForSession" if decision == "allow_session" else "decline"
-            return {"decision": mapped}
-        return {"decision": "decline"}
+    async def _on_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        decision = "deny"
+        if method in APPROVAL_METHODS:
+            sid = str(params.get("threadId") or params.get("conversationId") or "")
+            active = self._turns.get(sid)
+            turn_id = params.get("turnId")
+            if active and not active.done.done() and (not turn_id or not active.run_id or turn_id == active.run_id):
+                call_id = str(params.get("itemId") or params.get("callId") or uuid4().hex)
+                cmd = str(params.get("command") or params.get("reason") or method)
+                request_id = server_request_id.get()
+                task = asyncio.current_task()
+                if request_id is not None and task is not None:
+                    active.approvals[request_id] = task
+                try:
+                    decision = await active.approve(sid, call_id, cmd, "high")
+                finally:
+                    if request_id is not None and active.approvals.get(request_id) is task:
+                        active.approvals.pop(request_id, None)
+        elif method in (USER_INPUT, MCP_ELICITATION):
+            logger.warning("Codex server request %s has no answer channel", method)
+
+        try:
+            return build_response(method, params, decision)
+        except UnsupportedServerRequest as exc:
+            logger.warning("%s (blocking=%s)", exc.message, exc.blocking)
+            if exc.blocking:
+                raise
+            return None

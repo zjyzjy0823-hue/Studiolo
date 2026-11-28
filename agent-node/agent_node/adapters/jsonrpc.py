@@ -2,14 +2,18 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 
 NotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
-ServerRequestHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+ServerRequestHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 ResultHandler = Callable[[Any], None]
+server_request_id: ContextVar[int | str | None] = ContextVar("server_request_id", default=None)
+logger = logging.getLogger(__name__)
 
 
 class JsonRpcError(RuntimeError):
@@ -17,6 +21,10 @@ class JsonRpcError(RuntimeError):
         super().__init__(f"JSON-RPC {code}: {message}")
         self.code = code
         self.message = message
+
+
+class JsonRpcServerError(JsonRpcError):
+    """An error to return to the peer for an inbound request."""
 
 
 class StdioJsonRpcProcess:
@@ -40,6 +48,7 @@ class StdioJsonRpcProcess:
         self._reader_task: asyncio.Task[None] | None = None
         self._next_id = 1
         self._pending: dict[int, tuple[asyncio.Future[Any], ResultHandler | None]] = {}
+        self._server_requests: dict[tuple[asyncio.subprocess.Process, int | str | None], asyncio.Task[None]] = {}
         self._write_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
 
@@ -161,8 +170,20 @@ class StdioJsonRpcProcess:
         try:
             await self._read_frames(proc)
         finally:
+            for (owner, _), task in list(self._server_requests.items()):
+                if owner is proc:
+                    task.cancel()
             if self._proc is proc:
                 self._fail_pending()
+
+    def cancel_server_request(self, request_id: int | str) -> None:
+        task = self._server_requests.get((self._proc, request_id))
+        if task is not None:
+            task.cancel()
+
+    def _forget_server_request(self, key: tuple[asyncio.subprocess.Process, int | str | None], task: asyncio.Task[None]) -> None:
+        if self._server_requests.get(key) is task:
+            self._server_requests.pop(key)
 
     async def _read_frames(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout
@@ -176,8 +197,12 @@ class StdioJsonRpcProcess:
             try:
                 frame = json.loads(line)
             except json.JSONDecodeError:
+                logger.warning("Ignoring malformed JSON-RPC frame (%d bytes)", len(raw))
                 continue
             if not isinstance(frame, dict):
+                continue
+            if "id" in frame and not isinstance(frame["id"], (int, str, type(None))):
+                logger.warning("Ignoring JSON-RPC frame with an invalid request ID")
                 continue
             if "id" in frame and "method" not in frame:
                 pending = self._pending.pop(frame["id"], None)
@@ -200,16 +225,27 @@ class StdioJsonRpcProcess:
                 else:
                     fut.set_result(result)
             elif "id" in frame and "method" in frame:
-                asyncio.create_task(self._handle_server_request(proc, frame["id"], str(frame["method"]), frame.get("params") or {}))
+                key = (proc, frame["id"])
+                current = self._server_requests.get(key)
+                if current is None or current.done() or current.cancelling():
+                    task = asyncio.create_task(self._handle_server_request(proc, frame["id"], str(frame["method"]), frame.get("params") or {}))
+                    self._server_requests[key] = task
+                    task.add_done_callback(lambda done, key=key: self._forget_server_request(key, done))
             elif "method" in frame and self.on_notification is not None:
                 await self.on_notification(str(frame["method"]), frame.get("params") or {})
 
     async def _handle_server_request(self, proc: asyncio.subprocess.Process, req_id: Any, method: str, params: dict[str, Any]) -> None:
+        token = server_request_id.set(req_id)
         try:
             if self.on_request is None:
                 await self._send_reply(proc, req_id, error={"code": -32601, "message": f"Unhandled request {method}"})
                 return
             res = await self.on_request(method, params)
-            await self._send_reply(proc, req_id, result=res)
+            if res is not None:
+                await self._send_reply(proc, req_id, result=res)
+        except JsonRpcServerError as exc:
+            await self._send_reply(proc, req_id, error={"code": exc.code, "message": exc.message})
         except Exception as exc:
             await self._send_reply(proc, req_id, error={"code": -32000, "message": str(exc)})
+        finally:
+            server_request_id.reset(token)

@@ -37,6 +37,8 @@
 - 不 commit、不 push、不建新分支。
 - 不改 `antigravity.py`、`hermes.py`、`daemon.py`、`base.py`、前端、backend。
 - 不改现有测试的断言来“让它过”；只允许新增测试/为新行为补用例。
+  - **例外（规格要求，不算放宽）**：`tests/test_adapters_and_transfer.py::test_opencode_v2_protocol_adapter` 里 `perm_decisions.append((await request.json()).get("decision", ""))` 和 `assert perm_decisions == ["always"]` 断言的是旧 bug（`decision` 字段）。必须改成断言 `reply`，并保留 `["always"]` 的语义；不要为了让旧断言过而回退代码。
+  - 其他现有断言不得放宽。
 - 不新增第三方依赖；测试用标准库 + 已安装的 `httpx`/`pytest`。
 - 不启动真实 `codex`/`opencode` 进程做测试；测试必须离线、可重复。
 - 不做大规模重构、不改 unrelated 代码、不改 docs 以外的规格。

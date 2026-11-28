@@ -5,12 +5,14 @@ from contextlib import AsyncExitStack
 from collections import Counter
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -34,6 +36,60 @@ from .base import (
 )
 
 _QUIET_TURN_SECONDS = 120.0
+logger = logging.getLogger(__name__)
+
+
+class UnsupportedProtocol(RuntimeError):
+    pass
+
+
+class _SessionNotFound(PathOutsideAllowedRootsError):
+    pass
+
+
+def _permission_description(data: dict[str, Any], prefix: str | None = None) -> str:
+    v2 = prefix == "/api" or (prefix is None and "permission" not in data)
+    action_key, targets_key = ("action", "resources") if v2 else ("permission", "patterns")
+    action = data.get(action_key) or data.get("title") or data.get("resource") or data.get("type") or "tool"
+    resources = data.get(targets_key) or []
+    if isinstance(resources, str):
+        resources = [resources]
+    targets = ", ".join(str(resource) for resource in resources)
+    return f"{action}: {targets}" if targets else str(action)
+
+
+def _permission_reply_path(prefix: str, session_id: str, perm_id: str) -> str:
+    if prefix == "/api":
+        return f"/api/session/{session_id}/permission/{perm_id}/reply"
+    return f"/permission/{perm_id}/reply"
+
+
+def _question_fields(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "key": str(index),
+            "title": question.get("header") or question.get("question"),
+            "description": question.get("question"),
+            "type": "multiselect" if question.get("multiple") else "string",
+            "custom": question.get("custom", True),
+            "required": True,
+            "options": [{**option, "value": option["label"]} for option in question.get("options", [])],
+        }
+        for index, question in enumerate(questions)
+    ]
+
+
+def _question_answers(answer: dict[str, Any]) -> list[list[str]]:
+    supplied = answer.get("answers")
+    indexed_keys = [str(index) for index in range(len(answer))]
+    if isinstance(supplied, list) and all(isinstance(values, list) for values in supplied):
+        values_by_question = supplied
+    elif answer.keys() == set(indexed_keys):
+        values_by_question = [answer[key] for key in indexed_keys]
+    else:
+        values_by_question = list(answer.values())
+    return [[value for value in (values if isinstance(values, list) else [values]) if isinstance(value, str) and value]
+            for values in values_by_question]
 
 
 def _opencode_compaction(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -238,6 +294,7 @@ class OpenCodeAdapter(AgentAdapter):
         password: str | None = None,
         command: str = "opencode",
         auto_start: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.allowed_roots = allowed_roots
         self.serve_url = serve_url.rstrip("/")
@@ -248,7 +305,9 @@ class OpenCodeAdapter(AgentAdapter):
         self._username = eff_user
         self._password = eff_pw
         self._auth = httpx.BasicAuth(eff_user, eff_pw) if eff_pw is not None else None
-        self._api_prefix: str | None = None
+        self._transport = transport
+        self._generation: Literal["1.x", "2.x"] | None = None
+        self._global_forms: dict[str, set[str]] = {}
         self._model_context_windows: dict[str, int] = {}
         self._managed_proc: asyncio.subprocess.Process | None = None
         self._managed_lock = asyncio.Lock()
@@ -257,7 +316,8 @@ class OpenCodeAdapter(AgentAdapter):
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(auth=self._auth, timeout=httpx.Timeout(180.0, connect=4.0))
+        options = {"transport": self._transport} if self._transport is not None else {}
+        return httpx.AsyncClient(auth=self._auth, timeout=httpx.Timeout(180.0, connect=4.0), **options)
 
     async def read_subscription_quota(self) -> dict[str, Any]:
         async with self._quota_lock:
@@ -266,20 +326,19 @@ class OpenCodeAdapter(AgentAdapter):
             windows = []
             try:
                 if self._go_api_key:
-                    async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+                    options = {"transport": self._transport} if self._transport is not None else {}
+                    async with httpx.AsyncClient(timeout=6, follow_redirects=False, **options) as client:
                         response = await client.get("https://opencode.ai/zen/go/v1/usage", headers={
                             "Authorization": f"Bearer {self._go_api_key}",
                             "Accept": "application/json",
                             "User-Agent": "Studiolo-Agent-Node",
                         })
-                    response.raise_for_status()
-                    payload = response.json()
+                    payload = self._require_json_or_no_content(response)
                     windows = _go_quota_windows(payload.get("usage") if isinstance(payload, dict) else None, console=False)
                 else:
                     async with self._client() as client:
                         response = await client.get(f"{self.serve_url}/api/experimental/usage/limits", timeout=6)
-                    response.raise_for_status()
-                    payload = response.json()
+                    payload = self._require_json_or_no_content(response)
                     info = payload.get("data") if isinstance(payload, dict) else None
                     windows = _go_quota_windows(info.get("go") if isinstance(info, dict) else None, console=True)
                 status = "ready" if windows else "no_data"
@@ -287,6 +346,8 @@ class OpenCodeAdapter(AgentAdapter):
                 status = "no_data" if exc.response.status_code in (401, 403) else "unavailable"
                 if not self._go_api_key and exc.response.status_code == 404:
                     status = "unsupported"
+            except UnsupportedProtocol:
+                status = "unsupported"
             except (httpx.HTTPError, ValueError):
                 status = "unavailable"
             result = {"status": status, "windows": windows, "checkedAt": int(time.time())}
@@ -338,9 +399,7 @@ class OpenCodeAdapter(AgentAdapter):
                     break
                 try:
                     async with self._client() as c:
-                        prefix = await self._probe_api_prefix(c)
-                        if prefix is not None:
-                            self._api_prefix = prefix
+                        if await self._probe_api_prefix(c) is not None:
                             return
                 except Exception:
                     continue
@@ -357,11 +416,11 @@ class OpenCodeAdapter(AgentAdapter):
 
     @staticmethod
     def _is_json_response(res: httpx.Response) -> bool:
-        if res.status_code != 200:
+        if not res.is_success or res.status_code == 204:
             return False
-        ctype = str(res.headers.get("content-type") or "").lower()
-        if "json" in ctype:
-            return True
+        ctype = res.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ctype:
+            return ctype == "application/json" or ctype.endswith("+json")
         txt = res.text.lstrip()
         return txt.startswith("{") or txt.startswith("[")
 
@@ -378,24 +437,58 @@ class OpenCodeAdapter(AgentAdapter):
             return None
 
     async def _detect_api_prefix(self, client: httpx.AsyncClient) -> str:
-        if self._api_prefix is None:
-            self._api_prefix = await self._probe_api_prefix(client)
-        return self._api_prefix or ""
+        if self._generation is None:
+            self._generation = await self._detect_generation(client)
+        return "/api" if self._generation == "2.x" else ""
+
+    @classmethod
+    def _require_json_or_no_content(cls, res: httpx.Response) -> Any:
+        res.raise_for_status()
+        if res.status_code == 204:
+            return None
+        if cls._is_json_response(res):
+            try:
+                return res.json()
+            except ValueError:
+                pass
+        raise UnsupportedProtocol(f"Expected a JSON response from OpenCode for {res.request.method} {res.request.url.path}")
+
+    async def _detect_generation(self, client: httpx.AsyncClient) -> Literal["1.x", "2.x"] | None:
+        def generation_from_version(version: Any) -> Literal["1.x", "2.x"] | None:
+            match = re.match(r"\s*(\d+)(?:\.|$)", str(version or ""))
+            if not match:
+                return None
+            return "1.x" if match.group(1) == "1" else "2.x" if match.group(1) == "2" else None
+
+        try:
+            info = await client.get(f"{self.serve_url}/api/info", timeout=2)
+            if info.status_code == 404:
+                return "1.x"
+            if info.status_code == 200:
+                payload = self._optional_json(info)
+                if isinstance(payload, dict):
+                    generation = generation_from_version(payload.get("version"))
+                    if generation:
+                        return generation
+        except httpx.HTTPError:
+            pass
+
+        for path in ("/global/health", "/api/health"):
+            try:
+                response = await client.get(f"{self.serve_url}{path}", timeout=2)
+                if response.status_code == 200:
+                    payload = self._optional_json(response)
+                    if isinstance(payload, dict):
+                        return generation_from_version(payload.get("version")) or "1.x"
+            except httpx.HTTPError:
+                continue
+        return None
 
     async def _probe_api_prefix(self, client: httpx.AsyncClient) -> str | None:
-        # A v2 session catalogue does not establish that its prompt runner is usable.
-        for prefix in ("", "/api"):
-            response = await client.get(f"{self.serve_url}{prefix}/session", timeout=6)
-            if self._is_json_response(response):
-                try:
-                    payload = response.json()
-                except ValueError:
-                    continue
-                if isinstance(payload, list) or (prefix and isinstance(payload, dict) and isinstance(payload.get("data"), list)):
-                    return prefix
-            elif response.status_code in (401, 403):
-                response.raise_for_status()
-        return None
+        generation = await self._detect_generation(client)
+        if generation is None:
+            return None
+        return "/api" if generation == "2.x" else ""
 
     async def probe(self) -> AdapterProbe:
         caps = (
@@ -416,18 +509,16 @@ class OpenCodeAdapter(AgentAdapter):
             "context-compact",
         )
         key_quota_caps = (*caps, "subscription-quota") if self._go_api_key else caps
-        await self._ensure_managed_serve()
         try:
+            await self._ensure_managed_serve()
             async with self._client() as c:
-                prefix = await self._probe_api_prefix(c)
-                if prefix == "/api":
-                    self._api_prefix = prefix
-                    return AdapterProbe(provider=self.provider, version="serve-v2", status="ready", capabilities=(*caps, "subscription-quota"))
-                if prefix == "":
-                    self._api_prefix = prefix
-                    return AdapterProbe(provider=self.provider, version="serve-http", status="ready", capabilities=key_quota_caps)
-        except Exception:
-            pass
+                generation = await self._detect_generation(c)
+                self._generation = generation
+                if generation is not None:
+                    capabilities = (*caps, "subscription-quota") if generation == "2.x" else key_quota_caps
+                    return AdapterProbe(provider=self.provider, version=f"opencode-{generation}", status="ready", capabilities=capabilities)
+        except (httpx.HTTPError, OSError, RuntimeError):
+            logger.debug("OpenCode probe failed", exc_info=True)
         return AdapterProbe(provider=self.provider, version="", status="unavailable", capabilities=key_quota_caps)
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -490,9 +581,11 @@ class OpenCodeAdapter(AgentAdapter):
         if not session_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in session_id):
             raise PathOutsideAllowedRootsError("Invalid OpenCode session")
         response = await client.get(f"{self.serve_url}{prefix}/session/{session_id}")
+        if response.status_code == 404:
+            raise _SessionNotFound("Cannot verify the OpenCode session workspace")
         if response.status_code != 200:
             raise PathOutsideAllowedRootsError("Cannot verify the OpenCode session workspace")
-        payload = response.json()
+        payload = self._require_json_or_no_content(response)
         details = payload.get("data", payload) if isinstance(payload, dict) else None
         if not isinstance(details, dict) or details.get("id") != session_id:
             raise PathOutsideAllowedRootsError("Cannot verify the OpenCode session workspace")
@@ -572,13 +665,13 @@ class OpenCodeAdapter(AgentAdapter):
             prefix = await self._detect_api_prefix(c)
             if prefix == "/api":
                 res = await c.post(f"{self.serve_url}/api/session", json={"location": {"directory": str(eff_cwd)}})
-                res.raise_for_status()
-                raw = res.json()
+                raw = self._require_json_or_no_content(res)
                 data = raw.get("data", raw) if isinstance(raw, dict) else {}
             else:
                 res = await c.post(f"{self.serve_url}/session", params={"directory": str(eff_cwd)})
-                res.raise_for_status()
-                data = res.json()
+                data = self._require_json_or_no_content(res)
+            if not isinstance(data, dict):
+                raise UnsupportedProtocol("OpenCode session creation did not return a session object")
             sid = str(data.get("id") or sid_seed)
             return {"sessionId": sid, "provider": self.provider, "cwd": str(eff_cwd), "worktreePath": wt_path, "title": data.get("title") or sid}
 
@@ -798,17 +891,20 @@ class OpenCodeAdapter(AgentAdapter):
             directory = await self._session_directory(c, prefix, session_id)
             if prefix == "/api":
                 await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id, "requestId": request_id, "provider": self.provider})
-                await self._send_prompt_v2(
-                    c,
-                    session_id=session_id,
-                    text=text,
-                    request_id=request_id,
-                    run_id=run_id,
-                    emit=emit,
-                    request_approval=request_approval,
-                    attachments=attachments,
-                    options=options,
-                )
+                try:
+                    await self._send_prompt_v2(
+                        c,
+                        session_id=session_id,
+                        text=text,
+                        request_id=request_id,
+                        run_id=run_id,
+                        emit=emit,
+                        request_approval=request_approval,
+                        attachments=attachments,
+                        options=options,
+                    )
+                finally:
+                    self._global_forms.pop(session_id, None)
                 return
 
             extra_attachments: list[dict[str, Any]] = []
@@ -835,6 +931,22 @@ class OpenCodeAdapter(AgentAdapter):
                 c, session_id=session_id, request_id=request_id, directory=directory,
                 original_text=text, payload=payload, options=options, emit=emit, request_approval=request_approval,
             )
+
+    async def _reply_to_permission(
+        self, client: httpx.AsyncClient, prefix: str, session_id: str, perm_id: str,
+        data: dict[str, Any], approve: ApprovalCallback, *, params: dict[str, str] | None = None,
+    ) -> None:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", perm_id) is None:
+            logger.warning("OpenCode permission request has an invalid ID")
+            return
+        decision = await approve(session_id, perm_id, _permission_description(data, prefix), "medium")
+        reply = {"allow_once": "once", "allow_session": "always"}.get(decision, "reject")
+        path = _permission_reply_path(prefix, session_id, perm_id)
+        response = await client.post(f"{self.serve_url}{path}", params=params, json={"reply": reply})
+        if response.status_code == 404:
+            logger.info("OpenCode permission %s no longer exists in session %s", perm_id, session_id)
+            return
+        self._require_json_or_no_content(response)
 
     async def _send_prompt_v1(
         self, c: httpx.AsyncClient, *, session_id: str, request_id: str, directory: Path,
@@ -998,10 +1110,22 @@ class OpenCodeAdapter(AgentAdapter):
                 if not perm_id or perm_id in seen_permissions:
                     return False
                 seen_permissions.add(perm_id)
-                dec = await request_approval(session_id, perm_id, str(props.get("title") or props.get("type") or "tool"), "medium")
-                resp = "once" if dec == "allow_once" else "always" if dec == "allow_session" else "reject"
-                response = await c.post(f"{self.serve_url}/session/{session_id}/permissions/{perm_id}", params=location, json={"response": resp})
-                response.raise_for_status()
+                await self._reply_to_permission(c, "", session_id, perm_id, props, request_approval, params=location)
+            elif etype == "question.asked" and props.get("sessionID") == session_id:
+                form_id = props.get("id")
+                questions = props.get("questions")
+                if form_id and isinstance(questions, list) and questions:
+                    await emit({
+                        "type": "FormRequest", **scoped, "formId": form_id,
+                        "title": questions[0].get("header") or "需要补充确认信息",
+                        "fields": _question_fields(questions),
+                    })
+            elif etype in ("question.replied", "question.rejected") and props.get("sessionID") == session_id:
+                if props.get("requestID"):
+                    await emit({
+                        "type": "FormResolved", **scoped, "formId": props["requestID"],
+                        "cancelled": etype == "question.rejected",
+                    })
             elif etype == "session.error" and props.get("sessionID") == session_id:
                 # opencode 把模型/额度/上游错误只发在这里（例如 402 Insufficient balance）。
                 # 不转成 Failed 的话，节点会一直等 session.idle，前端就是永远空白的气泡。
@@ -1070,7 +1194,7 @@ class OpenCodeAdapter(AgentAdapter):
             )
             # Connect the event stream before sending. History is read-only recovery for this one POST.
             response = await c.post(f"{self.serve_url}/session/{session_id}/prompt_async", params=location, json=payload)
-            response.raise_for_status()
+            self._require_json_or_no_content(response)
             await emit({"type": "Accepted", "provider": self.provider, **scoped})
 
             last_progress = time.monotonic()
@@ -1167,14 +1291,11 @@ class OpenCodeAdapter(AgentAdapter):
         options: dict[str, str] | None = None,
     ) -> None:
         if options and options.get("agent"):
-            try:
-                a_res = await c.post(
-                    f"{self.serve_url}/api/session/{session_id}/agent",
-                    json={"agent": options["agent"]},
-                )
-                a_res.raise_for_status()
-            except Exception:
-                pass
+            a_res = await c.post(
+                f"{self.serve_url}/api/session/{session_id}/agent",
+                json={"agent": options["agent"]},
+            )
+            self._require_json_or_no_content(a_res)
         if options and options.get("model"):
             raw_m = options["model"]
             if "/" in raw_m:
@@ -1185,7 +1306,7 @@ class OpenCodeAdapter(AgentAdapter):
             if options.get("effort"):
                 model_obj["variant"] = options["effort"]
             m_res = await c.post(f"{self.serve_url}/api/session/{session_id}/model", json={"model": model_obj})
-            m_res.raise_for_status()
+            self._require_json_or_no_content(m_res)
 
         v2_files: list[dict[str, Any]] = []
         extra_attachments: list[dict[str, Any]] = []
@@ -1206,13 +1327,15 @@ class OpenCodeAdapter(AgentAdapter):
         if v2_files:
             prompt["files"] = v2_files
         tool_meta: dict[str, dict[str, Any]] = {}
+        seen_permissions: set[str] = set()
+        global_forms = self._global_forms.setdefault(session_id, set())
         has_text_emitted = False
 
         # This is a turn event stream, so a silent tool must not hit the request read timeout.
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
         async with c.stream("GET", f"{self.serve_url}/api/event", timeout=stream_timeout) as stream:
             p_res = await c.post(f"{self.serve_url}/api/session/{session_id}/prompt", json={"prompt": prompt})
-            p_res.raise_for_status()
+            self._require_json_or_no_content(p_res)
             async for line in stream.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -1223,8 +1346,11 @@ class OpenCodeAdapter(AgentAdapter):
                 etype = str(evt.get("type") or "")
                 data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
                 form_obj = data.get("form") if isinstance(data.get("form"), dict) else {}
-                evt_sid = data.get("sessionID") or form_obj.get("sessionID")
-                if evt_sid and evt_sid != session_id:
+                evt_sid = form_obj.get("sessionID") or data.get("sessionID")
+                global_form = evt_sid == "global" and (
+                    etype == "form.created" or (etype in ("form.replied", "form.cancelled") and data.get("id") in global_forms)
+                )
+                if evt_sid and evt_sid != session_id and not global_form:
                     continue
 
                 if etype == "session.compaction.ended" and evt_sid == session_id:
@@ -1359,18 +1485,24 @@ class OpenCodeAdapter(AgentAdapter):
                         )
                     )
                 elif etype == "form.created" and form_obj:
+                    form_id = str(form_obj.get("id") or "")
+                    if not form_id:
+                        continue
+                    if global_form:
+                        global_forms.add(form_id)
                     await emit(
                         {
                             "type": "FormRequest",
                             "sessionId": session_id,
                             "runId": run_id,
                             "requestId": request_id,
-                            "formId": str(form_obj.get("id") or ""),
+                            "formId": form_id,
                             "title": str(form_obj.get("title") or "需要补充确认信息"),
                             "fields": form_obj.get("fields") or [],
                         }
                     )
                 elif etype in ("form.replied", "form.cancelled") and data.get("id"):
+                    global_forms.discard(str(data["id"]))
                     await emit(
                         {
                             "type": "FormResolved",
@@ -1409,10 +1541,9 @@ class OpenCodeAdapter(AgentAdapter):
                             )
                 elif etype == "permission.asked":
                     perm_id = str(data.get("id") or "")
-                    cmd_desc = str(data.get("title") or data.get("permission") or data.get("resource") or data.get("type") or "tool")
-                    dec = await request_approval(session_id, perm_id, cmd_desc, "medium")
-                    decision = "once" if dec == "allow_once" else "always" if dec == "allow_session" else "reject"
-                    await c.post(f"{self.serve_url}/api/session/{session_id}/permission/{perm_id}/reply", json={"decision": decision})
+                    if perm_id and perm_id not in seen_permissions:
+                        seen_permissions.add(perm_id)
+                        await self._reply_to_permission(c, "/api", session_id, perm_id, data, request_approval)
                 elif etype == "session.renamed" and data.get("title"):
                     await emit({"type": "SessionRenamed", "sessionId": session_id, "title": str(data["title"])})
                 elif etype == "session.execution.failed":
@@ -1432,15 +1563,8 @@ class OpenCodeAdapter(AgentAdapter):
 
     async def list_agents(self) -> list[dict[str, Any]]:
         async with self._client() as c:
-            prefix = await self._detect_api_prefix(c)
-            if prefix != "/api":
-                # 兜底直接探测 /api/agent，兼容未预先挂载 /api/session 的服务端或测试桩
-                res = await c.get(f"{self.serve_url}/api/agent")
-                if not self._is_json_response(res):
-                    return []
-            else:
-                res = await c.get(f"{self.serve_url}/api/agent")
-            if res.status_code != 200:
+            res = await c.get(f"{self.serve_url}/api/agent")
+            if not self._is_json_response(res):
                 return []
             raw = res.json() or {}
             rows = raw.get("data", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -1476,6 +1600,19 @@ class OpenCodeAdapter(AgentAdapter):
                     return [item for item in data if isinstance(item, dict)]
             return []
 
+    async def _cancel_v2_form(self, client: httpx.AsyncClient, url: str) -> httpx.Response | None:
+        document = self._optional_json(await client.get(f"{self.serve_url}/doc", timeout=2))
+        paths = document.get("paths") if isinstance(document, dict) else None
+        if not isinstance(paths, dict):
+            return await client.delete(url)
+        for path, operations in paths.items():
+            if isinstance(operations, dict) and "delete" in operations and re.fullmatch(r"/api/session/\{[^/]+\}/form/\{[^/]+\}", path):
+                return await client.delete(url)
+        for path, operations in paths.items():
+            if isinstance(operations, dict) and "post" in operations and re.fullmatch(r"/api/session/\{[^/]+\}/form/\{[^/]+\}/reject", path):
+                return await client.post(f"{url}/reject")
+        return None
+
     async def reply_form(
         self,
         *,
@@ -1484,19 +1621,30 @@ class OpenCodeAdapter(AgentAdapter):
         answer: dict[str, Any] | None = None,
         cancel: bool = False,
     ) -> dict[str, Any]:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", form_id) is None:
+            raise ValueError("Invalid OpenCode form ID")
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
-            await self._session_directory(c, prefix, session_id)
-            if prefix != "/api":
-                return {"sessionId": session_id, "formId": form_id, "cancelled": cancel}
-            if cancel:
-                res = await c.delete(f"{self.serve_url}/api/session/{session_id}/form/{form_id}")
+            if self._generation is None:
+                return {"supported": False}
+            directory = await self._session_directory(c, prefix, session_id)
+            if prefix == "/api":
+                form_session = "global" if form_id in self._global_forms.get(session_id, ()) else session_id
+                url = f"{self.serve_url}/api/session/{form_session}/form/{form_id}"
+                if cancel:
+                    res = await self._cancel_v2_form(c, url)
+                else:
+                    res = await c.post(f"{url}/reply", json={"answer": answer or {}})
             else:
+                action = "reject" if cancel else "reply"
                 res = await c.post(
-                    f"{self.serve_url}/api/session/{session_id}/form/{form_id}/reply",
-                    json={"answer": answer or {}},
+                    f"{self.serve_url}/question/{form_id}/{action}",
+                    params={"directory": str(directory)},
+                    json=None if cancel else {"answers": _question_answers(answer or {})},
                 )
-            res.raise_for_status()
+            if res is None or res.status_code in (404, 405, 501):
+                return {"supported": False}
+            self._require_json_or_no_content(res)
             return {"sessionId": session_id, "formId": form_id, "cancelled": cancel}
 
     async def cancel(self, *, session_id: str, run_id: str | None = None) -> None:
@@ -1507,22 +1655,26 @@ class OpenCodeAdapter(AgentAdapter):
                 response = await c.post(f"{self.serve_url}/api/session/{session_id}/interrupt")
             else:
                 response = await c.post(f"{self.serve_url}/session/{session_id}/abort", params={"directory": str(directory)})
-            response.raise_for_status()
+            self._require_json_or_no_content(response)
 
     async def rename_session(self, *, session_id: str, title: str) -> dict[str, Any]:
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
             await self._session_directory(c, prefix, session_id)
             res = await c.patch(f"{self.serve_url}{prefix}/session/{session_id}", json={"title": title})
-            if res.status_code < 400:
-                return {"sessionId": session_id, "title": title}
+            self._require_json_or_no_content(res)
         return {"sessionId": session_id, "title": title}
 
     async def delete_session(self, *, session_id: str) -> None:
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
-            await self._session_directory(c, prefix, session_id)
-            await c.delete(f"{self.serve_url}{prefix}/session/{session_id}")
+            try:
+                await self._session_directory(c, prefix, session_id)
+            except _SessionNotFound:
+                return
+            res = await c.delete(f"{self.serve_url}{prefix}/session/{session_id}")
+            if res.status_code != 404:
+                self._require_json_or_no_content(res)
 
     async def compact_session(self, *, session_id: str) -> dict[str, Any]:
         existing = {row["id"] for row in await self.get_history(session_id=session_id, limit=8) if row.get("systemEvents")}
@@ -1541,6 +1693,7 @@ class OpenCodeAdapter(AgentAdapter):
                 res = await c.post(f"{self.serve_url}/session/{session_id}/summarize", params=location, json=body)
             if not res.is_success:
                 return {"supported": False, "message": "OpenCode 未接受上下文压缩请求"}
+            self._require_json_or_no_content(res)
         for delay in (0, 0.25, 0.75, 1.5, 2.5):
             if delay:
                 await asyncio.sleep(delay)
