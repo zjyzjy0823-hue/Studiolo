@@ -52,8 +52,8 @@ reasoning_text_ids: set[str] = field(default_factory=set)
   - emit `ThoughtDelta`（保持现状）；
   - 把 `item_id` 加入 `reasoning_summary_ids`。
 - `item/reasoning/textDelta`：
-  - 如果 `item_id` 已在 `reasoning_summary_ids` 或 `reasoning_text_ids`，忽略（避免同一段思考重复）；
-  - 否则 emit `ThoughtDelta`，加入 `reasoning_text_ids`。
+  - 同一个 item 的 summary/text 二选一：先到的 channel 的每个 chunk 都发，后到 channel 忽略；
+  - 不要因为 `item_id` 已在 `reasoning_text_ids` 就丢掉后续 text chunk。
 - 无 `itemId` 时按 `contentIndex` 或 `""` 作为 key；不要因为缺字段抛错。
 
 ### B. MCP progress

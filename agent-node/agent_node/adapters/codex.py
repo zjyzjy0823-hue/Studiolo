@@ -65,6 +65,8 @@ class ActiveTurn:
     early: deque[tuple[str, dict[str, Any]]] = field(default_factory=deque)
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     approvals: dict[int | str, asyncio.Task[Any]] = field(default_factory=dict)
+    reasoning_summary_ids: set[str] = field(default_factory=set)
+    reasoning_text_ids: set[str] = field(default_factory=set)
 
     def cancel_approvals(self) -> None:
         for task in self.approvals.values():
@@ -117,6 +119,31 @@ def _parse_unified_diff_text(diff_text: str) -> dict[str, Any]:
         "summary": {"filesChanged": len(files), "additions": total_add, "deletions": total_del},
         "isGitRepo": True,
     }
+
+
+def _diff_snapshot_from_patch(changes: list[dict[str, Any]]) -> dict[str, Any]:
+    status_by_kind = {"add": "A", "delete": "D", "update": "M"}
+    files = []
+    total_add = 0
+    total_del = 0
+    for change in changes:
+        kind = change.get("kind")
+        if isinstance(kind, dict):
+            kind = kind.get("type")
+        patch = change["diff"]
+        lines = patch.splitlines()
+        additions = sum(line.startswith("+") and not line.startswith("+++") for line in lines)
+        deletions = sum(line.startswith("-") and not line.startswith("---") for line in lines)
+        files.append({
+            "path": change["path"],
+            "status": status_by_kind.get(str(kind), "M"),
+            "additions": additions,
+            "deletions": deletions,
+            "patch": patch,
+        })
+        total_add += additions
+        total_del += deletions
+    return {"files": files, "additions": total_add, "deletions": total_del}
 
 
 def _quota_windows(raw: Any) -> list[dict[str, Any]]:
@@ -665,8 +692,18 @@ class CodexAdapter(AgentAdapter):
                 active.last_error = str(message)
         elif method == "item/agentMessage/delta":
             await emit({"type": "TextDelta", "sessionId": thread_id, "text": str(params.get("delta") or "")})
-        elif method == "item/reasoning/summaryTextDelta":
-            await emit({"type": "ThoughtDelta", "sessionId": thread_id, "text": str(params.get("delta") or "")})
+        elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            item_id = params.get("itemId") or params.get("contentIndex", "")
+            item_key = str(item_id) if item_id is not None else ""
+            if method == "item/reasoning/summaryTextDelta":
+                if item_key in active.reasoning_text_ids:
+                    return
+                active.reasoning_summary_ids.add(item_key)
+            else:
+                if item_key in active.reasoning_summary_ids:
+                    return
+                active.reasoning_text_ids.add(item_key)
+            await emit({"type": "ThoughtDelta", "text": str(params.get("delta") or "")})
         elif method == "item/started":
             item = params.get("item") or {}
             itype = str(item.get("type") or "")
@@ -705,6 +742,21 @@ class CodexAdapter(AgentAdapter):
                         delta_output=delta,
                     )
                 )
+        elif method == "item/mcpToolCall/progress":
+            call_id = str(params.get("itemId") or "")
+            message = str(params.get("message") or "")
+            if call_id and message:
+                tmeta = active.tools.get(call_id, {})
+                await emit(
+                    build_tool_call_update(
+                        session_id=thread_id,
+                        call_id=call_id,
+                        name=tmeta.get("name") or "mcpToolCall",
+                        status="running",
+                        title=tmeta.get("title") or "mcpToolCall",
+                        delta_output=message,
+                    )
+                )
         elif method == "item/completed":
             item = params.get("item") or {}
             itype = str(item.get("type") or "")
@@ -739,6 +791,9 @@ class CodexAdapter(AgentAdapter):
                         duration_ms=duration_ms,
                     )
                 )
+        elif method == "item/plan/delta":
+            # turn/plan/updated carries the full snapshot. Experimental deltas can assemble an incorrect plan.
+            logger.debug("Codex plan delta itemId=%r length=%d", params.get("itemId"), len(str(params.get("delta") or "")))
         elif method == "turn/plan/updated":
             raw_plan = params.get("plan") or params.get("steps") or []
             if isinstance(raw_plan, list):
@@ -752,6 +807,11 @@ class CodexAdapter(AgentAdapter):
                     if isinstance(s, dict) and str(s.get("step") or s.get("content") or s.get("title") or "").strip()
                 ]
                 await emit(build_todo_updated_event(session_id=thread_id, items=items, run_id=run_id_active, request_id=req_id_active))
+        elif method == "item/fileChange/patchUpdated":
+            changes = params.get("changes") or []
+            if changes:
+                parsed = _diff_snapshot_from_patch(changes)
+                await emit({"type": "DiffSnapshot", "perTurn": True, **parsed})
         elif method == "turn/diff/updated":
             diff_text = str(params.get("diff") or "")
             if diff_text.strip():
