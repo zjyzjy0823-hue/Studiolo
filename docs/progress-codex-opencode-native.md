@@ -19,7 +19,7 @@
 | M2e | OpenCode v2 断流 durable history 对账 | `f80a1c1` | 定向 27 passed / 1 pre-existing；全量 319 passed / 1 pre-existing | ✅ |
 | M3a | Codex MCP 只读状态 | `b1a85e3` | 根 `.venv` 全量 331 passed；`mcp` capability 已声明 | ✅ |
 | M3b | Codex/OpenCode 原生 fork 接口 | `f85702d` | 定向 36 passed；根 `.venv` 全量 352 passed | ✅ |
-| M3c | 前端切换原生 fork（失败回退上下文种子） | — | 待开工 | ⬜ |
+| M3c | 前端切换原生 fork（失败回退上下文种子） | `3aa9c1d` | `test:fleet` 73 passed；build 通过 | ✅ |
 | M3d | Skills/Config（两 provider） | — | 待开工 | ⬜ |
 | M3e | auth/额度面板/2.x service | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
@@ -144,6 +144,16 @@
 | daemon `session.fork` | ✅ | 返回 `SessionForked`，登记 checkout |
 | 前端切换 | ⬜ | 仍走上下文种子 fork，下一步接 |
 | revert | ⬜ | 本阶段未做，语义复杂 |
+
+### M3c 落地（前端原生 fork）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 尾部消息原生 fork | ✅ | Codex 用 `lastTurnId`，OpenCode 用 `messageID` |
+| 中间消息 | ⬜ | 仍走上下文种子 fork，避免消息 ID 映射不确定 |
+| `SessionForked` | ✅ | 与 `SessionOpened` 共用注册流程 |
+| 历史 | ✅ | 原生 fork 后拉上游历史，不复制本地伪 ID |
+| 回退 | ✅ | 上游 Error/发送失败自动走 `session.open` + context seed |
 
 ### 契约与测试
 
