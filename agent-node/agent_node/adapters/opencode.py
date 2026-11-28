@@ -309,6 +309,7 @@ class OpenCodeAdapter(AgentAdapter):
         self._generation: Literal["1.x", "2.x"] | None = None
         self._global_forms: dict[str, set[str]] = {}
         self._model_context_windows: dict[str, int] = {}
+        self._model_efforts: dict[str, set[str]] = {}
         self._managed_proc: asyncio.subprocess.Process | None = None
         self._managed_lock = asyncio.Lock()
         self._go_api_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
@@ -536,6 +537,7 @@ class OpenCodeAdapter(AgentAdapter):
                            if isinstance(v, str) or (isinstance(v, dict) and v.get("id"))]
             else:
                 efforts = []
+            self._model_efforts.setdefault(full_id, set()).update(efforts)
             ctx = (row.get("limit") or {}).get("context")
             if isinstance(ctx, int) and ctx > 0:
                 self._model_context_windows[full_id] = ctx
@@ -566,6 +568,20 @@ class OpenCodeAdapter(AgentAdapter):
         return [{**row, "label": f"{row['provider']} · {row['label']}"}
                 if row["provider"] and counts[row["id"].split("/", 1)[-1]] > 1 else row
                 for row in models.values()]
+
+    @staticmethod
+    def _split_model_id(model_id: str) -> tuple[str, str]:
+        if "/" in model_id:
+            provider, model = model_id.split("/", 1)
+            return provider, model
+        return "opencode-go", model_id
+
+    def _validate_model_variant(self, model_id: str, effort: str | None) -> None:
+        if not model_id or not effort:
+            return
+        allowed = self._model_efforts.get(model_id)
+        if allowed and effort not in allowed:
+            raise ValueError(f"模型 {model_id} 不支持档位 {effort}；可选：{', '.join(sorted(allowed))}")
 
     def _allowed_session_directory(self, session: dict[str, Any]) -> Path:
         location = session.get("location")
@@ -674,6 +690,20 @@ class OpenCodeAdapter(AgentAdapter):
                 raise UnsupportedProtocol("OpenCode session creation did not return a session object")
             sid = str(data.get("id") or sid_seed)
             return {"sessionId": sid, "provider": self.provider, "cwd": str(eff_cwd), "worktreePath": wt_path, "title": data.get("title") or sid}
+
+    async def set_session_model(self, *, session_id: str, model_id: str) -> dict[str, Any] | None:
+        async with self._client() as c:
+            prefix = await self._detect_api_prefix(c)
+            if prefix != "/api":
+                return None
+            await self._session_directory(c, prefix, session_id)
+            provider, model = self._split_model_id(model_id)
+            res = await c.post(
+                f"{self.serve_url}{prefix}/session/{session_id}/model",
+                json={"model": {"providerID": provider, "id": model}},
+            )
+            self._require_json_or_no_content(res)
+        return {"currentModel": model_id}
 
     async def get_todo(self, *, session_id: str) -> list[dict[str, Any]] | None:
         async with self._client() as c:
@@ -988,9 +1018,10 @@ class OpenCodeAdapter(AgentAdapter):
             prompt_text = merge_prompt_with_attachments(text, extra_attachments)
             payload: dict[str, Any] = {"parts": [{"type": "text", "text": prompt_text}, *file_parts]}
             if options and options.get("model"):
-                provider, model = options["model"].split("/", 1)
+                provider, model = self._split_model_id(options["model"])
                 payload["model"] = {"providerID": provider, "modelID": model}
                 if options.get("effort"):
+                    self._validate_model_variant(f"{provider}/{model}", options["effort"])
                     payload["variant"] = options["effort"]
             await self._send_prompt_v1(
                 c, session_id=session_id, request_id=request_id, directory=directory,
@@ -1362,13 +1393,10 @@ class OpenCodeAdapter(AgentAdapter):
             )
             self._require_json_or_no_content(a_res)
         if options and options.get("model"):
-            raw_m = options["model"]
-            if "/" in raw_m:
-                prov_id, mod_id = raw_m.split("/", 1)
-                model_obj: dict[str, Any] = {"providerID": prov_id, "id": mod_id}
-            else:
-                model_obj = {"providerID": "opencode-go", "id": raw_m}
+            provider, model = self._split_model_id(options["model"])
+            model_obj = {"providerID": provider, "id": model}
             if options.get("effort"):
+                self._validate_model_variant(f"{provider}/{model}", options["effort"])
                 model_obj["variant"] = options["effort"]
             m_res = await c.post(f"{self.serve_url}/api/session/{session_id}/model", json={"model": model_obj})
             self._require_json_or_no_content(m_res)
