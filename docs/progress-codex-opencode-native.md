@@ -20,7 +20,7 @@
 | M3a | Codex MCP 只读状态 | `b1a85e3` | 根 `.venv` 全量 331 passed；`mcp` capability 已声明 | ✅ |
 | M3b | Codex/OpenCode 原生 fork 接口 | `f85702d` | 定向 36 passed；根 `.venv` 全量 352 passed | ✅ |
 | M3c | 前端切换原生 fork（失败回退上下文种子） | `3aa9c1d` | `test:fleet` 73 passed；build 通过 | ✅ |
-| M3d | Skills/Config（两 provider） | — | 待开工 | ⬜ |
+| M3d | Skills/Config 只读面（两 provider） | `dbf48d9` | 定向 46 passed；根 `.venv` 全量 383 passed | ✅ |
 | M3e | auth/额度面板/2.x service | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -154,6 +154,20 @@
 | `SessionForked` | ✅ | 与 `SessionOpened` 共用注册流程 |
 | 历史 | ✅ | 原生 fork 后拉上游历史，不复制本地伪 ID |
 | 回退 | ✅ | 上游 Error/发送失败自动走 `session.open` + context seed |
+
+### M3d 落地（Skills / Config）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| Codex `skills/list` | ✅ | 多 cwd 扁平化，title 取 `interface.displayName` |
+| Codex `config/read` | ✅ | 返回 config + layers |
+| OpenCode 1.x `/skill` | ✅ | `{name,description,location,content}` 归一化 |
+| OpenCode 2.x `/api/skill` | ✅ | `data` 列表归一化 |
+| OpenCode `/config` | ✅ | 1.x/2.x 共用 |
+| daemon 只读命令 | ✅ | `provider.skills.list` / `provider.config.read` |
+| 配置脱敏 | ✅ | 递归 redact token/secret/password/credential 等 |
+| 写入/安装 | ⬜ | 本阶段不做 |
+| UI 面板 | ⬜ | 只有 daemon 接口，前端未接 |
 
 ### 契约与测试
 
