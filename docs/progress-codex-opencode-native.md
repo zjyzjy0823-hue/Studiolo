@@ -21,7 +21,7 @@
 | M3b | Codex/OpenCode 原生 fork 接口 | `f85702d` | 定向 36 passed；根 `.venv` 全量 352 passed | ✅ |
 | M3c | 前端切换原生 fork（失败回退上下文种子） | `3aa9c1d` | `test:fleet` 73 passed；build 通过 | ✅ |
 | M3d | Skills/Config 只读面（两 provider） | `dbf48d9` | 定向 46 passed；根 `.venv` 全量 383 passed | ✅ |
-| M3e | auth/额度面板/2.x service | — | 待开工 | ⬜ |
+| M3e | 账号/用量/认证/托管服务只读面 | `3169ed0` | 定向 61 passed；根 `.venv` 全量 429 passed | ✅ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
 ---
@@ -168,6 +168,17 @@
 | 配置脱敏 | ✅ | 递归 redact token/secret/password/credential 等 |
 | 写入/安装 | ⬜ | 本阶段不做 |
 | UI 面板 | ⬜ | 只有 daemon 接口，前端未接 |
+
+### M3e 落地（账号 / 服务）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| Codex `account/read` | ✅ | 只返回 type/email/planType/workspaceName |
+| Codex `account/usage/read` | ✅ | summary + 最近 90 天 buckets |
+| OpenCode `/provider` + `/provider/auth` | ✅ | providers/connected/default/authMethods |
+| OpenCode 托管服务状态 | ✅ | serveUrl（去 userinfo/query）、autoStart、managed、pid |
+| daemon 命令 | ✅ | `provider.account.read` / `.usage.read` / `.auth.read` / `.service.status` |
+| 登录/登出/OAuth | ⬜ | 明确不做，避免碰凭据 |
 
 ### 契约与测试
 
