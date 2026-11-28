@@ -23,7 +23,8 @@
 | M3d | Skills/Config 只读面（两 provider） | `dbf48d9` | 定向 46 passed；根 `.venv` 全量 383 passed | ✅ |
 | M3e | 账号/用量/认证/托管服务只读面 | `3169ed0` | 定向 61 passed；根 `.venv` 全量 429 passed | ✅ |
 | M4a | 真实 E2E 冒烟 + 托管启动就绪 | `0fe4b0b` | 真实审批 Codex 1 / OpenCode 1；全量 436 passed | ✅ |
-| M4b | chaos / 指标 / 政策开关 | — | 待开工 | ⬜ |
+| M4b | 政策开关 + chaos 回归 | `96e59a9` | 定向 21 passed；根 `.venv` 全量 457 passed | ✅ |
+| M4b2 | 指标/耗时/脱敏日志 | — | 待开工 | ⬜ |
 | M4c | epoch 尾巴 / 忙时降级 | — | 待开工 | ⬜ |
 | M4d | 发布检查 | — | 待开工 | ⬜ |
 
@@ -193,6 +194,18 @@
 | OpenCode 真实审批 | ✅ | `permission: ask` 触发，回调 1 次 |
 | 托管启动竞态 | ✅ | 等 `/provider` JSON 再返回 |
 | E2E 脚本 | ✅ | `scripts/e2e_native_smoke.py --with-prompts` |
+
+### M4b 落地（政策 / chaos）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 部署政策 | ✅ | `local/open_source` 才允许 Codex app-server |
+| 商业/托管 | ✅ | probe 标记 unavailable |
+| 未知 server request | ✅ | 非阻塞返回 None，阻塞抛错 |
+| Codex initialize 超时 | ✅ | 停进程、清 `_proc`、抛 RuntimeError |
+| OpenCode 事件流 500 | ✅ | 发 prompt 前直接 Failed(`upstream_error`) |
+| HTML 200 | ✅ | generation/history/skills/config 均不被误判 |
+| 指标/耗时 | ⬜ | 尚未接 metrics |
 
 ### 契约与测试
 
