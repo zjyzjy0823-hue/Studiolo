@@ -1264,6 +1264,11 @@ class AgentNodeDaemon:
                 if result is None:
                     raise ValueError(f"上游未返回{label}")
                 await send_back({"type": snapshot_type, "provider": provider, field_name: result})
+            elif cmd == "provider.metrics.snapshot":
+                metrics = getattr(adapter, "metrics", None)
+                if metrics is None:
+                    raise ValueError("当前适配器没有指标")
+                await send_back({"type": "ProviderMetricsSnapshot", "provider": provider, "metrics": metrics.snapshot()})
             elif cmd == "rules.list":
                 sid = str(frame.get("sessionId") or "")
                 target_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))
@@ -2202,7 +2207,7 @@ class AgentNodeDaemon:
                     "type": "Failed",
                     "code": "node_execution_error",
                     "provider": provider,
-                    "sessionId": frame.get("sessionId"),
+                    "sessionId": None if cmd == "provider.metrics.snapshot" else frame.get("sessionId"),
                     **({"requestId": frame.get("requestId")} if frame.get("requestId") else {}),
                     "message": detail,
                 }

@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..config import ensure_allowed_path
+from ..metrics import MetricsRegistry
 from ..policy import DeploymentPolicy
 from .base import (
     AdapterProbe,
@@ -260,6 +261,7 @@ class CodexAdapter(AgentAdapter):
         self.allowed_roots = allowed_roots
         self.command = command
         self.policy = policy if policy is not None else DeploymentPolicy.from_env()
+        self.metrics = MetricsRegistry()
         self._proc: StdioJsonRpcProcess | None = None
         self._defaults: dict[str, dict[str, Any]] = {}
         self._turns: dict[str, ActiveTurn] = {}
@@ -712,17 +714,21 @@ class CodexAdapter(AgentAdapter):
         attachments: list[dict[str, Any]] | None = None,
         options: dict[str, str] | None = None,
     ) -> None:
-        proc = await self._ensure_proc()
-        options = options or {}
-        overrides: dict[str, Any] = {k: options[k] for k in ("model", "effort") if options.get(k)}
-        if options.get("readOnly"):
-            overrides.update(sandboxPolicy={"type": "readOnly"}, approvalPolicy="never")
-        if session_id in self._turns:
-            raise ValueError("当前会话已有任务运行中")
-        turn = ActiveTurn(request_id, "", emit, request_approval, asyncio.get_running_loop().create_future())
-        self._turns[session_id] = turn
-        transport_closed = asyncio.create_task(proc.wait_closed())
+        started = time.monotonic()
+        self.metrics.inc("prompts")
+        turn = None
+        transport_closed = None
         try:
+            proc = await self._ensure_proc()
+            options = options or {}
+            overrides: dict[str, Any] = {k: options[k] for k in ("model", "effort") if options.get(k)}
+            if options.get("readOnly"):
+                overrides.update(sandboxPolicy={"type": "readOnly"}, approvalPolicy="never")
+            if session_id in self._turns:
+                raise ValueError("当前会话已有任务运行中")
+            turn = ActiveTurn(request_id, "", emit, request_approval, asyncio.get_running_loop().create_future())
+            self._turns[session_id] = turn
+            transport_closed = asyncio.create_task(proc.wait_closed())
             image_inputs: list[dict[str, Any]] = []
             extra_attachments: list[dict[str, Any]] = []
             for att in attachments or []:
@@ -764,11 +770,13 @@ class CodexAdapter(AgentAdapter):
                 raise RuntimeError("Codex app-server 连接在本轮完成前关闭")
             await turn.done
         finally:
-            self._turns.pop(session_id, None)
-            turn.cancel_approvals()
-            transport_closed.cancel()
-            turn.done.cancel()
-            await asyncio.gather(transport_closed, return_exceptions=True)
+            self.metrics.observe("prompt_duration_ms", (time.monotonic() - started) * 1000)
+            if turn is not None and transport_closed is not None:
+                self._turns.pop(session_id, None)
+                turn.cancel_approvals()
+                transport_closed.cancel()
+                turn.done.cancel()
+                await asyncio.gather(transport_closed, return_exceptions=True)
 
     async def steer(self, *, session_id: str, text: str) -> bool:
         turn = self._turns.get(session_id)
@@ -868,6 +876,7 @@ class CodexAdapter(AgentAdapter):
         await self._dispatch_notification(thread_id, turn, method, params)
 
     async def _dispatch_notification(self, thread_id: str, active: ActiveTurn, method: str, params: dict[str, Any]) -> None:
+        self.metrics.inc("notifications")
         run_id_active = active.run_id
         req_id_active = active.request_id
         notified_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -1089,8 +1098,10 @@ class CodexAdapter(AgentAdapter):
                 active.done.set_result(None)
 
     async def _on_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        self.metrics.inc("server_requests")
         decision = "deny"
         if method in APPROVAL_METHODS:
+            self.metrics.inc("approvals")
             sid = str(params.get("threadId") or params.get("conversationId") or "")
             active = self._turns.get(sid)
             turn_id = params.get("turnId")

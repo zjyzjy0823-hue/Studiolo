@@ -19,6 +19,7 @@ from uuid import uuid4
 import httpx
 
 from ..config import PathOutsideAllowedRootsError, ensure_allowed_path
+from ..metrics import MetricsRegistry
 from .base import (
     AdapterProbe,
     AgentAdapter,
@@ -302,6 +303,7 @@ class OpenCodeAdapter(AgentAdapter):
         self.serve_url = serve_url.rstrip("/")
         self.command = command
         self.auto_start = auto_start
+        self.metrics = MetricsRegistry()
         eff_pw = password if password is not None else os.environ.get("OPENCODE_SERVER_PASSWORD")
         eff_user = username or os.environ.get("OPENCODE_SERVER_USERNAME") or "opencode"
         self._username = eff_user
@@ -1104,6 +1106,35 @@ class OpenCodeAdapter(AgentAdapter):
         attachments: list[dict[str, Any]] | None = None,
         options: dict[str, str] | None = None,
     ) -> None:
+        started = time.monotonic()
+        self.metrics.inc("prompts")
+        try:
+            await self._send_prompt_impl(
+                session_id=session_id,
+                text=text,
+                request_id=request_id,
+                emit=emit,
+                request_approval=request_approval,
+                attachments=attachments,
+                options=options,
+            )
+        except Exception:
+            self.metrics.inc("prompt_failures")
+            raise
+        finally:
+            self.metrics.observe("prompt_duration_ms", (time.monotonic() - started) * 1000)
+
+    async def _send_prompt_impl(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        request_id: str,
+        emit: EventEmitter,
+        request_approval: ApprovalCallback,
+        attachments: list[dict[str, Any]] | None = None,
+        options: dict[str, str] | None = None,
+    ) -> None:
         run_id = request_id
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
@@ -1156,6 +1187,7 @@ class OpenCodeAdapter(AgentAdapter):
         self, client: httpx.AsyncClient, prefix: str, session_id: str, perm_id: str,
         data: dict[str, Any], approve: ApprovalCallback, *, params: dict[str, str] | None = None,
     ) -> None:
+        self.metrics.inc("permission_requests")
         if re.fullmatch(r"[A-Za-z0-9_-]+", perm_id) is None:
             logger.warning("OpenCode permission request has an invalid ID")
             return
@@ -1500,6 +1532,7 @@ class OpenCodeAdapter(AgentAdapter):
     async def _reconcile_v2_terminal(
         self, client: httpx.AsyncClient, *, session_id: str, after: int | None,
     ) -> dict[str, Any] | None:
+        self.metrics.inc("stream_reconciles")
         params = {"limit": "100"}
         if type(after) is int and after > 0:
             params["after"] = str(after)
@@ -1581,6 +1614,7 @@ class OpenCodeAdapter(AgentAdapter):
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
         async with c.stream("GET", f"{self.serve_url}/api/event", timeout=stream_timeout) as stream:
             if stream.status_code != 200:
+                self.metrics.inc("upstream_errors")
                 await emit({
                     "type": "Failed", "provider": self.provider, "sessionId": session_id,
                     "runId": run_id, "requestId": request_id,
