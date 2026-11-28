@@ -141,20 +141,37 @@ class FakeAgy:
         self.text(sid, "agent_message_chunk", "hello ")
         if text == "wait":
             return
+        if os.getenv("FAKE_AGY_UPDATE_STEPS"):
+            steps = [{"title": "Inspect", "status": "done"}, {"title": "Test", "status": "in_progress"},
+                     {"title": "Review"}]
+            self.update(sid, "tool_call", toolCallId="call-steps", title="Run update_steps", kind="other",
+                        rawInput={"steps": steps})
+            self.update(sid, "tool_call_update", toolCallId="call-steps", status="in_progress",
+                        rawInput={"steps": [{"title": "Do not replay", "status": "done"}]})
+            self.update(sid, "tool_call_update", toolCallId="call-steps", status="completed")
+        if client_request := os.getenv("FAKE_AGY_CLIENT_REQUEST"):
+            request = json.loads(client_request)
+            self.permissions["client-request"] = (sid, "client-request")
+            write_frame(id="client-request", method=request["method"], params={"sessionId": sid, **request.get("params", {})})
+            return
         tool = {"toolCallId": "call-execute", "title": "List files", "name": "run_command", "kind": "execute",
                 "status": "pending", "rawInput": {"CommandLine": "ls"}}
         if text == "interaction":
-            tool["toolCallId"] = "interaction_choice"
+            tool = {"toolCallId": "interaction_choice", "title": "Choose an option", "kind": "other"}
+        elif os.getenv("FAKE_AGY_APPROVAL_KIND"):
+            tool["kind"] = os.environ["FAKE_AGY_APPROVAL_KIND"]
         self.update(sid, "tool_call", **tool)
         self.next_permission += 1
         permission = f"permission-{self.next_permission}"
         self.permissions[permission] = (sid, tool["toolCallId"])
-        write_frame(id=permission, method="session/request_permission", params={
-            "sessionId": sid, "toolCall": tool, "options": [
-                {"kind": "allow_once", "optionId": "yes", "name": "Allow"},
-                {"kind": "reject_once", "optionId": "no", "name": "Deny"},
-            ],
-        })
+        options = [
+            {"kind": "allow_once", "optionId": "yes", "name": "Allow"},
+            {"kind": "reject_once", "optionId": "no", "name": "Deny"},
+        ]
+        if options_json := os.getenv("FAKE_AGY_PERMISSION_OPTIONS"):
+            options = json.loads(options_json)
+        write_frame(id=permission, method="session/request_permission",
+                    params={"sessionId": sid, "toolCall": tool, "options": options})
 
     def finish_prompt(self, frame):
         entry = self.permissions.pop(frame["id"], None)
@@ -163,14 +180,17 @@ class FakeAgy:
         sid, call_id = entry
         if sid not in self.prompts:
             return
-        allowed = frame.get("result", {}).get("outcome", {}).get("optionId") == "yes"
+        allowed = frame.get("result", {}).get("outcome", {}).get("optionId") in ("yes", "always")
         self.update(sid, "tool_call_update", toolCallId=call_id, status="completed" if allowed else "failed",
                     rawOutput="listed files" if allowed else "denied")
         if allowed:
             self.update(sid, "tool_call", toolCallId="call-edit", name="write_file", title="Edit note", kind="edit",
                         locations=[{"path": "note.txt"}], status="in_progress")
-            self.update(sid, "tool_call_update", toolCallId="call-edit", status="completed",
-                        content=[{"type": "diff", "path": "note.txt", "newText": "new text"}])
+            diff = {"type": "diff", "path": "note.txt", "newText": "new text"}
+            if patch := os.getenv("FAKE_AGY_DIFF_PATCH"):
+                diff = {"type": "diff", "path": "note.txt", "patch": patch}
+            self.update(sid, "tool_call_update", toolCallId="call-edit", status="completed", content=[diff],
+                        **({"rawOutput": "edited note"} if "patch" in diff else {}))
         self.text(sid, "agent_message_chunk", "world")
         self.update(sid, "usage_update", used=32, size=1048576)
         write_frame(id=self.prompts.pop(sid), result={

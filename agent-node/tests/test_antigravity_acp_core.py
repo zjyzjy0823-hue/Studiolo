@@ -302,7 +302,12 @@ def test_interaction_permission_is_never_automatically_approved(fake_agy, tmp_pa
     async def run():
         async with setup() as adapter:
             sid = (await adapter.open_session(cwd=str(tmp_path)))["sessionId"]
-            await submit(adapter, sid, "interaction", approve=approve)
+
+            async def cancel_form(event):
+                if event["type"] == "FormRequest":
+                    await adapter.reply_form(session_id=sid, form_id=event["formId"], cancel=True)
+
+            await submit(adapter, sid, "interaction", approve=approve, emit=cancel_form)
 
     asyncio.run(run())
     assert approvals == []

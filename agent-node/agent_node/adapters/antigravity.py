@@ -19,7 +19,9 @@ from .acp_support import (
     normalize_tool_update,
     normalize_usage,
     parse_model_state,
+    permission_option_id,
     split_tier,
+    update_steps_items,
     version_at_least,
 )
 from .base import (
@@ -28,6 +30,7 @@ from .base import (
     ApprovalCallback,
     EventEmitter,
     build_token_usage_event,
+    build_todo_updated_event,
     build_tool_call_update,
     merge_prompt_with_attachments,
     prepare_session_dir,
@@ -40,27 +43,36 @@ _CAPABILITIES = ("chat", "history", "approval", "worktree", "models", "session-m
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
 
 
-class _AgyError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
+class _AgyError(ValueError):
+    def __init__(self, code: str, message: str = "") -> None:
+        # Non-prompt commands surface the exception text through the daemon.
+        super().__init__(f"{code}: {message}" if message else code)
         self.code = code
+        self.message = message or code
 
 
-def _prompt_error(err: Exception) -> tuple[str, str]:
+def _classify_error(err: Exception) -> _AgyError:
     message = str(err) or type(err).__name__
+    if isinstance(err, (BrokenPipeError, ConnectionResetError)) or message == "JSON-RPC process closed":
+        return _AgyError("agy_process_closed", message)
+    if isinstance(err, FileNotFoundError):
+        return _AgyError("agy_missing", message)
     lowered = message.lower()
-    if isinstance(err, _AgyError):
-        return err.code, message
     if "resource_exhausted" in lowered or "quota" in lowered:
-        return "agy_quota_exhausted", message
+        return _AgyError("agy_quota_exhausted", message)
     if (isinstance(err, JsonRpcError) and err.code == -32000
             or any(hint in lowered for hint in ("auth required", "authentication required", "not logged in", "unauthenticated"))):
-        return "agy_auth_required", "请先在终端运行 agy acp --login"
-    if isinstance(err, (BrokenPipeError, ConnectionResetError)) or message == "JSON-RPC process closed":
-        return "agy_process_closed", message
-    if isinstance(err, FileNotFoundError):
-        return "agy_missing", message
-    return "agy_error", message
+        return _AgyError("agy_auth_required", "请先在终端运行 agy acp --login")
+    return _AgyError("agy_error", message)
+
+
+async def _call_acp(
+    proc: StdioJsonRpcProcess, method: str, params: dict[str, Any], *, timeout: float | None = 60.0,
+) -> Any:
+    try:
+        return await proc.call(method, params, timeout=timeout)
+    except Exception as err:
+        raise _classify_error(err) from err
 
 
 @dataclass
@@ -87,11 +99,19 @@ class _Session:
 
 
 @dataclass
+class _PendingForm:
+    options: frozenset[str]
+    answer: asyncio.Future[str | None]
+
+
+@dataclass
 class _Turn:
     request_id: str
     emit: EventEmitter
     approve: ApprovalCallback
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+    todo_calls: set[str] = field(default_factory=set)
+    forms: dict[str, _PendingForm] = field(default_factory=dict)
     approval_requests: set[int | str] = field(default_factory=set)
     proc: StdioJsonRpcProcess | None = None
     cancel_requested: bool = False
@@ -259,8 +279,11 @@ class AntigravityAdapter(AgentAdapter):
                 on_notification=self._on_acp_update, on_request=self._on_acp_request,
             )
             try:
-                await proc.start()
-                result = await proc.call("initialize", {
+                try:
+                    await proc.start()
+                except OSError as err:
+                    raise _classify_error(err) from err
+                result = await _call_acp(proc, "initialize", {
                     "protocolVersion": 1,
                     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": False}, "terminal": False},
                     "clientInfo": self._client_info,
@@ -293,7 +316,7 @@ class AntigravityAdapter(AgentAdapter):
         params: dict[str, Any] = {}
         seen = set()
         while True:
-            result = await proc.call("session/list", params) or {}
+            result = await _call_acp(proc, "session/list", params) or {}
             for row in result.get("sessions") or []:
                 if not isinstance(row, dict):
                     continue
@@ -336,7 +359,7 @@ class AntigravityAdapter(AgentAdapter):
     async def _load_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> dict[str, Any]:
         replay = self._replays[sid] = _HistoryReplay()
         try:
-            result = await proc.call("session/load", {"sessionId": sid, "cwd": str(session.cwd), "mcpServers": []})
+            result = await _call_acp(proc, "session/load", {"sessionId": sid, "cwd": str(session.cwd), "mcpServers": []})
         finally:
             self._replays.pop(sid, None)
         session.history = replay.finish()
@@ -346,7 +369,7 @@ class AntigravityAdapter(AgentAdapter):
 
     async def _resume_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> dict[str, Any]:
         if "resume" in self._session_capabilities:
-            result = await proc.call("session/resume", {"sessionId": sid, "cwd": str(session.cwd)})
+            result = await _call_acp(proc, "session/resume", {"sessionId": sid, "cwd": str(session.cwd)})
             self._loaded_sessions.add(sid)
             return result or {}
         if "load" in self._session_capabilities:
@@ -354,7 +377,7 @@ class AntigravityAdapter(AgentAdapter):
         raise _AgyError("agy_error", "当前 Antigravity ACP 不支持恢复会话")
 
     async def _new_session(self, proc: StdioJsonRpcProcess, session: _Session) -> str:
-        result = await proc.call("session/new", {"cwd": str(session.cwd), "mcpServers": []}) or {}
+        result = await _call_acp(proc, "session/new", {"cwd": str(session.cwd), "mcpServers": []}) or {}
         sid = result.get("sessionId")
         if not isinstance(sid, str) or not sid:
             raise _AgyError("agy_error", "Antigravity 未返回会话 ID")
@@ -475,7 +498,7 @@ class AntigravityAdapter(AgentAdapter):
         family, _ = split_tier(model_id, session.families, session.efforts)
         if family is None:
             raise ValueError(f"该账号不可用的 Antigravity 模型：{model_id}")
-        result = await proc.call("session/set_model", {"sessionId": sid, "modelId": family}) or {}
+        result = await _call_acp(proc, "session/set_model", {"sessionId": sid, "modelId": family}) or {}
         if not result:
             result = await self._resume_session(proc, sid, session)
         state = parse_model_state(result)
@@ -493,7 +516,7 @@ class AntigravityAdapter(AgentAdapter):
         effort = effort.strip().lower()
         if effort not in session.efforts:
             raise ValueError(f"该账号不可用的 Antigravity 思考档位：{effort}")
-        result = await proc.call("session/set_config_option", {
+        result = await _call_acp(proc, "session/set_config_option", {
             "sessionId": sid, "configId": "thought_level", "value": effort,
         }) or {}
         configs = model_config_options(result)
@@ -519,7 +542,7 @@ class AntigravityAdapter(AgentAdapter):
             raise ValueError("当前会话已有任务运行中")
         prompt = merge_prompt_with_attachments(text, attachments)
         if len(prompt.encode("utf-8")) > 128 * 1024:
-            raise ValueError("agy_prompt_too_large")
+            raise _AgyError("agy_prompt_too_large")
         turn = self._turns[sid] = _Turn(request_id, emit, request_approval)
         proc = None
         frame = {"sessionId": sid, "runId": request_id, "requestId": request_id, "provider": self.provider}
@@ -542,7 +565,7 @@ class AntigravityAdapter(AgentAdapter):
             else:
                 session.history.append({"role": "user", "text": text})
                 turn.proc = proc
-                result = await proc.call("session/prompt", {
+                result = await _call_acp(proc, "session/prompt", {
                     "sessionId": sid, "prompt": [{"type": "text", "text": prompt}],
                 }, timeout=None)
             if isinstance(usage := result.get("usage"), dict):
@@ -558,13 +581,17 @@ class AntigravityAdapter(AgentAdapter):
             else:
                 terminal = {"type": "Completed"}
         except Exception as err:
-            code, message = _prompt_error(err)
-            terminal = {"type": "Failed", "code": code, "message": message}
+            failure = err if isinstance(err, _AgyError) else _classify_error(err)
+            terminal = {"type": "Failed", "code": failure.code, "message": failure.message}
         finally:
             self._turns.pop(sid, None)
             if proc is not None:
                 for request in turn.approval_requests:
                     proc.cancel_server_request(request)
+            for form_id, form in tuple(turn.forms.items()):
+                if not form.answer.done() or form.answer.cancelled():
+                    form.answer.cancel()
+                    await emit({"type": "FormResolved", "formId": form_id, "cancelled": True, **frame})
         await emit({**terminal, **frame})
 
     async def cancel(self, *, session_id: str, run_id: str | None = None) -> None:
@@ -601,6 +628,9 @@ class AntigravityAdapter(AgentAdapter):
             await turn.emit({"type": event_type, "text": text, **frame})
         elif kind in ("tool_call", "tool_call_update"):
             await self._emit_tool(turn, frame, update)
+        elif kind == "plan" and isinstance(entries := update.get("entries"), list):
+            todo = build_todo_updated_event(session_id=sid, items=entries)
+            await turn.emit({**todo, **frame})
         elif kind == "usage_update" and "used" in update:
             session.context = {"usedTokens": safe_token_int(update["used"]),
                                "capacityTokens": safe_token_int(update.get("size")), "source": "reported"}
@@ -609,10 +639,17 @@ class AntigravityAdapter(AgentAdapter):
 
     async def _emit_tool(self, turn: _Turn, frame: dict[str, Any], update: dict[str, Any]) -> None:
         is_start = update["sessionUpdate"] == "tool_call"
-        tool = normalize_tool_call(update) if is_start else normalize_tool_update(update)
-        call_id = tool["callId"]
+        call_id = update.get("toolCallId")
         if not isinstance(call_id, str) or not call_id:
             return
+        if call_id in turn.todo_calls:
+            return
+        if is_start and update.get("title") == "Run update_steps" and update.get("kind") in (None, "", "other"):
+            turn.todo_calls.add(call_id)
+            if (items := update_steps_items(update.get("rawInput"))) is not None:
+                await turn.emit({"type": "TodoUpdated", "items": items, **frame})
+            return
+        tool = normalize_tool_call(update) if is_start else normalize_tool_update(update)
         previous = turn.tools.get(call_id, {})
         if is_start:
             tool["status"] = "running"
@@ -621,16 +658,22 @@ class AntigravityAdapter(AgentAdapter):
         tool = {**previous, **{key: value for key, value in tool.items() if value is not None}}
         if "locations" in update:
             tool["locations"] = update["locations"]
+        if (diff := extract_diff_content(update.get("content"))) is not None:
+            tool["detail"] = diff
         turn.tools[call_id] = tool
 
+        output, diff = tool.get("output"), tool.get("detail")
+        # The tool card shows output in preference to detail when both are present.
+        if diff and diff not in (output or ""):
+            output = f"{output}\n\n{diff}" if output else diff
         event = build_tool_call_update(
             session_id=frame["sessionId"], call_id=call_id, name=tool.get("name"), title=tool.get("title"),
             status=tool["status"], tool_kind=tool.get("kind"), tool_input=tool.get("input"),
-            output=tool.get("output"),
+            output=output,
         )
         if "locations" in tool:
             event["locations"] = tool["locations"]
-        if (diff := extract_diff_content(update.get("content"))) is not None:
+        if diff is not None:
             event["detail"] = diff
         if is_start:
             await turn.emit({**event, **frame, "type": "ToolCall"})
@@ -639,7 +682,7 @@ class AntigravityAdapter(AgentAdapter):
     async def _on_acp_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         sid = params.get("sessionId")
         if method == "session/request_permission":
-            return await self._request_permission(sid, params)
+            return await self._request_permission(sid, params) if isinstance(sid, str) else _CANCELLED
         if method == "elicitation/create":
             return {"action": "decline"}
         if method == "fs/read_text_file":
@@ -658,31 +701,83 @@ class AntigravityAdapter(AgentAdapter):
                 end = start + safe_token_int(limit) if limit is not None else None
                 content = "".join(content.splitlines(keepends=True)[start:end])
             return {"content": content}
+        if method == "fs/write_text_file":
+            raise JsonRpcServerError(-32601, "Antigravity ACP file writes are disabled")
         raise JsonRpcServerError(-32601, f"Unsupported ACP method: {method}")
 
     async def _request_permission(self, sid: str, params: dict[str, Any]) -> dict[str, Any]:
         turn = self._turns.get(sid)
-        tool = params.get("toolCall") or {}
-        call_id = tool.get("toolCallId")
-        if turn is None or not isinstance(call_id, str) or not call_id or call_id.startswith("interaction_"):
+        tool = params.get("toolCall")
+        call_id = tool.get("toolCallId") if isinstance(tool, dict) else None
+        if turn is None or turn.proc is None or turn.cancel_requested or not isinstance(call_id, str) or not call_id:
             return _CANCELLED
-        execute = tool.get("kind") == "execute"
-        raw_input = tool.get("rawInput") or {}
-        command = raw_input.get("CommandLine") if execute and isinstance(raw_input, dict) else None
-        command = str(command or tool.get("title") or "Antigravity tool action")
+        raw_options = params.get("options")
+        if not isinstance(raw_options, list):
+            return _CANCELLED
+        options = [
+            option for option in raw_options
+            if isinstance(option, dict) and isinstance(option.get("optionId"), str) and option["optionId"]
+        ]
         request = server_request_id.get()
         if request is not None:
             turn.approval_requests.add(request)
+        try:
+            if call_id.startswith("interaction_"):
+                chosen = await self._request_form(sid, turn, call_id, tool.get("title"), options)
+            else:
+                chosen = await self._approve_tool(sid, turn, call_id, tool, options)
+        finally:
+            turn.approval_requests.discard(request)
+        if chosen:
+            return {"outcome": {"outcome": "selected", "optionId": chosen}}
+        return _CANCELLED
+
+    async def _approve_tool(
+        self, sid: str, turn: _Turn, call_id: str, tool: dict[str, Any], options: list[dict[str, Any]],
+    ) -> str | None:
+        execute = tool.get("kind") == "execute"
+        raw_input = tool.get("rawInput")
+        command = raw_input.get("CommandLine") if execute and isinstance(raw_input, dict) else None
+        command = str(command or tool.get("title") or "Antigravity tool action")
+        always = next((option for option in options if option.get("kind") == "allow_always"), {})
+        meta = always.get("_meta")
+        warning = meta.get("agy.security.warning") if isinstance(meta, dict) else None
+        if isinstance(warning, str) and warning:
+            command += f"\n{warning}"
         try:
             async with asyncio.timeout(300):
                 decision = await turn.approve(sid, call_id, command, "high" if execute else "medium")
         except TimeoutError:
             decision = "deny"
-        finally:
-            turn.approval_requests.discard(request)
-        wanted = "allow_once" if decision in ("allow_once", "allow_session") else "reject_once"
-        chosen = next((option.get("optionId") for option in params.get("options") or []
-                       if option.get("kind") == wanted), None)
-        if chosen:
-            return {"outcome": {"outcome": "selected", "optionId": chosen}}
-        return _CANCELLED
+        return permission_option_id(options, decision)
+
+    async def _request_form(
+        self, sid: str, turn: _Turn, form_id: str, title: str | None, options: list[dict[str, Any]],
+    ) -> str | None:
+        if not options or form_id in turn.forms:
+            return None
+        answer = asyncio.get_running_loop().create_future()
+        turn.forms[form_id] = _PendingForm(frozenset(option["optionId"] for option in options), answer)
+        await turn.emit({
+            "type": "FormRequest", "sessionId": sid, "runId": turn.request_id, "requestId": turn.request_id,
+            "provider": self.provider, "formId": form_id, "title": title,
+            "fields": [{"key": "choice", "type": "string", "options": [
+                {"value": option["optionId"], "label": option.get("name") or option["optionId"]}
+                for option in options
+            ]}],
+        })
+        selected = await answer
+        turn.forms.pop(form_id, None)
+        return selected
+
+    async def reply_form(
+        self, *, session_id: str, form_id: str, answer: dict[str, Any] | None = None, cancel: bool = False,
+    ) -> dict[str, Any]:
+        turn = self._turns.get(session_id)
+        form = turn.forms.get(form_id) if turn else None
+        if form is None or form.answer.done():
+            raise ValueError("Antigravity 表单已关闭或不存在")
+        choice = (answer or {}).get("choice")
+        selected = choice if not cancel and isinstance(choice, str) and choice in form.options else None
+        form.answer.set_result(selected)
+        return {"sessionId": session_id, "formId": form_id, "cancelled": selected is None}

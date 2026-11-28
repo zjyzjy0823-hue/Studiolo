@@ -1417,7 +1417,10 @@ class AgentNodeDaemon:
                 key = (provider, sid)
                 if self._session_busy(key):
                     raise ValueError("当前会话忙碌，请稍后切换思考强度")
-                if not isinstance(adapter, HermesAdapter):
+                capabilities = self._adapter_capabilities.get(provider)
+                if getattr(adapter, "set_session_effort", None) is None or "session-effort" not in (
+                    capabilities if capabilities is not None else (await adapter.probe()).capabilities
+                ):
                     raise ValueError("当前适配器不支持直接切换思考强度")
                 fields = await adapter.set_session_effort(session_id=sid, effort=effort.strip().lower())
                 await self._send_ws(ws, {"type": "ContextUsage", "provider": provider, "sessionId": sid,
@@ -1466,8 +1469,8 @@ class AgentNodeDaemon:
                         "pendingForms": [event for (p, s, _), event in self._pending_form_events.items()
                                          if (p, s) == key],
                         "events": buffered,
-                        **(adapter.session_effort_fields(sid) if isinstance(adapter, HermesAdapter) else {}),
-                        **(adapter.session_model_fields(sid) if isinstance(adapter, HermesAdapter) else {}),
+                        **getattr(adapter, "session_effort_fields", lambda _sid: {})(sid),
+                        **getattr(adapter, "session_model_fields", lambda _sid: {})(sid),
                     }
                 )
             elif cmd == "form.reply":
@@ -1560,8 +1563,8 @@ class AgentNodeDaemon:
                     else min(MAX_WINDOW_LIMIT, max(effective_limit + 1, DEFAULT_WINDOW_MESSAGES + 1))
                 )
                 source = await adapter.get_history(session_id=sid, limit=fetch_limit)
-                model_fields = adapter.session_model_fields(sid) if isinstance(adapter, HermesAdapter) else {}
-                effort = adapter.session_effort_fields(sid) if isinstance(adapter, HermesAdapter) else {}
+                model_fields = getattr(adapter, "session_model_fields", lambda _sid: {})(sid)
+                effort = getattr(adapter, "session_effort_fields", lambda _sid: {})(sid)
                 if before:
                     end = resolve_before_cursor(source, str(before))
                     if end < 0:

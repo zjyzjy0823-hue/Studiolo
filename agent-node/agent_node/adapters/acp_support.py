@@ -83,7 +83,30 @@ def extract_diff_content(content_list: Any) -> str | None:
             new_text = item.get("newText")
             if isinstance(new_text, str):
                 return new_text
+            if isinstance(patch := item.get("patch"), str):
+                return patch
     return None
+
+
+def permission_option_id(options: list[dict[str, Any]], decision: str) -> str | None:
+    kinds = {"allow_once": ("allow_once",), "allow_session": ("allow_always", "allow_once")}
+    for kind in kinds.get(decision, ("reject_once",)):
+        for option in options:
+            if option.get("kind") == kind:
+                return option["optionId"]
+    return None
+
+
+def update_steps_items(raw: Any) -> list[dict[str, Any]] | None:
+    steps = raw.get("steps") if isinstance(raw, dict) else None
+    if not isinstance(steps, list):
+        return None
+    return [
+        {"id": f"todo-{index}", "content": step["title"], "priority": "medium",
+         "status": "completed" if step.get("status") == "done" else (step.get("status") or "pending")}
+        for index, step in enumerate(steps, 1)
+        if isinstance(step, dict) and isinstance(step.get("title"), str)
+    ]
 
 
 def _tool_output(raw: Any, content: Any) -> str | None:
