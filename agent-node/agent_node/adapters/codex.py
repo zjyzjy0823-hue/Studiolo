@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..config import ensure_allowed_path
+from ..policy import DeploymentPolicy
 from .base import (
     AdapterProbe,
     AgentAdapter,
@@ -249,9 +250,16 @@ def _read_rollout_messages(path: Path, session_id: str, limit: int) -> list[dict
 class CodexAdapter(AgentAdapter):
     provider = "codex"
 
-    def __init__(self, allowed_roots: tuple[Path, ...], *, command: str = "codex") -> None:
+    def __init__(
+        self,
+        allowed_roots: tuple[Path, ...],
+        *,
+        command: str = "codex",
+        policy: DeploymentPolicy | None = None,
+    ) -> None:
         self.allowed_roots = allowed_roots
         self.command = command
+        self.policy = policy if policy is not None else DeploymentPolicy.from_env()
         self._proc: StdioJsonRpcProcess | None = None
         self._defaults: dict[str, dict[str, Any]] = {}
         self._turns: dict[str, ActiveTurn] = {}
@@ -307,6 +315,8 @@ class CodexAdapter(AgentAdapter):
             ("chat", "history", "approval", "worktree", "models", "read-only", "files", "diff",
              "checkpoints", "todos", "subscription-quota", "context-compact", "steer", "mcp"),
         )
+        if not self.policy.codex_app_server_allowed():
+            return replace(probe, status="unavailable")
         version = _parse_codex_version(probe.version)
         if version is not None and version < MIN_CODEX_VERSION:
             return replace(probe, status="unavailable")

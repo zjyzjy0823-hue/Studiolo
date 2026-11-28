@@ -1580,6 +1580,14 @@ class OpenCodeAdapter(AgentAdapter):
         # This is a turn event stream, so a silent tool must not hit the request read timeout.
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
         async with c.stream("GET", f"{self.serve_url}/api/event", timeout=stream_timeout) as stream:
+            if stream.status_code != 200:
+                await emit({
+                    "type": "Failed", "provider": self.provider, "sessionId": session_id,
+                    "runId": run_id, "requestId": request_id,
+                    "code": "upstream_error",
+                    "message": f"opencode v2 事件流不可用（HTTP {stream.status_code}）",
+                })
+                return
             p_res = await c.post(f"{self.serve_url}/api/session/{session_id}/prompt", json={"prompt": prompt})
             self._require_json_or_no_content(p_res)
             async for line in stream.aiter_lines():
