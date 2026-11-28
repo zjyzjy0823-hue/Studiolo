@@ -48,4 +48,5 @@
 
 - 桌面端更新链路不变
 - Android 应用内更新链路不变
-- Windows 安装包已随 Release 上传；本次 CI 未产出 updater `.sig`，`latest.json` 暂不含 `windows-x86_64`。Windows 自动更新需补签名或手动安装。
+- Windows 安装包与 updater `.sig` 已随 Release 上传，`latest.json` 含 `windows-x86_64`
+- CI 在 tag 构建后会等 Windows/macOS 产物齐备，再自动生成并上传 `latest.json`
