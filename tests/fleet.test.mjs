@@ -663,6 +663,90 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  const formRequest = (formId = 'choice-form') => ({
+    type: 'FormRequest', formId, title: '选择一个选项', fields: [{ id: 'choice', type: 'text' }],
+    runId: 'form-run', requestId: 'form-request',
+  })
+
+  await t.test('普通回放恢复 pending 表单，空列表只移除当前会话的失效表单', t => {
+    const f = fixture(t)
+    const form = formRequest()
+    const other = formRequest('other-form')
+    const otherKey = sessionKey('node', 'codex', 'other-session')
+    f.receive({ ...other, sessionId: 'other-session' })
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { pendingForms: [form] })
+    assert.equal(f.fleet.pendingFormsById[form.formId].status, 'pending')
+    assert.deepEqual(f.fleet.messagesBySession[f.key].flatMap(row => row.forms ?? []).map(card => card.formId), [form.formId])
+    f.fleet.subscribeSession(f.key)
+    f.replay()
+    assert.equal(f.fleet.pendingFormsById[form.formId].status, 'pending')
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { pendingForms: [] })
+    assert.equal(f.fleet.pendingFormsById[form.formId], undefined)
+    assert.ok(f.fleet.messagesBySession[f.key].every(row => !row.forms?.length))
+    assert.equal(f.fleet.pendingFormsById[other.formId].status, 'pending')
+    assert.equal(f.fleet.messagesBySession[otherKey].at(-1).forms[0].formId, other.formId)
+    f.clean()
+  })
+
+  await t.test('快照替换消息后表单挂回最后一条 assistant，重复回放仍可提交', t => {
+    const f = fixture(t)
+    const form = formRequest()
+    const attached = () => f.fleet.messagesBySession[f.key].filter(row => row.forms?.length)
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { snapshotRequired: true, pendingForms: [form] })
+    assert.equal(attached().length, 1)
+    f.history([
+      { id: 'older', role: 'assistant', text: '之前的回复' },
+      { id: 'latest', role: 'assistant', text: '最近的回复' },
+      { id: 'user', role: 'user', text: '最新提问' },
+    ])
+    assert.deepEqual(attached().map(row => row.id), ['latest'])
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { pendingForms: [form] })
+    assert.deepEqual(attached().map(row => row.id), ['latest'])
+    assert.equal(attached()[0].forms.length, 1)
+    assert.equal(f.fleet.replyForm(form.formId, { choice: 'A' }), true)
+    assert.deepEqual(f.requests('form.reply').map(({ requestId, ...command }) => command), [{
+      type: 'form.reply', nodeId: 'node', provider: 'codex', sessionId: 'resync',
+      formId: form.formId, answer: { choice: 'A' }, cancelled: false,
+    }])
+    assert.equal(attached()[0].forms[0].status, 'submitted')
+    f.clean()
+  })
+
+  await t.test('空快照创建非 streaming 的表单消息，并保留关联的 runId 和 requestId', t => {
+    const f = fixture(t)
+    const form = formRequest()
+    const resolved = formRequest('resolved-form')
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { snapshotRequired: true, pendingForms: [form, resolved] })
+    f.receive({ type: 'FormResolved', formId: resolved.formId })
+    f.history()
+    const rows = f.fleet.messagesBySession[f.key].filter(row => row.role === 'assistant')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].text, '')
+    assert.equal(rows[0].streaming, false)
+    assert.equal(rows[0].runId, form.runId)
+    assert.equal(rows[0].requestId, form.requestId)
+    assert.deepEqual(rows[0].forms.map(card => card.formId), [form.formId])
+    f.clean()
+  })
+
+  await t.test('普通历史响应比回放晚到时仍保留表单', t => {
+    const f = fixture(t)
+    const form = formRequest()
+    f.fleet.loadSessionHistory(f.key, true)
+    f.fleet.subscribeSession(f.key)
+    f.replay([], { pendingForms: [form] })
+    f.history([{ id: 'history', role: 'assistant', text: '已加载的历史' }])
+    const mounted = f.fleet.messagesBySession[f.key].find(row => row.forms?.length)
+    assert.equal(mounted.id, 'history')
+    assert.equal(mounted.forms[0].formId, form.formId)
+    f.clean()
+  })
+
   await t.test('快照后仅当前 active run 的消息 streaming；stream 更换不降 session 水位', t => {
     const f = fixture(t)
     f.receive(f.event(1, { type: 'Accepted' }))

@@ -1405,7 +1405,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
   function finishSnapshotHistory(sKey: string, requestId: string | undefined, committed: boolean) {
     const state = streamStateBySession.get(sKey)
-    if (!requestId || state?.snapshot?.requestId !== requestId) return
+    if (!requestId || state?.snapshot?.requestId !== requestId) {
+      if (committed) reapplyPendingForms(sKey)
+      return
+    }
     if (!committed) {
       failRecovery(sKey, '无法应用会话快照，请重试')
       return
@@ -1429,6 +1432,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
     state.phase = 'live'
     flushStreamBuffer(sKey)
+    reapplyPendingForms(sKey)
   }
 
   function connectionLost(code?: number) {
@@ -1922,7 +1926,14 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       dismissSessionApprovals(sKey, new Set(frame.pendingApprovals.map(event => event.callId)))
       for (const approval of frame.pendingApprovals) applyWsEvent({ ...approval, nodeId, provider, sessionId: frame.sessionId })
     }
+    const refreshForms = () => {
+      if (!Array.isArray(frame.pendingForms)) return
+      dismissSessionForms(sKey, new Set(frame.pendingForms.map(event => event.formId)
+        .filter((id): id is string => typeof id === 'string')))
+      for (const form of frame.pendingForms) applyWsEvent({ ...form, nodeId, provider, sessionId: frame.sessionId })
+    }
     if (frame.snapshotRequired) {
+      refreshForms()
       rememberSessionRuntime(sKey, frame)
       reconcileRuntime(sKey, frame)
       appendSystemEvent(sKey, nodeId, provider, `sys-reconnect-${frame.requestId ?? createRequestId()}`, {
@@ -1947,12 +1958,14 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       if (typeof sub.sequence === 'number' && sub.streamId && sub.sequence <= cursor) continue
       if (frame.incremental && typeof sub.sequence === 'number' && sub.sequence > cursor + 1) {
         bufferStreamFrame(sKey, sub)
+        refreshForms()
         requestSnapshotHistory(sKey)
         return
       }
       try { applyStreamFrame(sKey, sub) }
       catch (error) { reportFrameFailure(sub, error); return }
     }
+    refreshForms()
     rememberSessionRuntime(sKey, frame)
     reconcileRuntime(sKey, frame)
     refreshApprovals()
@@ -2806,26 +2819,36 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
 
     if (etype === 'FormRequest' && frame.formId) {
+      const list = messagesBySession.value[sKey] ?? []
+      const mounted = list.findIndex(message => message.forms?.some(form => form.formId === frame.formId))
+      const previous = list[mounted]?.forms?.find(form => form.formId === frame.formId)
       const formCard: MessageFormRequest = {
         formId: frame.formId,
         nodeId,
         sessionId: sid ?? sessionsByKey.value[sKey]?.sessionId ?? '',
         provider: effProvider,
+        runId: frame.runId,
+        requestId: frame.requestId,
         title: frame.title || '需要补充确认信息',
         fields: Array.isArray(frame.fields) ? frame.fields : [],
         status: 'pending',
-        createdAt: Date.now(),
+        createdAt: previous?.createdAt ?? Date.now(),
       }
       pendingFormsById.value = { ...pendingFormsById.value, [formCard.formId]: formCard }
-      updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, msg => {
-        const prev = msg.forms ?? []
-        const exists = prev.some(f => f.formId === formCard.formId)
-        return {
-          ...msg,
-          forms: exists ? prev.map(f => (f.formId === formCard.formId ? formCard : f)) : [...prev, formCard],
-        }
-      })
-      notifyBackgroundEvent('Studiolo 智能体提问', formCard.title, 'approval', false, sKey)
+      if (mounted >= 0) {
+        const next = [...list]
+        const message = next[mounted]
+        next[mounted] = { ...message, forms: message.forms?.map(form => form.formId === formCard.formId ? formCard : form) }
+        messagesBySession.value = { ...messagesBySession.value, [sKey]: next }
+      } else {
+        updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, message => ({
+          ...message,
+          forms: [...(message.forms ?? []), formCard],
+        }))
+      }
+      if (previous?.status !== 'pending') {
+        notifyBackgroundEvent('Studiolo 智能体提问', formCard.title, 'approval', false, sKey)
+      }
       return
     }
 
@@ -3041,6 +3064,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
     if (etype === 'SessionDeleted') {
       removeSessionMessageCache(sKey)
+      dismissSessionForms(sKey, new Set())
       forgetFollowIntent(sKey)
       clearSubscribe(sKey)
       clearHistory(sKey)
@@ -4645,6 +4669,39 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     messagesBySession.value[sKey] = (messagesBySession.value[sKey] ?? []).map(message => message.approvals?.some(card => ids.has(card.callId))
       ? { ...message, approvals: message.approvals.filter(card => !ids.has(card.callId)) }
       : message)
+  }
+
+  function dismissSessionForms(sKey: string, keep: Set<string>) {
+    const expired = new Set(Object.values(pendingFormsById.value)
+      .filter(form => sessionKey(form.nodeId, form.provider, form.sessionId) === sKey && !keep.has(form.formId))
+      .map(form => form.formId))
+    if (!expired.size) return
+    for (const id of expired) delete pendingFormsById.value[id]
+    messagesBySession.value[sKey] = (messagesBySession.value[sKey] ?? []).map(message =>
+      message.forms?.some(form => expired.has(form.formId))
+        ? { ...message, forms: message.forms.filter(form => !expired.has(form.formId)) }
+        : message)
+  }
+
+  function reapplyPendingForms(sKey: string) {
+    const messages = messagesBySession.value[sKey] ?? []
+    const mounted = new Set(messages.flatMap(message => message.forms?.map(form => form.formId) ?? []))
+    const forms = Object.values(pendingFormsById.value).filter(form =>
+      form.status === 'pending' && sessionKey(form.nodeId, form.provider, form.sessionId) === sKey && !mounted.has(form.formId))
+    if (!forms.length) return
+
+    const assistant = [...messages].reverse().find(message => message.role === 'assistant')
+    if (assistant) {
+      messagesBySession.value[sKey] = messages.map(message => message === assistant
+        ? { ...message, forms: [...(message.forms ?? []), ...forms] }
+        : message)
+    } else {
+      const { nodeId, provider, runId, requestId, createdAt } = forms[0]
+      appendMessage(sKey, {
+        id: `form-${forms[0].formId}`, role: 'assistant', nodeId, provider, runId, requestId, createdAt,
+        text: '', streaming: false, forms,
+      })
+    }
   }
 
   function sendHandoff(options: {

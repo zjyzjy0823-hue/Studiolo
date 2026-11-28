@@ -379,6 +379,8 @@ export interface MessageFormRequest {
   nodeId: string
   sessionId: string
   provider: AdapterProvider
+  runId?: string
+  requestId?: string
   title: string
   fields: FormFieldSchema[]
   status: 'pending' | 'submitted' | 'cancelled'
@@ -582,6 +584,7 @@ export interface FleetWsEvent {
   active?: boolean
   events?: FleetWsEvent[]
   pendingApprovals?: FleetWsEvent[]
+  pendingForms?: FleetWsEvent[]
   relDir?: string
   entries?: WorkspaceTreeEntry[]
   patterns?: string[]

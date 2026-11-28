@@ -308,6 +308,7 @@ class AgentNodeDaemon:
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_cmds: dict[str, str] = {}
         self._pending_approval_events: dict[str, dict[str, Any]] = {}
+        self._pending_form_events: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._session_allowed_commands: dict[tuple[str, str], set[str]] = {}
         self._trust_file = self.staging_dir / "trust-allowlist.json"
         self._trust_patterns: list[str] = self._load_trust_patterns()
@@ -741,6 +742,19 @@ class AgentNodeDaemon:
             return "allow_once"
         return decision
 
+    def _track_pending_form(self, event: dict[str, Any]) -> None:
+        event_type = event.get("type")
+        if event_type not in ("FormRequest", "FormResolved"):
+            return
+        session_id, form_id = event.get("sessionId"), event.get("formId")
+        if not session_id or not form_id:
+            return
+        key = (event["provider"], session_id, form_id)
+        if event_type == "FormRequest":
+            self._pending_form_events[key] = event
+        else:
+            self._pending_form_events.pop(key, None)
+
     def _build_run_callbacks(
         self,
         ws: Any,
@@ -749,7 +763,9 @@ class AgentNodeDaemon:
         options: dict[str, Any],
     ) -> tuple[EventEmitter, ApprovalCallback]:
         async def on_event(evt: dict[str, Any]) -> None:
-            await self._send_ws(ws, {"provider": provider, **evt})
+            event = {"provider": provider, **evt}
+            self._track_pending_form(event)
+            await self._send_ws(ws, event)
 
         async def on_approval(s_id: str, call_id: str, command: str, risk: str) -> str:
             if options.get("denyRequests") or options.get("readOnly"):
@@ -1367,6 +1383,8 @@ class AgentNodeDaemon:
                         "snapshotRequired": snapshot_required,
                         "pendingApprovals": [event for event in self._pending_approval_events.values()
                                              if (event["provider"], event["sessionId"]) == key],
+                        "pendingForms": [event for (p, s, _), event in self._pending_form_events.items()
+                                         if (p, s) == key],
                         "events": buffered,
                         **(adapter.session_effort_fields(sid) if isinstance(adapter, HermesAdapter) else {}),
                         **(adapter.session_model_fields(sid) if isinstance(adapter, HermesAdapter) else {}),
@@ -1378,12 +1396,15 @@ class AgentNodeDaemon:
                 if not sid or not form_id:
                     raise ValueError("缺少表单 ID 或会话 ID")
                 cancelled = bool(frame.get("cancelled", False))
-                reply_res = await adapter.reply_form(
-                    session_id=sid,
-                    form_id=form_id,
-                    answer=frame.get("answer") if isinstance(frame.get("answer"), dict) else None,
-                    cancel=cancelled,
-                )
+                try:
+                    reply_res = await adapter.reply_form(
+                        session_id=sid,
+                        form_id=form_id,
+                        answer=frame.get("answer") if isinstance(frame.get("answer"), dict) else None,
+                        cancel=cancelled,
+                    )
+                finally:
+                    self._pending_form_events.pop((provider, sid, form_id), None)
                 await self._send_ws(
                     ws,
                     {
@@ -1802,6 +1823,9 @@ class AgentNodeDaemon:
                 if not sid:
                     raise ValueError("缺少会话 ID")
                 await adapter.delete_session(session_id=sid)
+                for form_key in list(self._pending_form_events):
+                    if form_key[:2] == (provider, sid):
+                        self._pending_form_events.pop(form_key, None)
                 if watch_idle:
                     self._idle_transcripts.pop(sid, None)
                 wt_pair = self._session_worktrees.pop((provider, sid), None)
@@ -1952,6 +1976,7 @@ class AgentNodeDaemon:
                     if prompt is None:
                         await base_emit(stream.append(evt))
                     else:
+                        self._track_pending_form({"provider": provider, **evt})
                         await self._send_ws(ws, evt, provider=provider, stream=stream, prompt=prompt)
                     if watch_idle:
                         if evt.get("type") == "Accepted":
