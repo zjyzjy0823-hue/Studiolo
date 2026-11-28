@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -11,7 +12,16 @@ from typing import Any
 from uuid import uuid4
 
 from ..config import PathOutsideAllowedRootsError, ensure_allowed_path
-from .acp_support import extract_diff_content, normalize_tool_call, normalize_tool_update, normalize_usage, version_at_least
+from .acp_support import (
+    extract_diff_content,
+    model_config_options,
+    normalize_tool_call,
+    normalize_tool_update,
+    normalize_usage,
+    parse_model_state,
+    split_tier,
+    version_at_least,
+)
 from .base import (
     AdapterProbe,
     AgentAdapter,
@@ -62,20 +72,18 @@ class _Session:
     has_history: bool = False
     model: str | None = None
     effort: str | None = None
+    families: list[dict[str, str]] = field(default_factory=list)
+    efforts: list[str] = field(default_factory=list)
     context: dict[str, Any] | None = None
 
     def runtime_fields(self) -> dict[str, str | None]:
         return {"currentModel": self.model, "currentEffort": self.effort}
 
-    def remember_runtime(self, result: dict[str, Any]) -> None:
-        options = {
-            option.get("id"): option.get("currentValue")
-            for option in result.get("configOptions") or []
-            if isinstance(option, dict)
-        }
-        models = result.get("models") or {}
-        self.model = options.get("model") or models.get("currentModelId") or self.model
-        self.effort = options.get("thought_level") or self.effort
+    def remember_runtime(self, state: dict[str, Any]) -> None:
+        self.model = state["currentFamily"] or self.model
+        self.effort = state["currentEffort"] or self.effort
+        self.families = state["families"] or self.families
+        self.efforts = state["efforts"] or self.efforts
 
 
 @dataclass
@@ -94,6 +102,65 @@ def _append_chunk(history: list[dict[str, Any]], role: str, text: str) -> None:
         history[-1]["text"] += text
     else:
         history.append({"role": role, "text": text})
+
+
+@dataclass
+class _HistoryReplay:
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def assistant(self) -> dict[str, Any]:
+        if not self.messages or self.messages[-1]["role"] != "assistant":
+            self.messages.append({"role": "assistant", "text": "", "parts": []})
+        return self.messages[-1]
+
+    def record(self, update: dict[str, Any], kind: str | None, text: Any) -> None:
+        if kind in ("user_message_chunk", "agent_message_chunk", "agent_thought_chunk"):
+            if not isinstance(text, str) or not text:
+                return
+            if kind == "user_message_chunk":
+                self.tools.clear()
+                _append_chunk(self.messages, "user", text)
+                return
+            message = self.assistant()
+            part_type = "thought" if kind == "agent_thought_chunk" else "text"
+            message[part_type] = message.get(part_type, "") + text
+            parts = message["parts"]
+            if parts and parts[-1]["type"] == part_type:
+                parts[-1]["text"] += text
+            else:
+                parts.append({"type": part_type, "text": text})
+        elif kind in ("tool_call", "tool_call_update"):
+            self.record_tool(update, is_start=kind == "tool_call")
+
+    def record_tool(self, update: dict[str, Any], *, is_start: bool) -> None:
+        tool = normalize_tool_call(update) if is_start else normalize_tool_update(update)
+        call_id = tool["callId"]
+        if not isinstance(call_id, str) or not call_id:
+            return
+        call = self.tools.get(call_id)
+        if call is None:
+            call = {"callId": call_id, "name": "tool", "input": None, "status": "running", "durationMs": None}
+            self.tools[call_id] = call
+            message = self.assistant()
+            message.setdefault("toolCalls", []).append(call)
+            message["parts"].append({"type": "tool", "callId": call_id})
+
+        tool["toolKind"] = tool.pop("kind")
+        if update.get("status") is None:
+            tool.pop("status")
+        call.update({key: value for key, value in tool.items() if value is not None})
+        for key in ("locations", "error", "startedAt", "durationMs"):
+            if update.get(key) is not None:
+                call[key] = update[key]
+        if (diff := extract_diff_content(update.get("content"))) is not None:
+            call["detail"] = diff
+
+    def finish(self) -> list[dict[str, Any]]:
+        for message in self.messages:
+            if "thought" not in message and "toolCalls" not in message:
+                message.pop("parts", None)
+        return self.messages
 
 
 class AntigravityAdapter(AgentAdapter):
@@ -130,7 +197,7 @@ class AntigravityAdapter(AgentAdapter):
         self._session_capabilities: set[str] = set()
         self._sessions: dict[str, _Session] = {}
         self._loaded_sessions: set[str] = set()
-        self._replays: dict[str, list[dict[str, Any]]] = {}
+        self._replays: dict[str, _HistoryReplay] = {}
         self._turns: dict[str, _Turn] = {}
 
     def _child_env(self) -> dict[str, str]:
@@ -226,8 +293,10 @@ class AntigravityAdapter(AgentAdapter):
         params: dict[str, Any] = {}
         seen = set()
         while True:
-            result = await proc.call("session/list", params)
+            result = await proc.call("session/list", params) or {}
             for row in result.get("sessions") or []:
+                if not isinstance(row, dict):
+                    continue
                 sid, cwd = row.get("sessionId"), row.get("cwd")
                 if not isinstance(sid, str) or not sid or not isinstance(cwd, str) or not Path(cwd).is_absolute():
                     continue
@@ -256,27 +325,44 @@ class AntigravityAdapter(AgentAdapter):
                 break
         return rows[offset:]
 
-    async def _load_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> None:
-        replay: list[dict[str, Any]] = []
-        self._replays[sid] = replay
+    async def _find_session(self, proc: StdioJsonRpcProcess, sid: str) -> _Session | None:
+        if (session := self._sessions.get(sid)) is not None:
+            return session
+        async for row in self._session_rows(proc):
+            if row["sessionId"] == sid:
+                return self._sessions[sid]
+        return None
+
+    async def _load_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> dict[str, Any]:
+        replay = self._replays[sid] = _HistoryReplay()
         try:
             result = await proc.call("session/load", {"sessionId": sid, "cwd": str(session.cwd), "mcpServers": []})
         finally:
             self._replays.pop(sid, None)
-        session.remember_runtime(result or {})
-        session.history = replay
+        session.history = replay.finish()
         session.has_history = True
         self._loaded_sessions.add(sid)
+        return result or {}
 
-    async def _resume_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> None:
+    async def _resume_session(self, proc: StdioJsonRpcProcess, sid: str, session: _Session) -> dict[str, Any]:
         if "resume" in self._session_capabilities:
             result = await proc.call("session/resume", {"sessionId": sid, "cwd": str(session.cwd)})
-            session.remember_runtime(result or {})
             self._loaded_sessions.add(sid)
-        elif "load" in self._session_capabilities:
-            await self._load_session(proc, sid, session)
-        else:
-            raise _AgyError("agy_error", "当前 Antigravity ACP 不支持恢复会话")
+            return result or {}
+        if "load" in self._session_capabilities:
+            return await self._load_session(proc, sid, session)
+        raise _AgyError("agy_error", "当前 Antigravity ACP 不支持恢复会话")
+
+    async def _new_session(self, proc: StdioJsonRpcProcess, session: _Session) -> str:
+        result = await proc.call("session/new", {"cwd": str(session.cwd), "mcpServers": []}) or {}
+        sid = result.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            raise _AgyError("agy_error", "Antigravity 未返回会话 ID")
+        session.remember_runtime(parse_model_state(result))
+        session.has_history = True
+        self._loaded_sessions.add(sid)
+        self._sessions[sid] = session
+        return sid
 
     async def open_session(
         self, *, cwd: str, session_id: str | None = None, use_worktree: bool = False,
@@ -298,18 +384,13 @@ class AntigravityAdapter(AgentAdapter):
                 if session_id:
                     sid = session_id
                     if "load" in self._session_capabilities:
-                        await self._load_session(proc, sid, session)
+                        result = await self._load_session(proc, sid, session)
                     else:
-                        await self._resume_session(proc, sid, session)
+                        result = await self._resume_session(proc, sid, session)
+                    session.remember_runtime(parse_model_state(result))
+                    self._sessions[sid] = session
                 else:
-                    result = await proc.call("session/new", {"cwd": str(path), "mcpServers": []})
-                    sid = (result or {}).get("sessionId")
-                    if not isinstance(sid, str) or not sid:
-                        raise _AgyError("agy_error", "Antigravity 未返回会话 ID")
-                    session.remember_runtime(result)
-                    session.has_history = True
-                    self._loaded_sessions.add(sid)
-                self._sessions[sid] = session
+                    sid = await self._new_session(proc, session)
         return {"sessionId": sid, "provider": self.provider, "cwd": str(session.cwd),
                 "worktreePath": session.worktree_path, "title": session.title or f"Antigravity ({session.cwd.name})",
                 **session.runtime_fields()}
@@ -322,45 +403,111 @@ class AntigravityAdapter(AgentAdapter):
             if session_id not in self._turns:
                 proc = await self._ensure_acp()
                 if session is None:
-                    async for row in self._session_rows(proc):
-                        if row["sessionId"] == session_id:
-                            session = self._sessions[session_id]
-                            break
+                    session = await self._find_session(proc, session_id)
                 if session is not None and not session.has_history and "load" in self._session_capabilities:
-                    await self._load_session(proc, session_id, session)
-            return [row.copy() for row in session.history[-limit:]] if session else []
+                    result = await self._load_session(proc, session_id, session)
+                    session.remember_runtime(parse_model_state(result))
+            return deepcopy(session.history[-limit:]) if session else []
 
     async def get_context_usage(self, *, session_id: str) -> dict[str, Any] | None:
         session = self._sessions.get(session_id)
         return session.context.copy() if session and session.context is not None else None
 
+    async def list_models(self) -> list[dict[str, Any]]:
+        async with self._session_lock:
+            proc = await self._ensure_acp()
+            loaded = [item for sid, item in self._sessions.items() if sid in self._loaded_sessions]
+            session = next((item for item in loaded if item.families), loaded[0] if loaded else None)
+            if session is None and self._session_capabilities & {"resume", "load"}:
+                sid = next((sid for sid in self._sessions if sid not in self._turns), None)
+                if sid is None:
+                    async for row in self._session_rows(proc):
+                        sid = row["sessionId"]
+                        if sid not in self._turns:
+                            break
+                if sid is not None and sid not in self._turns:
+                    session = self._sessions[sid]
+                    result = await self._resume_session(proc, sid, session)
+                    session.remember_runtime(parse_model_state(result))
+            if session is None:
+                session = _Session(self.allowed_roots[0])
+                await self._new_session(proc, session)
+            return [{"id": family["id"], "label": family["label"], "provider": self.provider,
+                     "efforts": session.efforts.copy(),
+                     "defaultEffort": session.effort if family["id"] == session.model else None}
+                    for family in session.families]
+
+    def session_model_fields(self, session_id: str) -> dict[str, Any]:
+        session = self._sessions.get(session_id)
+        return {"currentModel": session.model} if session and session.model is not None else {}
+
+    def session_effort_fields(self, session_id: str) -> dict[str, Any]:
+        session = self._sessions.get(session_id)
+        return {"currentEffort": session.effort} if session and session.effort is not None else {}
+
     async def set_session_model(self, *, session_id: str, model_id: str) -> dict[str, Any]:
-        return await self._set_runtime(session_id, "session/set_model", {"modelId": model_id}, "currentModel")
+        async with self._session_lock:
+            proc, session = await self._session_for_mutation(session_id)
+            await self._set_model(proc, session_id, session, model_id)
+            return self.session_model_fields(session_id)
 
     async def set_session_effort(self, *, session_id: str, effort: str) -> dict[str, Any]:
-        return await self._set_runtime(
-            session_id, "session/set_config_option", {"configId": "thought_level", "value": effort}, "currentEffort",
-        )
-
-    async def _set_runtime(self, sid: str, method: str, params: dict[str, str], field: str) -> dict[str, Any]:
         async with self._session_lock:
-            if sid in self._turns:
-                raise ValueError("当前会话已有任务运行中")
-            session = self._sessions[sid]
-            proc = await self._ensure_acp()
-            await self._apply_runtime(proc, session, sid, method, params)
-            return {field: session.runtime_fields()[field]}
+            proc, session = await self._session_for_mutation(session_id)
+            await self._set_effort(proc, session_id, session, effort)
+            return self.session_effort_fields(session_id)
 
-    async def _apply_runtime(
-        self, proc: StdioJsonRpcProcess, session: _Session, sid: str, method: str, params: dict[str, str],
-    ) -> None:
+    async def _session_for_mutation(self, sid: str) -> tuple[StdioJsonRpcProcess, _Session]:
+        if sid in self._turns:
+            raise ValueError("当前会话已有任务运行中")
+        proc = await self._ensure_acp()
+        session = await self._find_session(proc, sid)
+        if session is None:
+            raise ValueError(f"未知 Antigravity 会话：{sid}")
         if sid not in self._loaded_sessions:
-            await self._resume_session(proc, sid, session)
-        result = await proc.call(method, {"sessionId": sid, **params})
-        if result and result.get("configOptions"):
-            session.remember_runtime(result)
-        elif "resume" in self._session_capabilities:
-            await self._resume_session(proc, sid, session)
+            result = await self._resume_session(proc, sid, session)
+            session.remember_runtime(parse_model_state(result))
+        return proc, session
+
+    async def _set_model(
+        self, proc: StdioJsonRpcProcess, sid: str, session: _Session, model_id: str,
+    ) -> None:
+        family, _ = split_tier(model_id, session.families, session.efforts)
+        if family is None:
+            raise ValueError(f"该账号不可用的 Antigravity 模型：{model_id}")
+        result = await proc.call("session/set_model", {"sessionId": sid, "modelId": family}) or {}
+        if not result:
+            result = await self._resume_session(proc, sid, session)
+        state = parse_model_state(result)
+        configs = model_config_options(result)
+        current = configs.get("model", {}).get("currentValue") or state["currentFamily"]
+        if current != family:
+            raise ValueError(f"Antigravity 未确认切换至模型：{family}")
+        state["currentFamily"] = current
+        state["currentEffort"] = configs.get("thought_level", {}).get("currentValue") or state["currentEffort"]
+        session.remember_runtime(state)
+
+    async def _set_effort(
+        self, proc: StdioJsonRpcProcess, sid: str, session: _Session, effort: str,
+    ) -> None:
+        effort = effort.strip().lower()
+        if effort not in session.efforts:
+            raise ValueError(f"该账号不可用的 Antigravity 思考档位：{effort}")
+        result = await proc.call("session/set_config_option", {
+            "sessionId": sid, "configId": "thought_level", "value": effort,
+        }) or {}
+        configs = model_config_options(result)
+        current = configs.get("thought_level", {}).get("currentValue")
+        if not current:
+            result = await self._resume_session(proc, sid, session)
+            configs = model_config_options(result)
+            current = configs.get("thought_level", {}).get("currentValue")
+        if not current:
+            raise ValueError("Antigravity 未返回当前思考档位")
+        state = parse_model_state(result)
+        state["currentFamily"] = configs.get("model", {}).get("currentValue") or state["currentFamily"]
+        state["currentEffort"] = current
+        session.remember_runtime(state)
 
     async def send_prompt(
         self, *, session_id: str, text: str, request_id: str, emit: EventEmitter,
@@ -383,12 +530,12 @@ class AntigravityAdapter(AgentAdapter):
                 if session is None:
                     raise _AgyError("agy_error", f"未知 Antigravity 会话：{sid}")
                 if sid not in self._loaded_sessions:
-                    await self._resume_session(proc, sid, session)
+                    result = await self._resume_session(proc, sid, session)
+                    session.remember_runtime(parse_model_state(result))
                 if model := (options or {}).get("model"):
-                    await self._apply_runtime(proc, session, sid, "session/set_model", {"modelId": model})
+                    await self._set_model(proc, sid, session, model)
                 if effort := (options or {}).get("effort"):
-                    await self._apply_runtime(proc, session, sid, "session/set_config_option",
-                                              {"configId": "thought_level", "value": effort})
+                    await self._set_effort(proc, sid, session, effort)
             await emit({"type": "Accepted", **frame, **session.runtime_fields()})
             if turn.cancel_requested:
                 result = {"stopReason": "cancelled"}
@@ -432,14 +579,14 @@ class AntigravityAdapter(AgentAdapter):
         if method != "session/update":
             return
         sid = params.get("sessionId")
-        update = params.get("update") or {}
+        update = params.get("update")
+        if not isinstance(sid, str) or not isinstance(update, dict):
+            return
         kind = update.get("sessionUpdate")
         content = update.get("content")
         text = content.get("text") if isinstance(content, dict) else None
         if (replay := self._replays.get(sid)) is not None:
-            roles = {"user_message_chunk": "user", "agent_message_chunk": "assistant"}
-            if kind in roles and isinstance(text, str) and text:
-                _append_chunk(replay, roles[kind], text)
+            replay.record(update, kind, text)
             return
 
         turn = self._turns.get(sid)

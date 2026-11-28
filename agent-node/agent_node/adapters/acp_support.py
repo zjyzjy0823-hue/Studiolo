@@ -31,6 +31,39 @@ def version_at_least(value: tuple[int, ...] | str, minimum: tuple[int, ...] | st
     )
 
 
+def split_tier(
+    current: str, families: list[dict[str, str]], efforts: list[str],
+) -> tuple[str | None, str | None]:
+    family = max(
+        (item["id"] for item in families if current == item["id"] or current.startswith(item["id"] + "-")),
+        key=len, default=None,
+    )
+    if family is None:
+        return None, None
+    suffix = current[len(family) + 1:]
+    return family, suffix if suffix in efforts else None
+
+
+def model_config_options(session: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {option["id"]: option for option in session.get("configOptions") or []
+            if isinstance(option, dict) and option.get("type") == "select" and isinstance(option.get("id"), str)}
+
+
+def parse_model_state(session: dict[str, Any]) -> dict[str, Any]:
+    configs = model_config_options(session)
+    model = configs.get("model", {})
+    thought = configs.get("thought_level", {})
+    families = [{"id": option["value"], "label": option.get("name") or option["value"]}
+                for option in model.get("options") or [] if isinstance(option, dict) and option.get("value")]
+    efforts = [str(option["value"]).lower() for option in thought.get("options") or []
+               if isinstance(option, dict) and option.get("value")]
+    current = (session.get("models") or {}).get("currentModelId") or ""
+    family, effort = split_tier(current, families, efforts)
+    return {"families": families, "efforts": efforts,
+            "currentFamily": family or str(model.get("currentValue") or "") or None,
+            "currentEffort": effort or str(thought.get("currentValue") or "") or None}
+
+
 def normalize_usage(raw: dict[str, Any]) -> dict[str, int]:
     cached = safe_token_int(raw.get("cachedReadTokens"))
     input_total = safe_token_int(raw.get("inputTokens")) + cached

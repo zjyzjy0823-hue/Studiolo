@@ -54,6 +54,25 @@ class FakeAgy:
             "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
         }
 
+    def replay(self, sid):
+        self.text(sid, "user_message_chunk", "earlier ")
+        self.text(sid, "user_message_chunk", "question")
+        if os.getenv("FAKE_AGY_RICH_HISTORY"):
+            self.text(sid, "agent_thought_chunk", "check ")
+            self.text(sid, "agent_thought_chunk", "workspace")
+            self.update(sid, "tool_call", toolCallId="read-1", name="read_file", kind="read", title="Read note",
+                        locations=[{"path": "note.txt"}], status="pending", rawInput={"path": "note.txt"})
+            self.text(sid, "agent_message_chunk", "earlier ")
+            self.update(sid, "tool_call", toolCallId="edit-1", name="write_file", kind="edit", status="in_progress")
+            self.update(sid, "tool_call_update", toolCallId="edit-1", status="completed",
+                        content=[{"type": "diff", "path": "note.txt", "newText": "updated"}])
+            self.update(sid, "tool_call_update", toolCallId="read-1", title="Read note.txt", status="completed",
+                        rawOutput={"contents": "note"}, durationMs=42)
+            self.update(sid, "tool_call_update", toolCallId="read-1", locations=[{"path": "note.txt", "line": 1}])
+            self.text(sid, "agent_message_chunk", "answer")
+        else:
+            self.text(sid, "agent_message_chunk", "earlier answer")
+
     def handle_request(self, frame):
         method, params = frame["method"], frame.get("params", {})
         sid, rid = params.get("sessionId"), frame.get("id")
@@ -69,23 +88,31 @@ class FakeAgy:
             return self.session_state(f"fake-session-{len(self.sessions) + 1}", params["cwd"])
         if method in ("session/resume", "session/load"):
             if method == "session/load":
-                self.text(sid, "user_message_chunk", "earlier ")
-                self.text(sid, "user_message_chunk", "question")
-                self.text(sid, "agent_message_chunk", "earlier answer")
+                self.replay(sid)
             return self.session_state(sid, params["cwd"])
         if method == "session/list":
+            if os.getenv("FAKE_AGY_LIST_EMPTY"):
+                return {"sessions": []}
             second_page = params.get("cursor") == "next"
-            cwd = os.getenv("FAKE_AGY_LIST_SECOND_CWD", os.getcwd()) if second_page else os.getcwd()
+            cwd_option = "FAKE_AGY_LIST_SECOND_CWD" if second_page else "FAKE_AGY_LIST_FIRST_CWD"
+            cwd = os.getenv(cwd_option, os.getcwd())
             return {
                 "sessions": [{"sessionId": f"listed-{2 if second_page else 1}", "cwd": cwd,
                               "title": "Listed session", "updatedAt": "2026-11-28T01:02:03Z"}],
                 **({} if second_page else {"nextCursor": "next"}),
             }
         if method == "session/set_model":
-            self.sessions[sid]["model"] = params["modelId"]
+            if not os.getenv("FAKE_AGY_IGNORE_MODEL_CHANGE"):
+                self.sessions[sid]["model"] = params["modelId"]
             return {}
         if method == "session/set_config_option":
-            self.sessions[sid]["effort"] = params["value"]
+            state = self.sessions[sid]
+            effort = params["value"]
+            state["effort"] = "high" if effort == "xhigh" and state["model"] == "gemini-3.8-flash" else effort
+            if os.getenv("FAKE_AGY_CONFIG_REPLY"):
+                result = self.session_state(sid, state["cwd"])
+                result["models"]["currentModelId"] = f"{state['model']}-{effort}"
+                return result
             return {}
         if method == "session/prompt":
             self.start_prompt(sid, rid, params["prompt"][0]["text"])
