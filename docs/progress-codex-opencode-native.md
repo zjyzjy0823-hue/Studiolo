@@ -22,7 +22,10 @@
 | M3c | 前端切换原生 fork（失败回退上下文种子） | `3aa9c1d` | `test:fleet` 73 passed；build 通过 | ✅ |
 | M3d | Skills/Config 只读面（两 provider） | `dbf48d9` | 定向 46 passed；根 `.venv` 全量 383 passed | ✅ |
 | M3e | 账号/用量/认证/托管服务只读面 | `3169ed0` | 定向 61 passed；根 `.venv` 全量 429 passed | ✅ |
-| M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
+| M4a | 真实 E2E 冒烟 + 托管启动就绪 | `0fe4b0b` | 真实审批 Codex 1 / OpenCode 1；全量 436 passed | ✅ |
+| M4b | chaos / 指标 / 政策开关 | — | 待开工 | ⬜ |
+| M4c | epoch 尾巴 / 忙时降级 | — | 待开工 | ⬜ |
+| M4d | 发布检查 | — | 待开工 | ⬜ |
 
 ---
 
@@ -179,6 +182,17 @@
 | OpenCode 托管服务状态 | ✅ | serveUrl（去 userinfo/query）、autoStart、managed、pid |
 | daemon 命令 | ✅ | `provider.account.read` / `.usage.read` / `.auth.read` / `.service.status` |
 | 登录/登出/OAuth | ⬜ | 明确不做，避免碰凭据 |
+
+### M4a 落地（真实 E2E）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| Codex 真实生命周期 | ✅ | open → prompt → fork → history |
+| Codex 真实审批 | ✅ | `untrusted` + `read-only` 触发，回调 1 次 |
+| OpenCode 真实生命周期 | ✅ | managed serve → session → fork → todo |
+| OpenCode 真实审批 | ✅ | `permission: ask` 触发，回调 1 次 |
+| 托管启动竞态 | ✅ | 等 `/provider` JSON 再返回 |
+| E2E 脚本 | ✅ | `scripts/e2e_native_smoke.py --with-prompts` |
 
 ### 契约与测试
 
