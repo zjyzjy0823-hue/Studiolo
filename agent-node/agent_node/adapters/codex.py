@@ -304,7 +304,8 @@ class CodexAdapter(AgentAdapter):
         probe = probe_cli_binary(
             self.provider,
             self.command,
-            ("chat", "history", "approval", "worktree", "models", "read-only", "files", "diff", "checkpoints", "todos", "subscription-quota", "context-compact", "steer"),
+            ("chat", "history", "approval", "worktree", "models", "read-only", "files", "diff",
+             "checkpoints", "todos", "subscription-quota", "context-compact", "steer", "mcp"),
         )
         version = _parse_codex_version(probe.version)
         if version is not None and version < MIN_CODEX_VERSION:
@@ -335,6 +336,46 @@ class CodexAdapter(AgentAdapter):
         return [{"id": row["model"], "label": row.get("displayName") or row["model"],
                  "efforts": [e["reasoningEffort"] for e in row.get("supportedReasoningEfforts", [])]}
                 for row in result.get("data", []) if row.get("model") and not row.get("hidden")]
+
+    async def list_mcp_servers(self) -> list[dict[str, Any]]:
+        try:
+            proc = await self._ensure_proc()
+            result = await proc.call("mcpServerStatus/list", {"detail": "full"}, timeout=10)
+            if not isinstance(result, dict):
+                logger.debug("Codex MCP status response is not an object")
+                return []
+            data = result.get("data", [])
+            if not isinstance(data, list):
+                return []
+
+            servers: list[dict[str, Any]] = []
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                name = row.get("name") or row.get("serverName")
+                if not isinstance(name, str) or not name:
+                    continue
+
+                tools = row.get("tools")
+                status = row.get("runtimeStatus")
+                if not isinstance(status, str) or not status:
+                    status = "available" if tools or row.get("resources") else "unknown"
+                server: dict[str, Any] = {"name": name, "status": status}
+                if isinstance(tools, dict):
+                    server["tools"] = sorted(tools)
+                elif isinstance(tools, list):
+                    server["tools"] = [tool for tool in tools if isinstance(tool, str)]
+
+                error = row.get("toolsError")
+                if isinstance(error, str):
+                    server["error"] = error
+                elif isinstance(error, dict):
+                    server["error"] = json.dumps(error, ensure_ascii=False)[:300]
+                servers.append(server)
+            return servers
+        except Exception:
+            logger.debug("Codex MCP status lookup failed", exc_info=True)
+            return []
 
     async def list_sessions(self, *, page: int = 1, limit: int = 30) -> list[dict[str, Any]]:
         proc = await self._ensure_proc()

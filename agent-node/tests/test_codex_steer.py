@@ -70,7 +70,7 @@ def test_codex_probe_preserves_version_and_advertises_steer(tmp_path, monkeypatc
     assert (probe.version, probe.status) == (version, status)
     assert probe.capabilities == (
         "chat", "history", "approval", "worktree", "models", "read-only", "files", "diff",
-        "checkpoints", "todos", "subscription-quota", "context-compact", "steer",
+        "checkpoints", "todos", "subscription-quota", "context-compact", "steer", "mcp",
     )
 
 
