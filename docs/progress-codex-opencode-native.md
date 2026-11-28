@@ -11,7 +11,7 @@
 | M0 | 规格 + 全量接口清单 + 实施清单 | `0a97f6b` | 文档审阅；110/10/87/162 计数 | ✅ |
 | M1-任务书 | M1 适配器正确性 brief | `a40ed60` | Codex 按 brief 执行 | ✅ |
 | M1a | Codex/OpenCode P0 正确性 + Phase 0 契约快照 | `22419c6` | 51 定向测试通过；全量 244 passed / 1 pre-existing；真实 OpenCode 1.19.6 probe 通过 | ✅ |
-| M1b | Interaction store + backend routes + 前端 pending 恢复 | — | 待开工 | ⬜ |
+| M1b | Pending form 回放 + 快照后重挂 + 前端对账 | `8878f73` | Python 249 passed / 1 pre-existing；`test:fleet` 69 passed；`npm run build` 通过 | ✅（epoch 模式待补） |
 | M2 | Phase 2 核心对等（steer/plan/reasoning/diff/context/SSE 水位/模型） | — | 待开工 | ⬜ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
@@ -53,6 +53,18 @@
 | SSE 水位/重连 | ⬜ | M2 |
 | 2.x managed service / auth | ⬜ | M3 |
 
+### M1b 落地（pending form）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| daemon 记录 pending form | ✅ | `_pending_form_events`，按 provider/session/form 隔离 |
+| `session.subscribe` 回放 | ✅ | `SessionStreamReplay.pendingForms` |
+| `form.reply` 清理 | ✅ | 成功/失败都清 pending；会话删除清理 |
+| 前端回放对账 | ✅ | `refreshForms` dismiss 失效表单 |
+| 快照后重挂 | ✅ | `reapplyPendingForms` 挂到最后一条 assistant 或新建空 assistant |
+| 重复回放去重 | ✅ | 同一 formId 不重复生成卡片/通知 |
+| epoch 模式 | ⬜ | HTTP 快照路径仍缺 `pendingForms` |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -68,7 +80,7 @@
 
 ## 已知未完成 / 下一步
 
-1. **M1b**：Interaction store（pending 持久化、`/fleet/interactions`、重复应答幂等、切页面恢复）+ backend 路由 + 前端 badge。
+1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
 4. **M2**：Codex steer/plan/reasoning/patch；OpenCode context/history/todo/per-session SSE 水位；模型/审批三元组；initialize 超时/版本门。
