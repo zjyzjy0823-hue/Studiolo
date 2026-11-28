@@ -17,7 +17,10 @@
 | M2c | OpenCode todo 恢复 + active context 用量 | `29491b9` | Python 297 passed / 1 pre-existing；`test:fleet` 71 passed；build 通过 | ✅ |
 | M2d | OpenCode 2.x 会话模型切换 + 变体校验 | `f370e19` | 定向 40 passed / 1 pre-existing；全量 307 passed / 1 pre-existing | ✅ |
 | M2e | OpenCode v2 断流 durable history 对账 | `f80a1c1` | 定向 27 passed / 1 pre-existing；全量 319 passed / 1 pre-existing | ✅ |
-| M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
+| M3a | Codex MCP 只读状态 | `b1a85e3` | 根 `.venv` 全量 331 passed；`mcp` capability 已声明 | ✅ |
+| M3b | Codex/OpenCode fork/revert/checkpoint | — | 待开工 | ⬜ |
+| M3c | Skills/Config（两 provider） | — | 待开工 | ⬜ |
+| M3d | auth/额度面板/2.x service | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
 ---
@@ -119,6 +122,16 @@
 | 终态恢复 | ✅ | succeeded/failed/interrupted 分别恢复 |
 | 回退 | ✅ | 对账拿不到终态才报 `stream_closed` |
 | 流内终态 | ✅ | 已有终态时不额外请求 history |
+
+### M3a 落地（Codex MCP）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `mcpServerStatus/list` | ✅ | `detail=full`，10s 超时 |
+| 归一化 | ✅ | name/status/tools/error |
+| 降级 | ✅ | 方法不存在/超时/坏响应 → `[]` |
+| capability | ✅ | `probe()` 声明 `mcp`，前端会发起 `mcp.list` |
+| 写操作 | ⬜ | MCP 连接/断开/工具调用仍未接 |
 
 ### 契约与测试
 
