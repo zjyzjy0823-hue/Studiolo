@@ -1373,6 +1373,34 @@ class OpenCodeAdapter(AgentAdapter):
                     await asyncio.gather(pending, return_exceptions=True)
         await emit({"type": "Failed", "code": "timeout", "message": "未收到当前 OpenCode 回合的结束状态", **scoped})
 
+    async def _reconcile_v2_terminal(
+        self, client: httpx.AsyncClient, *, session_id: str, after: int | None,
+    ) -> dict[str, Any] | None:
+        params = {"limit": "100"}
+        if type(after) is int and after > 0:
+            params["after"] = str(after)
+        try:
+            response = await client.get(f"{self.serve_url}/api/session/{session_id}/history", params=params, timeout=6)
+            payload = self._optional_json(response)
+        except Exception:
+            return None
+
+        events = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(events, list):
+            return None
+        for event in reversed(events):
+            if not isinstance(event, dict):
+                continue
+            etype = event.get("type")
+            if etype == "session.execution.succeeded":
+                return {"status": "succeeded"}
+            if etype == "session.execution.failed":
+                data = event.get("data")
+                return {"status": "failed", "error": data.get("error") if isinstance(data, dict) else None}
+            if etype == "session.execution.interrupted":
+                return {"status": "interrupted"}
+        return None
+
     async def _send_prompt_v2(
         self,
         c: httpx.AsyncClient,
@@ -1423,6 +1451,7 @@ class OpenCodeAdapter(AgentAdapter):
         seen_permissions: set[str] = set()
         global_forms = self._global_forms.setdefault(session_id, set())
         has_text_emitted = False
+        last_seq: int | None = None
 
         # This is a turn event stream, so a silent tool must not hit the request read timeout.
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
@@ -1436,6 +1465,8 @@ class OpenCodeAdapter(AgentAdapter):
                     evt = json.loads(line[5:].strip())
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(evt, dict):
+                    continue
                 etype = str(evt.get("type") or "")
                 data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
                 form_obj = data.get("form") if isinstance(data.get("form"), dict) else {}
@@ -1445,6 +1476,14 @@ class OpenCodeAdapter(AgentAdapter):
                 )
                 if evt_sid and evt_sid != session_id and not global_form:
                     continue
+
+                # History sequences belong to the session, even on the global stream.
+                if not global_form:
+                    for durable in (evt.get("durable"), data.get("durable")):
+                        seq = durable.get("seq") if isinstance(durable, dict) else None
+                        if type(seq) is int and seq > 0:
+                            last_seq = max(last_seq or 0, seq)
+                            break
 
                 if etype == "session.compaction.ended" and evt_sid == session_id:
                     try:
@@ -1650,9 +1689,18 @@ class OpenCodeAdapter(AgentAdapter):
                     await emit({"type": "Completed", "sessionId": session_id, "runId": run_id, "requestId": request_id})
                     return
 
+        terminal = await self._reconcile_v2_terminal(c, session_id=session_id, after=last_seq)
+        if terminal is None:
+            code, message = "stream_closed", "opencode v2 事件流已关闭但未收到完成信号"
+        elif terminal["status"] == "succeeded":
+            await emit({"type": "Completed", "sessionId": session_id, "runId": run_id, "requestId": request_id})
+            return
+        elif terminal["status"] == "interrupted":
+            code, message = "cancelled", "已中断当前 OpenCode 任务"
+        else:
+            message, code = _failure_from_error(terminal.get("error"))
         await emit({"type": "Failed", "provider": self.provider, "sessionId": session_id, "runId": run_id,
-                    "requestId": request_id, "code": "stream_closed",
-                    "message": "opencode v2 事件流已关闭但未收到完成信号"})
+                    "requestId": request_id, "code": code, "message": message})
 
     async def list_agents(self) -> list[dict[str, Any]]:
         async with self._client() as c:
