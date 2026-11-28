@@ -12,7 +12,8 @@
 | M1-任务书 | M1 适配器正确性 brief | `a40ed60` | Codex 按 brief 执行 | ✅ |
 | M1a | Codex/OpenCode P0 正确性 + Phase 0 契约快照 | `22419c6` | 51 定向测试通过；全量 244 passed / 1 pre-existing；真实 OpenCode 1.19.6 probe 通过 | ✅ |
 | M1b | Pending form 回放 + 快照后重挂 + 前端对账 | `8878f73` | Python 249 passed / 1 pre-existing；`test:fleet` 69 passed；`npm run build` 通过 | ✅（epoch 模式待补） |
-| M2 | Phase 2 核心对等（steer/plan/reasoning/diff/context/SSE 水位/模型） | — | 待开工 | ⬜ |
+| M2a | Codex steer + initialize 超时/版本门 | `0adba4e` | 定向 101 passed / 1 pre-existing；全量 264 passed / 1 pre-existing | ✅ |
+| M2b | Codex plan/reasoning/diff；OpenCode context/history/todo/SSE 水位/模型 | — | 待开工 | ⬜ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -65,6 +66,18 @@
 | 重复回放去重 | ✅ | 同一 formId 不重复生成卡片/通知 |
 | epoch 模式 | ⬜ | HTTP 快照路径仍缺 `pendingForms` |
 
+### M2a 落地（Codex steer）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `turn/steer` | ✅ | 运行中插话；`expectedTurnId` 绑定当前 turn |
+| `steer` capability | ✅ | probe 广告；前端/outbox 自动启用 |
+| daemon `prompt.steer` | ✅ | Codex 本地 active 可插话；非本地仍只允许 Hermes 外部 |
+| initialize 30s 超时 | ✅ | 超时 stop + 清空 proc，下次重试 |
+| `Already initialized` | ✅ | 当成功处理 |
+| 版本门 | ✅ | `<0.149.0` → unavailable |
+| `prompt.send` 忙时降级 | 🟡 | 并发守卫会先返回 Failed；前端已走 `prompt.steer`，老客户端路径未改 |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -83,7 +96,7 @@
 1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
-4. **M2**：Codex steer/plan/reasoning/patch；OpenCode context/history/todo/per-session SSE 水位；模型/审批三元组；initialize 超时/版本门。
+4. **M2b**：Codex plan/reasoning/patch 事件；OpenCode context/history/todo/per-session SSE 水位；模型/审批三元组。
 5. **M3**：fork/revert/MCP/skills/config/auth/额度面板/2.x service。
 
 ## 已知环境问题（非本次回归）
