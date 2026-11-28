@@ -3,6 +3,8 @@
 > 基线：`main @ 049bb92`，最新发行 tag `v0.9.15`，291 commits
 > 盘点方式：读 `docs/` 路线图 + 进度索引 + 逐个功能在代码里核对（不采信文档里的 ⬜，很多已过时）
 > 代码规模：114,835 行（pygount，不含空行/注释）
+>
+> **更新（2026-11-29 06:00）**：本文件里的 P0「Antigravity(agy) ACP 适配器」已于当夜完成，6 个提交在 `feat/antigravity-acp`（main 未动），真机链路已验收；详见 `docs/progress-antigravity-acp.md`。其余条目仍为待开发。
 
 ---
 
