@@ -16,7 +16,7 @@
 | M2b | Codex reasoning/MCP progress/patchUpdated | `f1b7fdc` | 定向 26 passed / 1 pre-existing；全量 275 passed / 1 pre-existing | ✅ |
 | M2c | OpenCode todo 恢复 + active context 用量 | `29491b9` | Python 297 passed / 1 pre-existing；`test:fleet` 71 passed；build 通过 | ✅ |
 | M2d | OpenCode 2.x 会话模型切换 + 变体校验 | `f370e19` | 定向 40 passed / 1 pre-existing；全量 307 passed / 1 pre-existing | ✅ |
-| M2e | OpenCode per-session SSE 水位/重连对账 | — | 待开工 | ⬜ |
+| M2e | OpenCode v2 断流 durable history 对账 | `f80a1c1` | 定向 27 passed / 1 pre-existing；全量 319 passed / 1 pre-existing | ✅ |
 | M3 | Phase 3 扩展（fork/revert/MCP/skills/config/auth/2.x service） | — | 待开工 | ⬜ |
 | M4 | Phase 4 加固（chaos/指标/政策/E2E） | — | 待开工 | ⬜ |
 
@@ -110,6 +110,16 @@
 | 非法 variant | ✅ | prompt 前抛 `ValueError`，消息含可选档位 |
 | 未知模型 | ✅ | 不校验，交服务端判断 |
 
+### M2e 落地（OpenCode 断流对账）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| durable 水位 | ✅ | 记录 `durable.seq`，只在当前 session 事件上更新 |
+| 断流对账 | ✅ | 流关闭后 `GET /api/session/{id}/history?after=seq` |
+| 终态恢复 | ✅ | succeeded/failed/interrupted 分别恢复 |
+| 回退 | ✅ | 对账拿不到终态才报 `stream_closed` |
+| 流内终态 | ✅ | 已有终态时不额外请求 history |
+
 ### 契约与测试
 
 | 项 | 状态 |
@@ -128,8 +138,10 @@
 1. **M1b 收尾**：`epoch` 模式的 HTTP 快照仍缺 `pendingForms` 回放（默认 WS 回放已覆盖）；等有 epoch 快照接口时补。
 2. **Codex 真实 server-request E2E**：当前只测纯构造函数；需用真实 app-server 触发一次审批/提问，确认响应被接受。
 3. **OpenCode 真实审批 E2E**：1.19.6 上触发一次 permission，确认 `reply` 被接受（需要实际会话）。
-4. **M2e**：OpenCode per-session SSE 水位/重连对账；Codex plan delta 是否流式展示。
-5. **M3**：fork/revert/MCP/skills/config/auth/额度面板/2.x service。
+4. **M3a**：fork/revert/checkpoint（Codex + OpenCode）。
+5. **M3b**：MCP/skills/config（两 provider）。
+6. **M3c**：auth/额度面板/2.x managed service。
+7. **M4**：chaos/指标/政策/E2E；含 epoch 尾巴和真实 server-request/权限 E2E。
 
 ## 已知环境问题（非本次回归）
 
