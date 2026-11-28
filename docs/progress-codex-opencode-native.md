@@ -27,6 +27,7 @@
 | M4b2 | 指标/耗时/脱敏日志 | `5094993` | 定向 22 passed；根 `.venv` 全量 470 passed | ✅ |
 | M4c | epoch 表单/todo + 忙时 steer | `5302483` | `test:fleet` 74 passed；build 通过；全量 480 passed | ✅ |
 | M4d | 发布检查 | `v0.9.15` | 已发布；480 Python / 74 fleet / build / 真实 E2E | ✅ |
+| M4d2 | Windows updater CI | `9914027` | `.exe.sig` 上传；tag 自动生成含 `windows-x86_64` 的 latest.json | ✅ |
 
 ---
 
