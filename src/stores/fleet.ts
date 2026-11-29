@@ -17,6 +17,7 @@ import { normalizeCoreOrigin } from '../services/fleetUrl'
 import { FleetLocalStore, type FleetOutboxItem } from '../services/fleetLocal'
 import { messageCache, type MessageCacheRecord } from '../services/messageCache'
 import { applySystemNotices } from '../services/systemNotices'
+import { useAutoSummarize } from '../composables/useAutoSummarize'
 import { isSessionArchived } from '../composables/useSessionOrganization'
 import { hasEpochMessageContent, mapEpochSnapshotMessage, normalizeEpochMessageContent, type EpochSnapshotMessage } from '../services/epochSnapshot'
 import { createSessionSync, fetchOlder, readSyncMode } from '../services/sessionSync'
@@ -130,6 +131,7 @@ const SUBSCRIBE_RETRY_DELAYS_MS = [500, 1000]
 const ACTIVITY_REFRESH_INTERVAL_MS = 2000
 const ACTIVITY_REQUEST_TIMEOUT_MS = 50_000
 const ACTIVITY_TOOLS = new Set(['terminal', 'delegate_task', 'process_manage'])
+const autoSummaryCallIds = new Set<string>()
 type ActivityRequest = {
   requestedAt: number
   pending?: boolean
@@ -200,6 +202,7 @@ export function traceFleetRoute(reason: string, detail: Record<string, unknown> 
 
 const useFleetStoreInternal = defineStore('fleet', () => {
   const auth = useAuthStore()
+  const { enabled: autoSummarizeEnabled } = useAutoSummarize()
   const useLinkedCore = computed(() => auth.mode === 'local' && auth.workstation)
   const linkedCore = computed(() => useLinkedCore.value && auth.coreConnection?.connected ? auth.coreConnection : null)
   type FleetRoute = { origin: string; token: string }
@@ -2819,6 +2822,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         }
       }, isActiveRun)
       if (refreshActivity) void refreshSessionActivity(sKey, true)
+      if (etype === 'ToolCallUpdate' && frame.callId?.startsWith('proc-') && frame.status === 'completed'
+        && !isActiveRun && autoSummarizeEnabled.value) {
+        scheduleBackgroundSummary(sKey, frame.callId)
+      }
       return
     }
 
@@ -4528,6 +4535,28 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       imagePreviewByArtifactId.value = { ...imagePreviewByArtifactId.value, ...nextPreviews }
     }
     return uploadedRefs
+  }
+
+  function scheduleBackgroundSummary(sKey: string, callId: string) {
+    function skipIfBusy(): boolean {
+      if (!runningBySession.value[sKey] && !outbox.value.some(item => item.sessionKey === sKey)) return false
+      console.debug('[fleet] 跳过后台任务自动总结：会话运行中或有待发消息', { sKey, callId })
+      return true
+    }
+
+    if (autoSummaryCallIds.has(callId) || skipIfBusy()) return
+    autoSummaryCallIds.add(callId)
+    const route = fleetRoute.value
+    setTimeout(() => {
+      if (!autoSummarizeEnabled.value || intentionalClose || fleetRoute.value !== route || !sessionsByKey.value[sKey] || skipIfBusy()) {
+        autoSummaryCallIds.delete(callId)
+        return
+      }
+      const text = `后台任务 ${callId} 已完成，输出见工具卡。请用不超过 3 行总结结果与下一步建议，不要重复执行该命令。`
+      void sendPromptToSpecificSession(sKey, text).catch(error => {
+        console.debug('[fleet] 后台任务自动总结发送失败', { sKey, callId, error })
+      })
+    }, 800)
   }
 
   async function sendPromptToSpecificSession(sKey: string, text: string, files: File[] = [], options?: RunOptions) {

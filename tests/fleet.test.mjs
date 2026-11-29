@@ -851,6 +851,115 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  const { useAutoSummarize } = await server.ssrLoadModule('/src/composables/useAutoSummarize.ts')
+
+  function backgroundSummaryFixture(t, enabled) {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [] }))
+    const settings = useAutoSummarize()
+    if (enabled) settings.setEnabled(true)
+    t.after(() => settings.setEnabled(false))
+    const f = fixture(t, 'hermes')
+    f.fleet.nodes = [{ id: 'node', status: 'online', adapters: [] }]
+    const complete = (sequence, callId, fields = {}) => f.receive(f.event(sequence, {
+      type: 'ToolCallUpdate', runId: 'external-background', callId, name: 'terminal', status: 'completed',
+      output: '后台任务输出', ...fields,
+    }))
+    const advance = async ms => {
+      t.mock.timers.tick(ms)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    const prompts = () => f.requests('prompt.send')
+    const userMessages = () => (f.fleet.messagesBySession[f.key] ?? []).filter(row => row.role === 'user')
+    return { ...f, complete, advance, prompts, userMessages }
+  }
+
+  await t.test('后台任务自动总结默认关闭，完成帧仍更新工具卡', async t => {
+    const f = backgroundSummaryFixture(t, false)
+    assert.equal(useAutoSummarize().enabled.value, false)
+    f.complete(1, 'proc-summary-disabled')
+    await f.advance(800)
+    const [tool] = f.fleet.messagesBySession[f.key][0].toolCalls
+    assert.equal(tool.status, 'completed')
+    assert.equal(tool.output, '后台任务输出')
+    assert.deepEqual(f.prompts(), [])
+    assert.deepEqual(f.userMessages(), [])
+  })
+
+  await t.test('开启自动总结后，800ms 到期向完成任务的会话发送一条普通消息', async t => {
+    const f = backgroundSummaryFixture(t, true)
+    f.fleet.activeSessionKey = ''
+    const callId = 'proc-summary-enabled'
+    const text = `后台任务 ${callId} 已完成，输出见工具卡。请用不超过 3 行总结结果与下一步建议，不要重复执行该命令。`
+    f.complete(1, callId)
+    await f.advance(799)
+    assert.deepEqual(f.prompts(), [])
+    assert.deepEqual(f.userMessages(), [])
+    await f.advance(1)
+    assert.deepEqual(f.prompts().map(frame => [frame.sessionId, frame.text]), [['resync', text]])
+    assert.deepEqual(f.userMessages().map(row => row.text), [text])
+  })
+
+  await t.test('后台任务在 800ms 内外重复报告完成均只发送一次总结', async t => {
+    const f = backgroundSummaryFixture(t, true)
+    const callId = 'proc-summary-duplicate'
+    f.complete(1, callId)
+    f.complete(2, callId)
+    await f.advance(800)
+    assert.equal(f.prompts().length, 1)
+    f.receive(f.event(3, { type: 'Accepted', requestId: f.prompts()[0].requestId }))
+    f.receive(f.event(4, { type: 'Completed' }))
+    assert.deepEqual(f.fleet.outbox, [])
+    assert.equal(f.fleet.runningBySession[f.key], undefined)
+    f.complete(5, callId)
+    await f.advance(800)
+    assert.equal(f.prompts().length, 1)
+    assert.equal(f.userMessages().length, 1)
+  })
+
+  await t.test('会话正在执行另一回合时跳过后台总结，即使 800ms 内转为空闲', async t => {
+    const f = backgroundSummaryFixture(t, true)
+    const debug = t.mock.method(console, 'debug', () => {})
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.complete(2, 'proc-summary-busy')
+    assert.equal(debug.mock.callCount(), 1)
+    f.receive(f.event(3, { type: 'Completed' }))
+    await f.advance(800)
+    assert.deepEqual(f.prompts(), [])
+    assert.deepEqual(f.userMessages(), [])
+  })
+
+  await t.test('会话在总结延时内开始回合时跳过总结', async t => {
+    const f = backgroundSummaryFixture(t, true)
+    const debug = t.mock.method(console, 'debug', () => {})
+    f.complete(1, 'proc-summary-became-busy')
+    f.receive(f.event(2, { type: 'Accepted' }))
+    await f.advance(800)
+    assert.equal(debug.mock.callCount(), 1)
+    assert.deepEqual(f.prompts(), [])
+    assert.deepEqual(f.userMessages(), [])
+  })
+
+  await t.test('收到完成帧或延时到期时有未发送 outbox 就跳过总结', async t => {
+    const f = backgroundSummaryFixture(t, true)
+    const debug = t.mock.method(console, 'debug', () => {})
+    const pending = {
+      id: 'pending-user-message', sessionKey: f.key, session: f.fleet.sessionsByKey[f.key],
+      text: '待发消息', wireText: '待发消息', files: [], createdAt: Date.now(),
+    }
+    f.fleet.outbox = [pending]
+    f.complete(1, 'proc-summary-outbox')
+    assert.equal(debug.mock.callCount(), 1)
+    f.fleet.outbox = []
+    await f.advance(800)
+    f.complete(2, 'proc-summary-later-outbox')
+    f.fleet.outbox = [pending]
+    await f.advance(800)
+    assert.equal(debug.mock.callCount(), 2)
+    assert.deepEqual(f.prompts(), [])
+    assert.deepEqual(f.userMessages(), [])
+    assert.deepEqual(f.fleet.outbox.map(item => item.id), [pending.id])
+  })
+
   const formRequest = (formId = 'choice-form') => ({
     type: 'FormRequest', formId, title: '选择一个选项', fields: [{ id: 'choice', type: 'text' }],
     runId: 'form-run', requestId: 'form-request',
