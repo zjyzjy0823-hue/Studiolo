@@ -1317,7 +1317,7 @@ class HermesWsAdapter(HermesAdapter):
                     before = self._context(await self._usage(connection, session))
                     if before:
                         self._context_usage[session_id] = before
-                result = await self._mutate(connection, session, "compress", {}, timeout=120)
+                result = await self._mutate(connection, session, "compress", {}, timeout=600)
                 target = result.get("target_session_id")
                 if isinstance(target, str) and target:
                     # 压缩可能把会话拆到新 id，后续取证要跟过去
@@ -1331,7 +1331,7 @@ class HermesWsAdapter(HermesAdapter):
                             card["systemEvent"]["detail"]["afterTokens"] = after["usedTokens"]
                     return card
                 return {"supported": True}
-            result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=120)
+            result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=600)
             if not result.get("compressed") and result.get("status") != "compressed":
                 return {"supported": True}
             compacted = await self.compaction_from_transcript(session_id)

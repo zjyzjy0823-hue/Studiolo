@@ -415,6 +415,7 @@ class AgentNodeDaemon:
         self._checkpoint_order: dict[tuple[str, str], list[str]] = {}
         self._active_runs: set[tuple[str, str]] = set()
         self._compacting_sessions: set[tuple[str, str]] = set()
+        self._compaction_done: dict[tuple[str, str], asyncio.Event] = {}
         self._compaction_usage: dict[tuple[str, str], CompactionUsage] = {}
         self._session_streams: OrderedDict[tuple[str, str], SessionStream] = OrderedDict()
         self._command_db = (staging_dir or Path.home() / ".studiolo" / "agent-node") / "chat-commands.sqlite3"
@@ -2227,12 +2228,15 @@ class AgentNodeDaemon:
                 if self._session_busy(key):
                     raise ValueError("请等待当前会话任务结束后再压缩")
                 self._compacting_sessions.add(key)
+                compaction_event = self._compaction_done[key] = asyncio.Event()
                 usage = self._compaction_usage.setdefault(key, CompactionUsage())
                 usage.last_manual_compact_at = time.monotonic()
                 try:
                     res = await adapter.compact_session(session_id=sid)
                 finally:
                     self._compacting_sessions.discard(key)
+                    self._compaction_done.pop(key, None)
+                    compaction_event.set()
                     usage.last_manual_compact_at = time.monotonic()
                 await send_back(
                     {
@@ -2267,9 +2271,17 @@ class AgentNodeDaemon:
                 eff_req_id = str(req_id or uuid4().hex)
                 session_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))
                 run_key = (provider, sid)
-                # 仅在认领 commandId 前拦截压缩态以返回专属提示。
+                # 压缩期间不丢用户消息：等压缩结束（最多 10 分钟）再发。
                 if run_key in self._compacting_sessions:
-                    raise ValueError("请等待会话上下文压缩结束")
+                    waiter = self._compaction_done.get(run_key)
+                    if waiter is not None:
+                        _LOG.info("prompt.send waits for compaction: %s", run_key)
+                        try:
+                            await asyncio.wait_for(waiter.wait(), timeout=600)
+                        except TimeoutError:
+                            raise ValueError("会话上下文压缩耗时过长，请稍后重试") from None
+                    if run_key in self._compacting_sessions:
+                        raise ValueError("会话上下文压缩耗时过长，请稍后重试")
                 if command_id and not await asyncio.to_thread(self._claim_prompt_command, command_id):
                     await send_back({"type": "DuplicateIgnored", "commandId": command_id})
                     return
