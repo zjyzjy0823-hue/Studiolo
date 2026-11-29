@@ -151,8 +151,7 @@ def test_form_reply_clears_pending(make_node, monkeypatch, reply_fails):
 @pytest.mark.parametrize("event_log", [False, True])
 def test_run_forms_replay_until_session_is_deleted(make_node, monkeypatch, event_log):
     async def run():
-        if event_log:
-            monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", "1")
+        monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", "1" if event_log else "0")
         node = make_node()
         adapter = node.adapters["mock"]
         event = form_request("first")

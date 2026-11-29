@@ -182,11 +182,20 @@ def node(tmp_path):
     return config, MockAdapter(config.allowed_roots), tmp_path / "stage"
 
 
-def test_daemon_disabled_has_identical_wire_and_no_db(node, tmp_path, monkeypatch):
+def test_daemon_enables_session_event_log_by_default(node, monkeypatch):
     monkeypatch.delenv("STUDIOLO_SESSION_EVENTS", raising=False)
+    config, adapter, staging = node
+    daemon = AgentNodeDaemon(config, adapters={"mock": adapter}, staging_dir=staging)
+    assert daemon._session_event_log is not None
+
+
+@pytest.mark.parametrize("setting", ["0", "false", "off"])
+def test_daemon_disabled_has_identical_wire_and_no_db(node, tmp_path, monkeypatch, setting):
+    monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", setting)
     with patch("agent_node.session_events.Path.home", return_value=tmp_path):
         config, adapter, staging = node
         daemon = AgentNodeDaemon(config, adapters={"mock": adapter}, staging_dir=staging)
+        assert daemon._session_event_log is None
         ws = AsyncMock()
         frame = {"type": "TextDelta", "provider": "mock", "sessionId": "s", "runId": "r", "text": "hi"}
         asyncio.run(daemon._send_ws(ws, frame))

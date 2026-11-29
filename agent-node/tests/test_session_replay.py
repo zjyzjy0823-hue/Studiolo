@@ -80,6 +80,10 @@ def test_node_snapshot_and_event_pages(make_node, provider):
                                 "lastSeq": events[-1]["seq"], "snapshot": asdict(fold(events)),
                                 "incomplete": False, "hasMoreBefore": False, "beforeCursor": None,
                                 "pendingForms": [], "pendingApprovals": [], "todos": []}
+            explicit = await rpc(node, "session.snapshot", sessionId=session, provider=provider,
+                                 epoch=original[0]["epoch"])
+            assert explicit == {**snapshot, "epoch": original[0]["epoch"],
+                                "lastSeq": original[-1]["seq"], "snapshot": asdict(fold(original))}
             args = {"sessionId": session, "epoch": log.epoch}
             page = await rpc(node, "session.events.since", **args, lastSeq=0)
             assert page == {**args, "source": "node", "events": events, "hasMore": False}
@@ -97,6 +101,42 @@ def test_node_snapshot_and_event_pages(make_node, provider):
             print_replay(provider, page, snapshot)
 
     asyncio.run(run())
+
+
+def test_node_snapshot_and_event_replay_after_restart(make_node, monkeypatch):
+    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-a")
+    original = make_node()._session_event_log
+    session, provider = "restarted-session", "codex"
+    frame = {"sessionId": session, "provider": provider, "runId": "turn-1"}
+    with original.store:
+        original.record({**frame, "type": "Accepted"})
+        original.record({**frame, "type": "TextDelta", "text": "Persisted "})
+        original.record({**frame, "type": "TextDelta", "text": "reply"})
+        original.record({**frame, "type": "Completed"})
+
+    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-b")
+    node = make_node()
+
+    async def run():
+        snapshot = await rpc(node, "session.snapshot", sessionId=session, provider=provider)
+        assert snapshot["epoch"] == "epoch-a"
+        assert snapshot["lastSeq"] == 6
+        assert [message["text"] for message in snapshot["snapshot"]["messages"]] == ["Persisted reply"]
+        assert snapshot["snapshot"]["turns"][0]["status"] == "completed"
+
+        page = await rpc(node, "session.events.since", sessionId=session, epoch="epoch-a", lastSeq=2)
+        assert page["epoch"] == "epoch-a"
+        assert [(event["seq"], event["type"]) for event in page["events"]] == [
+            (3, "message.assistant.delta"), (4, "message.assistant.delta"),
+            (5, "turn.ended"), (6, "session.running"),
+        ]
+        assert page["hasMore"] is False
+        unknown = await rpc(node, "session.events.since", sessionId=session, epoch="unknown", lastSeq=2)
+        assert unknown == {"sessionId": session, "source": "node", "epoch": "epoch-b",
+                           "events": [], "hasMore": False, "snapshotRequired": True}
+
+    with node._session_event_log.store:
+        asyncio.run(run())
 
 
 def test_gateway_ready_epoch_and_versioned_fixture(make_node, tmp_path, wire_adapter):

@@ -365,8 +365,9 @@ class AgentNodeDaemon:
         self._last_external_run_ids: dict[str, str] = {}
         self._external_run_seq: dict[str, int] = {}
         self._external_event_tasks: set[asyncio.Task[None]] = set()
+        session_events_setting = os.getenv("STUDIOLO_SESSION_EVENTS", "1").strip().lower()
         self._session_event_log = (
-            SessionEventLog(EventStore()) if os.getenv("STUDIOLO_SESSION_EVENTS") == "1" else None
+            None if session_events_setting in {"0", "false", "off"} else SessionEventLog(EventStore())
         )
         self._register_external_event_handlers()
 
@@ -896,7 +897,11 @@ class AgentNodeDaemon:
         epoch, last_seq, limit = None, 0, 500
         before_cursor: str | None = None
         older_limit: int | None = None
-        if is_older:
+        if is_snapshot:
+            epoch = frame.get("epoch")
+            if epoch is not None and (not isinstance(epoch, str) or not epoch.strip()):
+                return {"code": "invalid_params", "source": "node"}
+        elif is_older:
             raw_cursor = frame.get("beforeCursor") if "beforeCursor" in frame else frame.get("before_cursor")
             if not isinstance(raw_cursor, str) or not raw_cursor.strip():
                 return {"code": "invalid_params", "source": "node"}
@@ -906,7 +911,7 @@ class AgentNodeDaemon:
                 if type(raw_limit) is not int or not 0 < raw_limit <= MAX_SESSION_SEQ:
                     return {"code": "invalid_params", "source": "node"}
                 older_limit = min(raw_limit, MAX_WINDOW_LIMIT)
-        elif not is_snapshot:
+        else:
             epoch, last_seq, limit = frame.get("epoch"), frame.get("lastSeq"), frame.get("limit", 500)
             if (not isinstance(epoch, str) or not epoch.strip()
                     or type(last_seq) is not int or not 0 <= last_seq <= MAX_SESSION_SEQ
@@ -915,18 +920,20 @@ class AgentNodeDaemon:
 
         hermes = self.adapters.get("hermes")
         recorded_epoch = None
-        if provider is None:
+        if provider is None or (is_snapshot and epoch is None):
             owner = await asyncio.to_thread(log.store.session_owner, session_id, epoch or log.epoch)
             if owner is not None:
-                recorded_epoch, provider = owner
-            else:
+                recorded_epoch, recorded_provider = owner
+                if provider is None:
+                    provider = recorded_provider
+            elif provider is None:
                 provider = next((p for p, sid in self._session_cwds if sid == session_id), None)
             if provider is None and epoch != log.epoch and isinstance(hermes, HermesWsAdapter):
                 # An unrecorded Hermes session may have been opened by another gateway client.
                 provider = "hermes"
 
         result = {"sessionId": session_id, "source": "node"}
-        if provider == "hermes" and isinstance(hermes, HermesWsAdapter):
+        if provider == "hermes" and isinstance(hermes, HermesWsAdapter) and (not is_snapshot or epoch is None):
             try:
                 async with asyncio.timeout(40):
                     replay = await hermes.read_session_replay(
@@ -949,8 +956,9 @@ class AgentNodeDaemon:
             if replay is not None:
                 return replay
 
-        if epoch is None:
-            snapshot = await asyncio.to_thread(log.store.snapshot, session_id, log.epoch)
+        if is_snapshot or is_older:
+            snapshot_epoch = (epoch or recorded_epoch or log.epoch) if is_snapshot else log.epoch
+            snapshot = await asyncio.to_thread(log.store.snapshot, session_id, snapshot_epoch)
             max_messages = DEFAULT_WINDOW_MESSAGES if older_limit is None else older_limit
             max_turns = DEFAULT_WINDOW_TURNS if max_messages <= DEFAULT_WINDOW_MESSAGES else max_messages
             sliced = window_snapshot(
@@ -973,7 +981,7 @@ class AgentNodeDaemon:
             key = (provider, session_id)
             return {
                 **result,
-                "epoch": log.epoch,
+                "epoch": snapshot_epoch,
                 "lastSeq": windowed.lastSeq,
                 "snapshot": asdict(windowed),
                 "incomplete": provider == "hermes",
