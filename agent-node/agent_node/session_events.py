@@ -174,13 +174,38 @@ class EventStore:
             ).fetchone()
             seq = head[0] if head else 0
             for update in updates:
+                if update.type == "context.compacted" and self._merge_compaction(
+                    db, session_id, participant_id, update.payload,
+                ):
+                    continue
                 seq += 1
                 row = _event_row(SessionEvent(
                     sessionId=session_id, epoch=epoch, seq=seq, turnId=update.turn_id,
                     participantId=participant_id, type=update.type, at=update.at, payload=update.payload,
                 ))
                 db.execute(_INSERT_EVENT, row)
-            db.execute(_UPDATE_HEAD, (session_id, epoch, seq))
+            if seq != (head[0] if head else 0):
+                db.execute(_UPDATE_HEAD, (session_id, epoch, seq))
+
+    @staticmethod
+    def _merge_compaction(db: sqlite3.Connection, session_id: str, provider: str, patch: dict[str, Any]) -> bool:
+        row = db.execute(
+            """SELECT epoch, seq, payload FROM session_events
+               WHERE session_id = ? AND participant_id = ? AND type = 'context.compacted'
+                 AND json_extract(payload, '$.messageId') = ?
+               ORDER BY at DESC, seq DESC LIMIT 1""",
+            (session_id, provider, patch["messageId"]),
+        ).fetchone()
+        if row is None:
+            return False
+        epoch, seq, raw_payload = row
+        payload = json.loads(raw_payload)
+        payload["systemEvent"]["detail"].update(patch["systemEvent"]["detail"])
+        db.execute(
+            "UPDATE session_events SET payload = ? WHERE session_id = ? AND epoch = ? AND seq = ?",
+            (json.dumps(payload, ensure_ascii=False, allow_nan=False), session_id, epoch, seq),
+        )
+        return True
 
     def events_since(
         self, session_id: str, epoch: str, last_seq: int, limit: int = 500,

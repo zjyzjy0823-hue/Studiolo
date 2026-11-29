@@ -95,6 +95,8 @@ def test_compaction_status_requires_new_transcript_row_and_uses_history_id(tmp_p
             socket.event("status.update", {"kind": "compacted"}, **stamp)
             socket.event("status.update", {"kind": "compacted"}, **stamp)
             socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("status.update", {"kind": "compressing"}, **stamp)
+            socket.event("status.update", {"kind": "warn", "text": "Could not Compact context."}, **stamp)
             socket.event("message.complete", {"text": "Done"}, **stamp)
             return {"result": {"status": "started", "admission_id": "admit", "execution_generation": 7}}
         return {"result": {}}
@@ -107,10 +109,17 @@ def test_compaction_status_requires_new_transcript_row_and_uses_history_id(tmp_p
             await adapter.open_session(cwd=str(tmp_path))
             await adapter.send_prompt(session_id="stored", text="Continue", request_id="run",
                                       emit=emit, request_approval=AsyncMock())
-            frames = [call.args[0] for call in emit.await_args_list if call.args[0]["type"].startswith("SessionCompact")]
-            assert [frame["type"] for frame in frames] == ["SessionCompacting", "SessionCompacted"]
+            frames = [call.args[0] for call in emit.await_args_list
+                      if call.args[0]["type"].startswith("SessionCompact") or call.args[0]["type"] == "Notice"]
+            assert [frame["type"] for frame in frames] == [
+                "SessionCompacting", "SessionCompacting", "SessionCompacted", "SessionCompacting",
+                "SessionCompacting", "SessionCompacting", "Notice",
+            ]
             assert frames[0]["runId"] == "run" and frames[0]["supported"] is True
-            compacted = frames[1]
+            assert [frames[i]["active"] for i in (1, 3, 5)] == [False, False, False]
+            assert frames[4]["supported"] is True
+            assert frames[-1]["level"] == "error" and frames[-1]["text"] == "Could not Compact context."
+            compacted = frames[2]
             assert compacted["systemEvent"]["detail"] == {
                 "summary": "Durable summary", "beforeTokens": 142_000, "capacityTokens": 200_000,
             }
@@ -121,6 +130,33 @@ def test_compaction_status_requires_new_transcript_row_and_uses_history_id(tmp_p
             if not canonical:
                 params["include_compacted"] = "true"
             assert transcript_reads == [params, params, params]
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("result", [{"status": "compressed"}, {"compressed": True}])
+def test_legacy_manual_compaction_uses_returned_token_counts(tmp_path, wire_adapter, result):
+    def dispatch(_, request):
+        method, params = request["method"], request["params"]
+        if method == "session.create":
+            return {"result": {"session_id": "stored", "info": {"cwd": str(tmp_path)}}}
+        if method == "session.compress":
+            assert params == {"session_id": "stored"}
+            return {"result": {**result, "before_tokens": 142_000, "after_tokens": 0}}
+        if method == "session.transcript":
+            return {"error": {"code": -32601, "message": "method not found"}}
+        assert method == "client.capabilities"
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=False)
+        try:
+            await adapter.open_session(cwd=str(tmp_path))
+            frame = await adapter.compact_session(session_id="stored")
+            assert frame["type"] == "SessionCompacted" and frame["messageId"].startswith("sys-cmp-")
+            assert frame["systemEvent"]["detail"] == {"beforeTokens": 142_000, "afterTokens": 0}
         finally:
             await adapter.close()
 

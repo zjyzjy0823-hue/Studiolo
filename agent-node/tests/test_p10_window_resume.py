@@ -5,7 +5,6 @@ import json
 import time
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 
 from agent_node.adapters import hermes_ws
@@ -199,32 +198,20 @@ def test_session_older_pages_all_the_way_to_start_with_no_gaps_or_duplicates(mak
     asyncio.run(run())
 
 
-def test_session_older_works_on_hermes_gateway_and_keeps_transcript_intact(
-    make_node, tmp_path, wire_adapter, monkeypatch,
-):
+def test_session_older_works_on_hermes_gateway_and_keeps_transcript_intact(make_node, tmp_path, wire_adapter):
     rows = []
     for t in range(1, 151):
         rows.append({"row_id": t * 2 - 1, "role": "user", "content": f"prompt-{t}"})
         rows.append({"row_id": t * 2, "role": "assistant", "content": f"answer-{t}"})
-
-    client_cls = httpx.AsyncClient
-
-    def mock_http(request):
-        offset = int(request.url.params.get("offset", "0"))
-        limit = int(request.url.params.get("limit", "500"))
-        return httpx.Response(200, json={"messages": rows[offset:offset + limit],
-                                         "pagination": {"offset": offset, "limit": limit}})
-
-    monkeypatch.setattr(
-        "agent_node.adapters.hermes_ws.httpx.AsyncClient",
-        lambda **opts: client_cls(transport=httpx.MockTransport(mock_http), **opts),
-    )
 
     def dispatch(_, request):
         method = request["method"]
         if method == "session.resume":
             return {"result": {"session_id": "rt-300", "stored_session_id": "st-300",
                                "replay_epoch": "ep-300", "info": {"cwd": str(tmp_path)}}}
+        if method == "session.transcript":
+            assert request["params"]["session_id"] == "st-300"
+            return {"result": {"rows": rows, "next_cursor": None}}
         if method == "session.events.since":
             return {"result": {"events": [], "last_sequence": 0, "replay_epoch": "ep-300"}}
         return {"result": {}}

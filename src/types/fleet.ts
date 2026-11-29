@@ -538,6 +538,7 @@ export interface FleetWsEvent {
   artifact?: ArtifactRef
   code?: string
   message?: string
+  level?: string
   status?: ToolCallStatus | string
   backgrounded?: boolean
   toolOutlivesPrompt?: boolean

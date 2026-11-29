@@ -115,6 +115,7 @@ ALLOWED_NODE_EVENTS = frozenset({
     "ActiveRunsSnapshot",
     "SessionCompacting",
     "SessionCompacted",
+    "Notice",
     "TerminalPreview",
     "RunStopStatus",
     "SteerAccepted",

@@ -160,6 +160,7 @@ class CompactionUsage:
     model: str | None = None
     run_id: str | None = None
     authoritative_run_id: str | None = None
+    authoritative_compaction: dict[str, Any] | None = None
     inferred_run_id: str | None = None
 
 
@@ -822,18 +823,21 @@ class AgentNodeDaemon:
 
     async def _send_ws(
         self, ws: Any, frame: dict[str, Any], *, prompt: PromptEvents | None = None, forward: bool = True,
-        stream: SessionStream | None = None, provider: str | None = None,
+        stream: SessionStream | None = None, provider: str | None = None, context_read_started_at: float | None = None,
     ) -> None:
         async with self._send_lock:
             if provider is not None:
                 frame = {"provider": provider, **frame}
-            inferred = self._observe_compaction_usage(frame)
-            events = (frame, inferred) if inferred is not None else (frame,)
-            for event in events:
-                if self._session_event_log is not None:
+            compaction = self._observe_compaction_usage(frame, context_read_started_at=context_read_started_at)
+            events = (frame, compaction) if compaction is not None else (frame,)
+            if self._session_event_log is not None:
+                for event in events:
                     await asyncio.to_thread(self._session_event_log.record, event, prompt)
-                if not forward:
-                    continue
+            if compaction is not None and not compaction["systemEvent"]["detail"].get("inferred"):
+                self._compaction_usage[compaction["provider"], compaction["sessionId"]].authoritative_compaction = compaction
+            if not forward:
+                return
+            for event in events:
                 if stream is not None:
                     event = stream.append(event)
                 sequence = event.get("seq")
@@ -848,44 +852,79 @@ class AgentNodeDaemon:
                 )
                 await ws.send(json.dumps(event, ensure_ascii=False))
 
-    def _observe_compaction_usage(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+    def _observe_compaction_usage(
+        self, frame: dict[str, Any], *, context_read_started_at: float | None = None,
+    ) -> dict[str, Any] | None:
         kind, provider, sid = (frame.get(field) for field in ("type", "provider", "sessionId"))
         if (not isinstance(provider, str) or not isinstance(sid, str) or not provider or not sid
-                or kind not in ("Accepted", "ContextUsage", "SessionCompacted")):
+                or kind not in ("Accepted", "ContextUsage", "ContextSnapshot", "SessionCompacted")):
             return None
         key = (provider, sid)
         state = self._compaction_usage.setdefault(key, CompactionUsage())
         now = time.monotonic()
         run_id = frame.get("runId")
+        latest = state.authoritative_compaction
         if kind == "SessionCompacted":
             event = frame.get("systemEvent") or {}
-            if event.get("kind") == "compacted" and not event.get("detail", {}).get("inferred"):
-                state.last_authoritative_at = now
+            detail = event.get("detail") or {}
+            message_id = frame.get("messageId")
+            if (event.get("kind") == "compacted" and not detail.get("inferred")
+                    and isinstance(message_id, str) and message_id):
                 state.authoritative_run_id = run_id or state.run_id
+                if latest is not None and latest["messageId"] == message_id:
+                    previous = latest["systemEvent"]
+                    state.authoritative_compaction = {
+                        **latest, "systemEvent": {**previous, "detail": {**previous["detail"], **detail}},
+                    }
+                else:
+                    state.last_authoritative_at = now
+                    state.authoritative_compaction = {
+                        "type": kind, "provider": provider, "sessionId": sid, "messageId": message_id,
+                        "supported": True, "systemEvent": {**event, "detail": dict(detail)},
+                        **({"runId": run_id} if run_id else {}),
+                    }
             return None
         if kind == "Accepted" and run_id and run_id != state.run_id:
             state.run_id = run_id
             state.turns_seen += 1
-        if kind == "ContextUsage" and run_id and state.run_id and run_id != state.run_id:
-            return None
+            if latest is not None and latest.get("runId") != run_id:
+                state.last_authoritative_at = None
 
         usage = frame.get("contextUsage")
         usage = usage if isinstance(usage, dict) else {}
+        curr_used = usage.get("usedTokens")
+        curr_capacity = usage.get("capacityTokens")
+        backfill = None
+        if (kind in ("ContextUsage", "ContextSnapshot") and latest is not None
+                and (kind == "ContextSnapshot" and run_id is None or run_id == latest.get("runId"))
+                and state.last_authoritative_at is not None and now - state.last_authoritative_at <= 30
+                and (context_read_started_at is None or context_read_started_at >= state.last_authoritative_at)
+                and type(curr_used) is int and curr_used >= 0):
+            event = latest["systemEvent"]
+            detail = event["detail"]
+            if detail.get("afterTokens") is None and curr_used != detail.get("beforeTokens"):
+                detail = {**detail, "afterTokens": curr_used}
+                if type(curr_capacity) is int and curr_capacity > 0:
+                    detail["capacityTokens"] = curr_capacity
+                backfill = {**latest, "systemEvent": {**event, "detail": detail}}
+        if kind == "ContextSnapshot" or (kind == "ContextUsage" and run_id and state.run_id and run_id != state.run_id):
+            return backfill
+
         model = usage.get("model") or frame.get("currentModel")
         if isinstance(model, str) and model and model != state.model:
             state.last_model_change_at = now
             state.model = model
             state.prev_used = None
-        curr_used = usage.get("usedTokens")
         if kind != "ContextUsage" or type(curr_used) is not int or curr_used < 0:
             return None
-        curr_capacity = usage.get("capacityTokens")
         curr_estimated = usage.get("estimated", usage.get("source") == "estimated")
         prev_used = state.prev_used
         same_context = (state.prev_model == state.model and state.prev_capacity == curr_capacity
                         and state.prev_estimated == curr_estimated)
         state.prev_used, state.prev_capacity = curr_used, curr_capacity
         state.prev_model, state.prev_estimated = state.model, curr_estimated
+        if backfill is not None:
+            return backfill
         if (provider != "antigravity" or not run_id or run_id != state.run_id
                 or state.turns_seen < 2 or prev_used is None or prev_used < 24_000
                 or not same_context or key in self._compacting_sessions
@@ -1230,12 +1269,12 @@ class AgentNodeDaemon:
         provider = str(frame.get("provider") or "mock")
         adapter = self.adapters.get(provider)
 
-        async def send_back(payload: dict[str, Any]) -> None:
+        async def send_back(payload: dict[str, Any], *, context_read_started_at: float | None = None) -> None:
             if client_conn_id and "_clientConnId" not in payload:
                 payload["_clientConnId"] = client_conn_id
             if req_id and "requestId" not in payload:
                 payload["requestId"] = req_id
-            await self._send_ws(ws, payload)
+            await self._send_ws(ws, payload, context_read_started_at=context_read_started_at)
 
         if cmd in ("session.snapshot", "session.events.since", "session.older"):
             rpc_id = frame.get("_rpcId")
@@ -1837,12 +1876,18 @@ class AgentNodeDaemon:
                     })
             elif cmd == "session.context.read":
                 sid = str(frame.get("sessionId") or "")
+                read_started_at = time.monotonic()
+                state = self._compaction_usage.get((provider, sid))
+                run_id = (state.authoritative_compaction or {}).get("runId") if state else None
                 try:
                     usage = await asyncio.wait_for(adapter.get_context_usage(session_id=sid), timeout=8)
                 except Exception:
                     _LOG.debug("Context usage unavailable for provider=%s", provider, exc_info=False)
                     usage = None
-                await send_back({"type": "ContextSnapshot", "provider": provider, "sessionId": sid, "contextUsage": usage})
+                await send_back({
+                    "type": "ContextSnapshot", "provider": provider, "sessionId": sid, "contextUsage": usage,
+                    **({"runId": run_id} if run_id else {}),
+                }, context_read_started_at=read_started_at)
             elif cmd == "files.list":
                 sid = str(frame.get("sessionId") or "")
                 target_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))

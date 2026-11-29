@@ -80,3 +80,57 @@ def test_context_drop_requires_all_inference_guards(tmp_path, case):
                 assert inferred == []
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["usage", "snapshot", "expired", "different-run"])
+def test_authoritative_compaction_backfills_once_and_updates_the_stored_event(tmp_path, case):
+    async def run():
+        sid = "session"
+        scope = {"provider": "hermes", "sessionId": sid}
+        usage = {"usedTokens": 48_000, "capacityTokens": 200_000}
+        adapter = SimpleNamespace(get_context_usage=AsyncMock(return_value=usage))
+        config = NodeConfig("http://127.0.0.1:8000", "node-token", (tmp_path,),
+                            direct=DirectTransferConfig(enabled=False))
+        daemon = AgentNodeDaemon(config, adapters={"hermes": adapter}, staging_dir=tmp_path)
+        ws = AsyncMock()
+        detail = {"summary": "Saved", "beforeTokens": 142_000}
+        boundary = {"type": "SessionCompacted", "runId": "run", "messageId": "sys-cmp-42",
+                    "systemEvent": {"kind": "compacted", "at": 120_000, "detail": detail}, **scope}
+        with EventStore(tmp_path / "events.sqlite") as store:
+            daemon._session_event_log = log = SessionEventLog(store)
+            await daemon._send_ws(ws, boundary)
+            [original] = store.events_since(sid, log.epoch, 0)
+            usage_frame = {"type": "ContextUsage", "runId": "run", "contextUsage": usage, **scope}
+            await daemon._send_ws(ws, {**usage_frame, "contextUsage": {**usage, "usedTokens": 142_000}})
+            assert store.events_since(sid, log.epoch, 0) == [original]
+
+            if case == "snapshot":
+                await daemon.handle_command(ws, {"type": "session.context.read", "requestId": "read", **scope})
+                adapter.get_context_usage.assert_awaited_once_with(session_id=sid)
+                assert json.loads(ws.send.await_args_list[-2].args[0]) == {
+                    "type": "ContextSnapshot", "requestId": "read", "runId": "run", "contextUsage": usage, **scope,
+                }
+            else:
+                if case == "expired":
+                    daemon._compaction_usage["hermes", sid].last_authoritative_at = time.monotonic() - 31
+                if case == "different-run":
+                    usage_frame["runId"] = "other"
+                await daemon._send_ws(ws, usage_frame)
+            await daemon._send_ws(ws, usage_frame)
+
+            frames = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+            compacted = [frame for frame in frames if frame["type"] == "SessionCompacted"]
+            [recorded] = store.events_since(sid, log.epoch, 0)
+            if case in ("expired", "different-run"):
+                assert compacted == [boundary]
+                assert recorded == original
+            else:
+                assert len(compacted) == 2 and compacted[0] == boundary
+                backfill = compacted[1]
+                assert backfill["messageId"] == boundary["messageId"] and backfill["runId"] == "run"
+                event = {**boundary["systemEvent"], "detail": {**detail, "afterTokens": 48_000, "capacityTokens": 200_000}}
+                assert backfill["systemEvent"] == event
+                assert recorded == {**original, "payload": {"messageId": boundary["messageId"], "systemEvent": event}}
+                assert store.snapshot(sid, log.epoch).messages[0]["systemEvents"] == [event]
+
+    asyncio.run(run())

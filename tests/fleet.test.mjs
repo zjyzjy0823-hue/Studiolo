@@ -215,6 +215,7 @@ test('压缩标签区分完整用量、压缩前用量和推断事件', () => {
   const both = { ...before, afterTokens: 48_000, capacityTokens: 200_000 }
   assert.equal(systemEventLabel(event(both)), '上下文已压缩 · 142k → 48k（71% → 24%）')
   assert.equal(systemEventLabel(event(before)), '上下文已压缩 · 压缩前 142k')
+  assert.equal(systemEventLabel(event({ afterTokens: 48_000 })), '上下文已压缩 · 压缩后 48k')
   assert.equal(systemEventLabel(event({ ...both, inferred: true })), '上下文用量骤降 · 约 142k → 48k（可能已自动压缩）')
 })
 
@@ -226,21 +227,34 @@ test('压缩进度为瞬态，同 ID 用量更新保留卡片位置', async t =>
   })
   t.after(() => server.close())
   const { useFleetStore, sessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const sent = []
+  const originalSocket = globalThis.WebSocket
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    send(raw) { sent.push(JSON.parse(raw)) }
+    close() {}
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
-    value: { getItem: () => null, removeItem() {} },
+    value: { getItem: key => key === 'studiolo:access-token' ? 'test-token' : null, removeItem() {} },
   })
   t.after(() => {
+    globalThis.WebSocket = originalSocket
     if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
     else delete globalThis.localStorage
   })
   const pinia = createPinia()
-  t.after(() => disposePinia(pinia))
   const fleet = useFleetStore(pinia)
+  t.after(() => { fleet.disconnectSocket(); disposePinia(pinia) })
   const session = { nodeId: 'node', provider: 'hermes', sessionId: 'compaction-test' }
   const key = sessionKey(session.nodeId, session.provider, session.sessionId)
   fleet.sessionsByKey = { [key]: { ...session, title: 'Compaction test', cwd: '' } }
+  fleet.connectSocket()
+  fleet.wsState = 'online'
+  fleet.nodes = [{ id: 'node', status: 'online', adapters: [{ provider: 'hermes', capabilities: ['context-usage'] }] }]
   let now = 100_000
   t.mock.method(Date, 'now', () => now)
   const receive = frame => fleet.handleWsEvent({ ...session, runId: 'run', ...frame })
@@ -269,6 +283,9 @@ test('压缩进度为瞬态，同 ID 用量更新保留卡片位置', async t =>
   receive(pendingFrame)
   const beforeUsage = messages().map(message => message.id)
   now += 29_000
+  receive({ type: 'ContextUsage', runId: 'other', contextUsage: { usedTokens: 45_000, source: 'reported' } })
+  receive({ type: 'ContextUsage', contextUsage: { usedTokens: 110_000, source: 'reported' } })
+  assert.equal(messages().find(message => message.id === 'sys-cmp-43').systemEvents[0].detail.afterTokens, undefined)
   receive({ type: 'ContextUsage', contextUsage: { usedTokens: 46_000, capacityTokens: 200_000, source: 'reported' } })
   assert.deepEqual(messages().map(message => message.id), beforeUsage)
   assert.equal(messages().find(message => message.id === 'sys-cmp-43').systemEvents[0].detail.afterTokens, 46_000)
@@ -278,10 +295,42 @@ test('压缩进度为瞬态，同 ID 用量更新保留卡片位置', async t =>
   now += 31_000
   receive({ type: 'ContextUsage', contextUsage: { usedTokens: 44_000, source: 'reported' } })
   assert.equal(messages().find(message => message.id === 'sys-cmp-44').systemEvents[0].detail.afterTokens, undefined)
+  receive({ ...pendingFrame, messageId: 'sys-cmp-45' })
+  const snapshotId = () => sent.filter(frame => frame.type === 'session.context.read').at(-1)?.requestId
+  assert.ok(snapshotId())
+  const snapshot = { type: 'ContextSnapshot', requestId: snapshotId(), contextUsage: { usedTokens: 40_000, source: 'reported' } }
+  receive({ ...snapshot, runId: 'other' })
+  const snapshotBoundary = () => messages().find(message => message.id === 'sys-cmp-45').systemEvents[0]
+  assert.equal(snapshotBoundary().detail.afterTokens, undefined)
+  assert.equal(fleet.requestContextUsage(key), true)
+  receive({ ...snapshot, requestId: snapshotId() })
+  assert.equal(snapshotBoundary().detail.afterTokens, 40_000)
   const historyCard = { ...boundary(), systemEvents: [{ ...frame.systemEvent, detail: { summary: 'Saved' } }] }
   const [merged] = mergeHistoryBoundaries([boundary()], [historyCard])
   assert.deepEqual(merged.systemEvents[0].detail, boundary().systemEvents[0].detail)
 
+  receive({ type: 'SessionCompacting', supported: true })
+  receive({ type: 'TextDelta', runId: 'other', text: 'Stale' })
+  assert.equal(fleet.contextCompacting[key], true)
+  fleet.activeSessionKey = key
+  receive({ type: 'Notice', level: 'error', text: 'Could not Compact context.' })
+  assert.equal(fleet.lastError, 'Could not Compact context.')
+  assert.equal(fleet.runningBySession[key], 'run')
+  for (const frame of [
+    { type: 'SessionCompacting', active: false },
+    { type: 'TextDelta', text: 'Continued' },
+    { type: 'ThoughtDelta', text: 'Thinking' },
+    { type: 'ToolCall', callId: 'tool-call', name: 'test' },
+    { type: 'ToolCallUpdate', callId: 'tool-call', status: 'completed' },
+    { type: 'PermissionRequest', callId: 'approval', title: 'Test' },
+    { type: 'Failed', message: 'Test failure' },
+  ]) {
+    receive({ type: 'SessionCompacting', supported: true })
+    assert.equal(fleet.contextCompacting[key], true)
+    receive(frame)
+    assert.equal(fleet.contextCompacting[key], undefined)
+  }
+  receive({ type: 'Accepted', requestId: 'request-again' })
   receive({ type: 'SessionCompacting', supported: true })
   receive({ type: 'Completed', text: 'Done' })
   assert.equal(fleet.contextCompacting[key], undefined)

@@ -464,7 +464,7 @@ export function systemEventLabel(event: NonNullable<ChatMessage['systemEvents']>
   if (event.kind === 'reconnected') return '已重连 · 切换至快照'
   const change = compactionTokenChange(event)
   if (event.detail.inferred && change) return `上下文用量骤降 · 约 ${change}（可能已自动压缩）`
-  if (event.detail.beforeTokens !== undefined) return `上下文已压缩 · ${change}`
+  if (change) return `上下文已压缩 · ${change}`
   return Number.isInteger(event.detail.retainedTurns)
     ? `上下文已压缩 · 保留最近 ${event.detail.retainedTurns} 轮`
     : '上下文已压缩'

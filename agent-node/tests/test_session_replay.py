@@ -10,7 +10,7 @@ import pytest
 from agent_node.adapters.hermes_replay import merge_transcript_snapshot, normalize_gateway_replay
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon
-from agent_node.session_events import DEFAULT_WINDOW_TURNS, SessionEvent, fold, validate_event
+from agent_node.session_events import DEFAULT_WINDOW_TURNS, EventStore, SessionEvent, SessionEventLog, fold, validate_event
 from test_hermes_ws import wire_adapter  # noqa: F401  (pytest fixture)
 
 
@@ -62,6 +62,20 @@ def print_replay(provider, page, snapshot):
     tools = sum(len(message["toolCalls"]) for message in messages)
     print(f"{provider} source={page['source']} events={len(page['events'])} "
           f"messages={len(messages)} tools={tools} lastSeq={snapshot['lastSeq']}")
+
+
+def test_session_event_log_merges_compaction_detail_at_the_original_sequence(tmp_path):
+    frame = {"type": "SessionCompacted", "sessionId": "session", "provider": "hermes", "messageId": "sys-cmp-42"}
+    event = {"kind": "compacted", "at": 1000, "detail": {"summary": "Saved", "beforeTokens": 100}}
+    with EventStore(tmp_path / "events.sqlite") as store:
+        log = SessionEventLog(store)
+        log.record({**frame, "systemEvent": event})
+        log.record({**frame, "systemEvent": {**event, "at": 2000, "detail": {"beforeTokens": 120, "afterTokens": 25}}})
+        [stored] = store.events_since("session", log.epoch, 0)
+        assert stored["seq"] == store.max_seq("session", log.epoch) == 1
+        assert stored["payload"] == {"messageId": "sys-cmp-42", "systemEvent": {
+            **event, "detail": {"summary": "Saved", "beforeTokens": 120, "afterTokens": 25},
+        }}
 
 
 @pytest.mark.parametrize("provider", ["codex", "opencode"])
@@ -465,6 +479,7 @@ def test_gateway_snapshot_merges_transcript_and_running_tail(
     def messages(request):
         assert request.url.raw_path.startswith(b"/api/sessions/persisted%2Fsession/messages?")
         assert request.headers["X-Hermes-Session-Token"] == "fixture-dashboard"
+        assert request.headers["Authorization"] == "Bearer fixture-dashboard"
         assert request.url.params["order"] == "oldest"
         assert request.url.params["include_compacted"] == "true"
         assert request.url.params["inline_images"] == "false"
@@ -488,7 +503,7 @@ def test_gateway_snapshot_merges_transcript_and_running_tail(
         return {"result": {}}
 
     async def run():
-        adapter, _ = wire_adapter(dispatch, canonical=True)
+        adapter, _ = wire_adapter(dispatch, canonical=False, replay_epoch=gateway_epoch)
         adapter._dashboard_token = "fixture-dashboard"
         node = make_node(hermes=adapter)
         try:
@@ -547,6 +562,53 @@ def test_epoch_transcript_keeps_compaction_rows_and_history_identity():
     ]
 
 
+def test_canonical_epoch_snapshot_reads_compaction_across_ws_pages(make_node, tmp_path, wire_adapter, gateway_messages):
+    sid = "stored"
+    calls = []
+    gateway_messages(lambda _: pytest.fail("canonical transcript must not use REST"))
+
+    def dispatch(_, request):
+        method, params = request["method"], request["params"]
+        if method == "session.resume":
+            return {"result": {"session_id": sid, "info": {"cwd": str(tmp_path)}}}
+        if method == "session.transcript":
+            calls.append(dict(params))
+            if "cursor" not in params:
+                return {"result": {"session_id": sid, "reset": True, "next_cursor": "older", "rows": [
+                    {"row_kind": "compaction", "row_id": 42, "text": "Saved context", "timestamp": 120},
+                    {"row_kind": "message", "role": "user", "text": "Next prompt"},
+                    {"row_kind": "message", "role": "assistant", "text": "Next answer"},
+                ]}}
+            return {"result": {"session_id": sid, "reset": False, "next_cursor": None, "rows": [
+                {"row_kind": "message", "role": "user", "text": "Prompt"},
+                {"row_kind": "message", "role": "assistant", "text": "Answer"},
+            ]}}
+        if method == "session.events.since":
+            return {"result": {"events": []}}
+        assert method == "client.capabilities"
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=True)
+        node = make_node(hermes=adapter)
+        try:
+            result = await rpc(node, "session.snapshot", sessionId=sid, provider="hermes")
+            assert result["incomplete"] is False
+            messages = result["snapshot"]["messages"]
+            assert [message["role"] for message in messages] == ["user", "assistant", "system", "user", "assistant"]
+            assert messages[2]["id"] == "sys-cmp-42"
+            assert messages[2]["systemEvents"] == [
+                {"kind": "compacted", "at": 120_000, "detail": {"summary": "Saved context"}},
+            ]
+            params = {"session_id": sid, "order": "latest", "limit": 500}
+            assert calls == [params, {**params, "cursor": "older"}]
+        finally:
+            await adapter.close()
+            node._session_event_log.store.close()
+
+    asyncio.run(run())
+
+
 def test_epoch_snapshot_restores_logged_boundary_when_rest_omits_it(make_node, tmp_path, wire_adapter, gateway_messages):
     sid = "stored"
     rows = [
@@ -565,7 +627,7 @@ def test_epoch_snapshot_restores_logged_boundary_when_rest_omits_it(make_node, t
         return {"result": {}}
 
     async def run():
-        adapter, _ = wire_adapter(dispatch, canonical=True)
+        adapter, _ = wire_adapter(dispatch, canonical=False)
         node = make_node(hermes=adapter)
         log = node._session_event_log
         event = {"kind": "compacted", "at": 120_000, "detail": {"summary": "Saved", "beforeTokens": 142_000}}
@@ -616,6 +678,8 @@ def test_gateway_without_messages_returns_event_snapshot(
     def dispatch(_, request):
         if request["method"] == "session.resume":
             return {"result": {"session_id": session, "replay_epoch": gateway_epoch, "info": {"cwd": str(tmp_path)}}}
+        if request["method"] == "session.transcript":
+            return {"error": {"code": 4001, "message": "not_found"}}
         if request["method"] == "session.events.since":
             return {"result": native_replay}
         assert request["method"] == "client.capabilities"
@@ -632,12 +696,12 @@ def test_gateway_without_messages_returns_event_snapshot(
             assert [message["text"] for message in response["snapshot"]["messages"]] == [
                 "Verify two tools", "Tools done.",
             ]
-            print(f"hermes-messages-404 incomplete={response['incomplete']} "
+            print(f"hermes-transcript-not-found incomplete={response['incomplete']} "
                   f"messages={len(response['snapshot']['messages'])} lastSeq={response['lastSeq']}")
         finally:
             await adapter.close()
 
-    gateway_messages(lambda _: httpx.Response(404))
+    gateway_messages(lambda _: pytest.fail("canonical transcript must not use REST"))
     asyncio.run(run())
 
 
@@ -653,6 +717,8 @@ def test_gateway_native_epoch_pagination_and_projection(make_node, tmp_path, wir
             assert params["session_id"] == session
             return {"result": {"session_id": runtime_id, "replay_epoch": gateway_epoch,
                                "info": {"cwd": str(tmp_path)}}}
+        if method == "session.transcript":
+            return {"result": {"rows": []}}
         if method == "session.events.since":
             assert params["session_id"] == runtime_id
             assert params["replay_epoch"] == gateway_epoch
@@ -768,6 +834,8 @@ def test_gateway_truncated_replay(make_node, tmp_path, wire_adapter, native_repl
         method, params = request["method"], request["params"]
         if method == "session.resume":
             return {"result": {"session_id": session, "replay_epoch": gateway_epoch, "info": {"cwd": str(tmp_path)}}}
+        if withhold_retained_frames and method == "session.transcript":
+            return {"result": {"rows": []}}
         if method == "session.events.since":
             cursor = params["last_seen"]
             truncated = cursor < evicted_through

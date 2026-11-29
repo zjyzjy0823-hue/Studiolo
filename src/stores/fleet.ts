@@ -491,7 +491,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   const contextWaitingForModel = ref<Record<string, { runId?: string }>>({})
   const contextCompactions = ref<Record<string, string>>({})
   const contextCompacting = ref<Record<string, boolean>>({})
-  const recentCompactions = new Map<string, { id: string; receivedAt: number }>()
+  const recentCompactions = new Map<string, { id: string; runId?: string; receivedAt: number }>()
   const historyStateBySession = ref<Record<string, { state: 'empty' | 'ready' | 'body-only' | 'error'; message?: string }>>({})
   const lastSeqBySession = ref<Record<string, number>>({})
   const streamIdBySession = new Map<string, string>()
@@ -2046,6 +2046,12 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       call: auditField(frame.callId, 8),
     })
 
+    if (frame.sessionId && ['TextDelta', 'ThoughtDelta', 'ToolCall', 'ToolCallUpdate', 'PermissionRequest', 'Failed'].includes(etype)) {
+      const key = frameSessionKey(frame)
+      const active = runningBySession.value[key]
+      if (!active || !frame.runId || frame.runId === active) delete contextCompacting.value[key]
+    }
+
     const steer = frame.requestId ? pendingSteers.get(frame.requestId) : undefined
     if (steer && (etype === 'SteerAccepted' || etype === 'SteerRejected' || etype === 'Error'
       || etype === 'NodeUnavailable' || etype === 'Failed')) {
@@ -2745,6 +2751,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         if (submittedPrompt) pendingRunPrompts.set(`${sKey}::${frame.runId}`, submittedPrompt)
       }
       if (runningBySession.value[sKey] !== rid) delete contextCompacting.value[sKey]
+      if (recentCompactions.get(sKey)?.runId !== rid) recentCompactions.delete(sKey)
       runningBySession.value = { ...runningBySession.value, [sKey]: rid }
       delete stopStatusBySession.value[sKey]
       if (frame.handoffSummary) {
@@ -3156,20 +3163,19 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       if (usage && Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0) {
         delete contextWaitingForModel.value[sKey]
         contextUsageBySession.value[sKey] = usage
-        const recent = !snapshot && recentCompactions.get(sKey)
-        if (recent) {
+        const recent = recentCompactions.get(sKey)
+        if (recent && Date.now() - recent.receivedAt > 30_000) {
           recentCompactions.delete(sKey)
-          if (Date.now() - recent.receivedAt <= 30_000) {
-            const event = messagesBySession.value[sKey]?.find(row => row.id === recent.id)
-              ?.systemEvents?.find(event => event.kind === 'compacted')
-            if (event && event.detail.afterTokens === undefined) {
-              event.detail = {
-                ...event.detail,
-                afterTokens: usage.usedTokens,
-                ...(event.detail.capacityTokens === undefined && usage.capacityTokens !== undefined
-                  ? { capacityTokens: usage.capacityTokens } : {}),
-              }
+        } else if (recent && frame.runId === recent.runId) {
+          const event = messagesBySession.value[sKey]?.find(row => row.id === recent.id)
+            ?.systemEvents?.find(event => event.kind === 'compacted')
+          if (event && event.detail.afterTokens === undefined && usage.usedTokens !== event.detail.beforeTokens) {
+            event.detail = {
+              ...event.detail,
+              afterTokens: usage.usedTokens,
+              ...(usage.capacityTokens ? { capacityTokens: usage.capacityTokens } : {}),
             }
+            recentCompactions.delete(sKey)
           }
         }
       }
@@ -3177,7 +3183,19 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
 
     if (etype === 'SessionCompacting') {
-      if (frame.runId && runningBySession.value[sKey] === frame.runId) contextCompacting.value[sKey] = true
+      const active = runningBySession.value[sKey]
+      if (frame.active === false) {
+        if (!active || !frame.runId || frame.runId === active) delete contextCompacting.value[sKey]
+      } else if (frame.runId && active === frame.runId) {
+        contextCompacting.value[sKey] = true
+      }
+      return
+    }
+
+    if (etype === 'Notice') {
+      if (frame.level === 'error' && sKey === activeSessionKey.value && typeof frame.text === 'string') {
+        lastError.value = frame.text
+      }
       return
     }
 
@@ -3199,10 +3217,13 @@ const useFleetStoreInternal = defineStore('fleet', () => {
             requestContextUsage(sKey)
           }
         }
-        if (event.kind === 'compacted') {
+        if (event.kind === 'compacted' && !event.detail.inferred) {
           const now = Date.now()
-          if (!existing || (!recentCompactions.has(sKey) && event.at <= now && now - event.at <= 30_000)) {
-            recentCompactions.set(sKey, { id, receivedAt: existing ? event.at : now })
+          const recent = recentCompactions.get(sKey)
+          if ((existing ?? event).detail.afterTokens !== undefined) {
+            if (!existing || recent?.id === id) recentCompactions.delete(sKey)
+          } else if (!existing || (!recent && event.at <= now && now - event.at <= 30_000)) {
+            recentCompactions.set(sKey, { id, runId: frame.runId, receivedAt: existing ? event.at : now })
           }
         }
         return
@@ -3415,7 +3436,6 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }
       lastError.value = errText
       const deliveryId = frame.runId || frame.requestId
-      if (!runningBySession.value[sKey] || runningBySession.value[sKey] === deliveryId) delete contextCompacting.value[sKey]
       if (deliveryId && contextWaitingForModel.value[sKey]?.runId === deliveryId) {
         contextWaitingForModel.value[sKey] = {}
       }

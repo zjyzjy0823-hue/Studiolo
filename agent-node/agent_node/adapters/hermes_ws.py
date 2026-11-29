@@ -30,7 +30,7 @@ from ..session_events import (
 )
 from .base import (
     AdapterProbe, ApprovalCallback, EventEmitter, build_todo_updated_event,
-    build_token_usage_event, build_tool_call_update, compaction_frame,
+    build_token_usage_event, build_tool_call_update, compaction_frame, compaction_record,
     extract_usage_counts, merge_prompt_with_attachments, prepare_session_dir,
 )
 from .hermes import HermesAdapter, _gateway_history, _hermes_context, _HISTORY_LIMIT
@@ -715,10 +715,38 @@ class HermesWsAdapter(HermesAdapter):
         return response
 
     async def _read_snapshot_transcript(self, stored_id: str) -> list[dict[str, Any]] | None:
-        """Fetch raw REST rows for the epoch snapshot, preserving gateway display order."""
+        """Fetch raw rows for the epoch snapshot in gateway display order."""
+        if self._canonical:
+            rows: deque[dict[str, Any]] = deque()
+            params = {"session_id": stored_id, "order": "latest", "limit": _HISTORY_LIMIT}
+            cursors = set()
+            try:
+                async with asyncio.timeout(10):
+                    connection = await self._online()
+                    while True:
+                        page = await connection.call("session.transcript", params)
+                        batch = page.get("rows")
+                        if (page.get("session_id", stored_id) != stored_id
+                                or (cursors and page.get("reset"))
+                                or not isinstance(batch, list)
+                                or any(not isinstance(row, dict) for row in batch)):
+                            raise ValueError("invalid Hermes transcript page")
+                        rows.extendleft(reversed(batch))
+                        cursor = page.get("next_cursor")
+                        if not cursor:
+                            return list(rows)
+                        if not batch or not isinstance(cursor, str) or cursor in cursors:
+                            raise ValueError("Hermes transcript cursor did not advance")
+                        cursors.add(cursor)
+                        params["cursor"] = cursor
+            except (*_TRANSPORT_ERRORS, JsonRpcError, ValueError) as exc:
+                _LOG.debug("Hermes snapshot transcript unavailable: %s", type(exc).__name__)
+                return None
+
         headers = self._gateway_headers() if self.serve_url == self._http_base else {}
         if self._dashboard_token:
             headers["X-Hermes-Session-Token"] = self._dashboard_token
+            headers.setdefault("Authorization", f"Bearer {self._dashboard_token}")
         url = f"{self._http_base}/api/sessions/{quote(stored_id, safe='')}/messages"
         rows: list[dict[str, Any]] = []
         try:
@@ -1223,13 +1251,20 @@ class HermesWsAdapter(HermesAdapter):
             session = await self._session(connection, session_id)
             if self._canonical:
                 result = await self._mutate(connection, session, "compress", {}, timeout=120)
-                changed = bool(result.get("target_session_id"))
-            else:
-                result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=120)
-                changed = bool(result.get("compressed"))
-            if not changed:
+                if result.get("target_session_id"):
+                    return await self.compaction_from_transcript(session_id) or {"supported": True}
                 return {"supported": True}
-            return await self.compaction_from_transcript(session_id) or {"supported": True}
+            result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=120)
+            if not result.get("compressed") and result.get("status") != "compressed":
+                return {"supported": True}
+            compacted = await self.compaction_from_transcript(session_id)
+            counts = {target: result[source] for source, target in
+                      (("before_tokens", "beforeTokens"), ("after_tokens", "afterTokens"))
+                      if type(result.get(source)) is int and result[source] >= 0}
+            if counts:
+                compacted = compacted or compaction_frame(compaction_record(uuid4().hex))
+                compacted["systemEvent"]["detail"].update(counts)
+            return compacted or {"supported": True}
 
     def _remember_compactions(self, sid: str, history: Iterable[dict[str, Any]]) -> None:
         self._seen_compactions.setdefault(sid, set()).update(
@@ -1470,11 +1505,18 @@ class HermesWsAdapter(HermesAdapter):
             session.info["usage"] = payload
             await self._emit_context(sid, turn, payload)
         elif kind == "status.update":
-            if payload.get("kind") == "compacting":
+            status = payload.get("kind")
+            text = payload.get("text")
+            if status in ("compacting", "compressing"):
                 await self._emit_turn(sid, turn, {"type": "SessionCompacting", "supported": True})
-            elif payload.get("kind") == "compacted":
+            elif status == "compacted":
                 if compacted := await self.compaction_from_transcript(sid):
                     await self._emit_turn(sid, turn, compacted)
+                else:
+                    await self._emit_turn(sid, turn, {"type": "SessionCompacting", "active": False})
+            elif status == "warn" and isinstance(text, str) and "compact" in text.lower():
+                await self._emit_turn(sid, turn, {"type": "SessionCompacting", "active": False})
+                await self._emit_turn(sid, turn, {"type": "Notice", "level": "error", "text": text})
         elif kind == "approval.request":
             self._start_approval(sid, session, turn, payload, frame.get("rpc_id"))
         elif kind in ("approval.settled", "request.cancel"):
