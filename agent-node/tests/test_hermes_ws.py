@@ -1265,3 +1265,21 @@ def test_control_socket_missing_keeps_static_url(tmp_path):
     asyncio.run(adapter._refresh_control_origin())
     assert adapter._ws_url == "ws://127.0.0.1:9119/api/ws"
     assert adapter._http_base == "http://127.0.0.1:9119"
+
+
+def test_resume_coordination_conflict_maps_to_provider_error(tmp_path, wire_adapter):
+    def dispatch(socket, message):
+        if message["method"] == "session.resume":
+            return {"error": {"code": 4001, "message": "runtime_coordination_required"}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=True)
+        try:
+            with pytest.raises(ProviderError) as caught:
+                await adapter.open_session(cwd=str(tmp_path), session_id="stored")
+            assert caught.value.code == "session_busy_elsewhere"
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())

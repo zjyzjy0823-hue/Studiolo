@@ -642,6 +642,13 @@ class HermesWsAdapter(HermesAdapter):
             raise ResumeTimeoutError(
                 f"Hermes session.resume timed out after {_SESSION_RESUME_TIMEOUT:g}s"
             ) from exc
+        except JsonRpcError as exc:
+            # canonical：会话正被另一个运行时（如桌面面板）的回合租约持有
+            if getattr(exc, "code", None) == 4001 and "runtime_coordination_required" in str(exc):
+                raise ProviderError(
+                    "会话正在另一处运行，等当前回合结束后再打开", code="session_busy_elsewhere",
+                ) from exc
+            raise
         finally:
             if self._resume_inflight.get(key) is asyncio.current_task():
                 self._resume_inflight.pop(key, None)

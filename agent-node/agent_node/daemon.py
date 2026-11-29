@@ -1757,11 +1757,24 @@ class AgentNodeDaemon:
                 await send_back({"type": "SessionsSnapshot", "provider": provider, "sessions": items})
             elif cmd == "session.open":
                 cwd = str(frame.get("cwd") or self.config.allowed_roots[0])
-                meta = await adapter.open_session(
-                    cwd=cwd,
-                    session_id=frame.get("sessionId"),
-                    use_worktree=bool(frame.get("useWorktree", False)),
-                )
+                try:
+                    meta = await adapter.open_session(
+                        cwd=cwd,
+                        session_id=frame.get("sessionId"),
+                        use_worktree=bool(frame.get("useWorktree", False)),
+                    )
+                except PathOutsideAllowedRootsError:
+                    if not frame.get("sessionId"):
+                        raise
+                    # 重开旧会话时 cwd 可能落在 allowedRoots 之外（历史遗留），
+                    # 用默认根打开，避免整条会话直接打不开；文件工具仍受 roots 约束。
+                    cwd = str(self.config.allowed_roots[0])
+                    _LOG.info("session.open cwd adjusted to %s for %s", cwd, frame.get("sessionId"))
+                    meta = await adapter.open_session(
+                        cwd=cwd,
+                        session_id=frame.get("sessionId"),
+                        use_worktree=bool(frame.get("useWorktree", False)),
+                    )
                 meta = await asyncio.to_thread(self._remember_session_checkout, provider, meta, new=True)
                 await send_back({"type": "SessionOpened", **meta})
             elif cmd == "session.fork":
@@ -2498,7 +2511,11 @@ class AgentNodeDaemon:
         except Exception as err:
             # 空的 str(err) 会让 app 只显示一个没有原因的 node_execution_error，
             # 所以把完整堆栈写进节点日志，排查时不用再猜。
-            _LOG.exception("command %s failed (provider=%s)", frame.get("type"), provider)
+            # 「会话正被别处运行」是可预期状态，不该刷堆栈。
+            if getattr(err, "code", None) == "session_busy_elsewhere":
+                _LOG.info("command %s deferred: %s", frame.get("type"), err)
+            else:
+                _LOG.exception("command %s failed (provider=%s)", frame.get("type"), provider)
             detail = str(err) or type(err).__name__
             await send_back(
                 {
