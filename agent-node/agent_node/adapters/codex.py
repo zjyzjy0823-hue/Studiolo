@@ -1,7 +1,7 @@
 """OpenAI Codex CLI 适配器：通过 `codex app-server` 双向 JSON-RPC 驱动，强制人工审批。"""
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 import json
 import logging
@@ -43,6 +43,8 @@ from .jsonrpc import JsonRpcError, StdioJsonRpcProcess, server_request_id
 logger = logging.getLogger(__name__)
 
 MIN_CODEX_VERSION = (0, 149, 0)
+SETTLED_TURN_LIMIT = 50
+SETTLED_TURN_TTL_SECONDS = 30 * 60
 
 
 def _parse_codex_version(text: str) -> tuple[int, int, int] | None:
@@ -69,11 +71,26 @@ class ActiveTurn:
     approvals: dict[int | str, asyncio.Task[Any]] = field(default_factory=dict)
     reasoning_summary_ids: set[str] = field(default_factory=set)
     reasoning_text_ids: set[str] = field(default_factory=set)
+    retain_late_events: bool = True
 
     def cancel_approvals(self) -> None:
         for task in self.approvals.values():
             task.cancel()
         self.approvals.clear()
+
+
+@dataclass
+class SettledTurn:
+    run_id: str
+    request_id: str
+    emit: EventEmitter
+    completed_at: float
+    last_frame_at: float
+    model: str
+    usage_seen: bool
+    tools: dict[str, dict[str, Any]]
+    reasoning_summary_ids: set[str]
+    reasoning_text_ids: set[str]
 
 
 def _map_plan_status(raw: Any) -> str:
@@ -265,6 +282,7 @@ class CodexAdapter(AgentAdapter):
         self._proc: StdioJsonRpcProcess | None = None
         self._defaults: dict[str, dict[str, Any]] = {}
         self._turns: dict[str, ActiveTurn] = {}
+        self._settled_turns: OrderedDict[tuple[str, str], SettledTurn] = OrderedDict()
         self._compactions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -309,6 +327,16 @@ class CodexAdapter(AgentAdapter):
                 await self._proc.notify("initialized")
                 self._initialized = True
             return self._proc
+
+    async def close(self) -> None:
+        async with self._init_lock:
+            self._settled_turns.clear()
+            for turn in self._turns.values():
+                turn.retain_late_events = False
+            if self._proc is not None:
+                await self._proc.stop()
+                self._proc = None
+                self._initialized = False
 
     async def probe(self) -> AdapterProbe:
         probe = probe_cli_binary(
@@ -761,7 +789,7 @@ class CodexAdapter(AgentAdapter):
             if not turn.run_id:
                 raise RuntimeError("Codex did not return a turn ID")
             await emit({"type": "Accepted", "sessionId": session_id, "runId": turn.run_id, "requestId": request_id, "provider": self.provider})
-            while turn.early and not turn.done.done():
+            while turn.early:
                 method, params = turn.early.popleft()
                 await self._dispatch_notification(session_id, turn, method, params)
             turn.ready = True
@@ -791,9 +819,43 @@ class CodexAdapter(AgentAdapter):
         return True
 
     async def cancel(self, *, session_id: str, run_id: str | None = None) -> None:
+        for key in list(self._settled_turns):
+            if key[0] == session_id:
+                del self._settled_turns[key]
+        active = self._turns.get(session_id)
+        if active is not None and (not run_id or not active.run_id or active.run_id == run_id):
+            active.retain_late_events = False
         if self._proc is None:
             return
         await self._proc.call("turn/interrupt", {"threadId": session_id, **({"turnId": run_id} if run_id else {})})
+
+    def _expire_settled_turns(self, now: float) -> None:
+        # Insertions and late frames both move the turn to the end, oldest activity first.
+        while self._settled_turns:
+            oldest = next(iter(self._settled_turns.values()))
+            if now - oldest.last_frame_at < SETTLED_TURN_TTL_SECONDS:
+                break
+            self._settled_turns.popitem(last=False)
+
+    def _remember_settled_turn(self, thread_id: str, active: ActiveTurn) -> None:
+        now = time.monotonic()
+        self._expire_settled_turns(now)
+        key = (thread_id, active.run_id)
+        self._settled_turns[key] = SettledTurn(
+            run_id=active.run_id,
+            request_id=active.request_id,
+            emit=active.emit,
+            completed_at=now,
+            last_frame_at=now,
+            model=active.model,
+            usage_seen=active.usage_seen,
+            tools=active.tools,
+            reasoning_summary_ids=active.reasoning_summary_ids,
+            reasoning_text_ids=active.reasoning_text_ids,
+        )
+        self._settled_turns.move_to_end(key)
+        if len(self._settled_turns) > SETTLED_TURN_LIMIT:
+            self._settled_turns.popitem(last=False)
 
     async def rename_session(self, *, session_id: str, title: str) -> dict[str, Any]:
         try:
@@ -866,45 +928,63 @@ class CodexAdapter(AgentAdapter):
             turn_data = params.get("turn") or {}
             if turn_data.get("status") in ("failed", "interrupted"):
                 completion.set_result({"supported": True, "message": "Codex 未完成上下文压缩"})
-        turn = self._turns.get(thread_id)
-        if not turn or turn.done.done():
-            return
-        if not turn.ready:
-            # The JSON-RPC reader must keep reading so turn/start can return.
-            turn.early.append((method, params))
-            return
-        await self._dispatch_notification(thread_id, turn, method, params)
+        await self._dispatch_notification(thread_id, self._turns.get(thread_id), method, params, buffer_early=True)
 
-    async def _dispatch_notification(self, thread_id: str, active: ActiveTurn, method: str, params: dict[str, Any]) -> None:
-        self.metrics.inc("notifications")
-        run_id_active = active.run_id
-        req_id_active = active.request_id
+    async def _dispatch_notification(
+        self, thread_id: str, active: ActiveTurn | None, method: str, params: dict[str, Any], *,
+        buffer_early: bool = False,
+    ) -> None:
         notified_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         event_turn_id = params.get("turnId") or params.get("turn_id") or notified_turn.get("id")
-        if event_turn_id and str(event_turn_id) != run_id_active:
+        if method == "thread/tokenUsage/updated" and not event_turn_id:
+            usage = params.get("tokenUsage") or params.get("token_usage")
+            if isinstance(usage, dict):
+                event_turn_id = usage.get("turnId")
+        event_turn_id = str(event_turn_id or "")
+        now = time.monotonic()
+        self._expire_settled_turns(now)
+        key = (thread_id, event_turn_id)
+        settled = self._settled_turns.get(key) if event_turn_id else None
+        matches_active = active is not None and (not event_turn_id or event_turn_id == active.run_id)
+        if buffer_early and active is not None and not active.ready and (matches_active or settled is None):
+            # Pending turn notifications wait for Accepted. A known older turn can emit now.
+            active.early.append((method, params))
             return
 
-        async def emit(event: dict[str, Any]) -> None:
-            await active.emit({**event, "sessionId": thread_id, "runId": run_id_active, "requestId": req_id_active})
+        self.metrics.inc("notifications")
+        if active is not None and matches_active and not active.done.done():
+            turn: ActiveTurn | SettledTurn = active
+        elif settled is not None:
+            settled.last_frame_at = now
+            self._settled_turns.move_to_end(key)
+            turn = settled
+        else:
+            return
 
-        if method == "error":
+        run_id = turn.run_id
+        request_id = turn.request_id
+
+        async def emit(event: dict[str, Any]) -> None:
+            await turn.emit({**event, "sessionId": thread_id, "runId": run_id, "requestId": request_id})
+
+        if method == "error" and isinstance(turn, ActiveTurn):
             error = params.get("error") or {}
             message = error.get("message") if isinstance(error, dict) else error
             if message:
-                active.last_error = str(message)
+                turn.last_error = str(message)
         elif method == "item/agentMessage/delta":
             await emit({"type": "TextDelta", "sessionId": thread_id, "text": str(params.get("delta") or "")})
         elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
             item_id = params.get("itemId") or params.get("contentIndex", "")
             item_key = str(item_id) if item_id is not None else ""
             if method == "item/reasoning/summaryTextDelta":
-                if item_key in active.reasoning_text_ids:
+                if item_key in turn.reasoning_text_ids:
                     return
-                active.reasoning_summary_ids.add(item_key)
+                turn.reasoning_summary_ids.add(item_key)
             else:
-                if item_key in active.reasoning_summary_ids:
+                if item_key in turn.reasoning_summary_ids:
                     return
-                active.reasoning_text_ids.add(item_key)
+                turn.reasoning_text_ids.add(item_key)
             await emit({"type": "ThoughtDelta", "text": str(params.get("delta") or "")})
         elif method == "item/started":
             item = params.get("item") or {}
@@ -913,7 +993,7 @@ class CodexAdapter(AgentAdapter):
                 call_id = str(item.get("id") or uuid4().hex[:8])
                 name = str(item.get("tool") or itype)
                 title = str(item.get("command") or item.get("tool") or item.get("server") or itype)
-                active.tools[call_id] = {"name": name, "title": title, "started": time.monotonic()}
+                turn.tools[call_id] = {"name": name, "title": title, "started": time.monotonic()}
                 tool_input = item.get("command") or item.get("arguments") or item.get("changes")
                 await emit(
                     build_tool_call_update(
@@ -921,8 +1001,8 @@ class CodexAdapter(AgentAdapter):
                         call_id=call_id,
                         name=name,
                         status="running",
-                        run_id=run_id_active,
-                        request_id=req_id_active,
+                        run_id=run_id,
+                        request_id=request_id,
                         title=title,
                         tool_input=tool_input,
                     )
@@ -931,15 +1011,15 @@ class CodexAdapter(AgentAdapter):
             call_id = str(params.get("itemId") or params.get("callId") or "")
             delta = str(params.get("delta") or "")
             if call_id and delta:
-                tmeta = active.tools.get(call_id, {})
+                tmeta = turn.tools.get(call_id, {})
                 await emit(
                     build_tool_call_update(
                         session_id=thread_id,
                         call_id=call_id,
                         name=str(tmeta.get("name") or "tool"),
                         status="running",
-                        run_id=run_id_active,
-                        request_id=req_id_active,
+                        run_id=run_id,
+                        request_id=request_id,
                         title=tmeta.get("title"),
                         delta_output=delta,
                     )
@@ -948,7 +1028,7 @@ class CodexAdapter(AgentAdapter):
             call_id = str(params.get("itemId") or "")
             message = str(params.get("message") or "")
             if call_id and message:
-                tmeta = active.tools.get(call_id, {})
+                tmeta = turn.tools.get(call_id, {})
                 await emit(
                     build_tool_call_update(
                         session_id=thread_id,
@@ -967,7 +1047,7 @@ class CodexAdapter(AgentAdapter):
                 return
             if itype in ("commandExecution", "fileChange", "mcpToolCall"):
                 call_id = str(item.get("id") or uuid4().hex[:8])
-                tmeta = active.tools.pop(call_id, {})
+                tmeta = turn.tools.pop(call_id, {})
                 started = tmeta.get("started")
                 duration_ms = int((time.monotonic() - started) * 1000) if isinstance(started, (int, float)) else None
                 raw_status = str(item.get("status") or "").lower()
@@ -984,8 +1064,8 @@ class CodexAdapter(AgentAdapter):
                         call_id=call_id,
                         name=name,
                         status="error" if failed else "completed",
-                        run_id=run_id_active,
-                        request_id=req_id_active,
+                        run_id=run_id,
+                        request_id=request_id,
                         title=title,
                         tool_input=item.get("command") or item.get("arguments") or item.get("changes"),
                         output=str(out_text) if out_text is not None else None,
@@ -1008,7 +1088,7 @@ class CodexAdapter(AgentAdapter):
                     for idx, s in enumerate(raw_plan)
                     if isinstance(s, dict) and str(s.get("step") or s.get("content") or s.get("title") or "").strip()
                 ]
-                await emit(build_todo_updated_event(session_id=thread_id, items=items, run_id=run_id_active, request_id=req_id_active))
+                await emit(build_todo_updated_event(session_id=thread_id, items=items, run_id=run_id, request_id=request_id))
         elif method == "item/fileChange/patchUpdated":
             changes = params.get("changes") or []
             if changes:
@@ -1022,7 +1102,7 @@ class CodexAdapter(AgentAdapter):
                     {
                         "type": "DiffSnapshot",
                         "sessionId": thread_id,
-                        **({"runId": run_id_active} if run_id_active else {}),
+                        **({"runId": run_id} if run_id else {}),
                         "perTurn": True,
                         **parsed,
                     }
@@ -1031,7 +1111,7 @@ class CodexAdapter(AgentAdapter):
             usage_root = params.get("tokenUsage") or params.get("token_usage") or {}
             if not isinstance(usage_root, dict):
                 return
-            if usage_root.get("turnId") and str(usage_root["turnId"]) != run_id_active:
+            if usage_root.get("turnId") and str(usage_root["turnId"]) != run_id:
                 return
             total_raw = usage_root.get("total") or usage_root.get("total_token_usage") or usage_root
             last_raw = usage_root.get("last") or usage_root.get("last_token_usage") or {}
@@ -1039,12 +1119,12 @@ class CodexAdapter(AgentAdapter):
             last_c = extract_usage_counts(last_raw) if isinstance(last_raw, dict) and last_raw else {}
             ctx_win = safe_token_int(usage_root.get("modelContextWindow") or usage_root.get("model_context_window")) or None
             if sum(total_c.values()) > 0 or sum(last_c.values()) > 0:
-                active.usage_seen = True
+                turn.usage_seen = True
                 await emit(
                     build_token_usage_event(
                         session_id=thread_id,
-                        run_id=run_id_active,
-                        request_id=req_id_active,
+                        run_id=run_id,
+                        request_id=request_id,
                         scope="cumulative",
                         input_tokens=total_c["inputTokens"],
                         cached_input_tokens=total_c["cachedInputTokens"],
@@ -1057,23 +1137,22 @@ class CodexAdapter(AgentAdapter):
                         last_reasoning_tokens=last_c["reasoningTokens"] if last_c else None,
                         last_total_tokens=last_c["totalTokens"] if last_c else None,
                         context_window=ctx_win,
-                        model=active.model or None,
+                        model=turn.model or None,
                         source="exact",
                     )
                 )
-        elif method == "turn/completed":
-            active.cancel_approvals()
-            turn = notified_turn
-            usage_raw = turn.get("usage") or params.get("usage")
-            if isinstance(usage_raw, dict) and not active.usage_seen:
+        elif method == "turn/completed" and isinstance(turn, ActiveTurn):
+            turn.cancel_approvals()
+            usage_raw = notified_turn.get("usage") or params.get("usage")
+            if isinstance(usage_raw, dict) and not turn.usage_seen:
                 c = extract_usage_counts(usage_raw)
                 ctx_win = safe_token_int(usage_raw.get("modelContextWindow") or params.get("modelContextWindow")) or None
                 if sum(c.values()) > 0:
                     await emit(
                         build_token_usage_event(
                             session_id=thread_id,
-                            run_id=run_id_active,
-                            request_id=req_id_active,
+                            run_id=run_id,
+                            request_id=request_id,
                             scope="turn",
                             input_tokens=c["inputTokens"],
                             cached_input_tokens=c["cachedInputTokens"],
@@ -1081,21 +1160,23 @@ class CodexAdapter(AgentAdapter):
                             reasoning_tokens=c["reasoningTokens"],
                             total_tokens=c["totalTokens"],
                             context_window=ctx_win,
-                            model=active.model or None,
+                            model=turn.model or None,
                             source="exact",
                         )
                     )
-            status = str(turn.get("status") or "completed")
+            status = str(notified_turn.get("status") or "completed")
             if status == "failed":
-                error = turn.get("error")
+                error = notified_turn.get("error")
                 message = error.get("message") if isinstance(error, dict) else error
-                await emit({"type": "Failed", "code": "codex_turn_failed", "message": active.last_error or str(message or "Codex 执行失败")})
+                await emit({"type": "Failed", "code": "codex_turn_failed", "message": turn.last_error or str(message or "Codex 执行失败")})
             elif status == "interrupted":
                 await emit({"type": "Failed", "code": "cancelled", "message": "已中断当前 Codex 任务"})
             else:
                 await emit({"type": "Completed"})
-            if not active.done.done():
-                active.done.set_result(None)
+            if not turn.done.done():
+                if turn.retain_late_events:
+                    self._remember_settled_turn(thread_id, turn)
+                turn.done.set_result(None)
 
     async def _on_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
         self.metrics.inc("server_requests")

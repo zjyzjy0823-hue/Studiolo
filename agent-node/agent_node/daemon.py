@@ -2058,6 +2058,7 @@ class AgentNodeDaemon:
                 prompt = PromptEvents(eff_req_id, text, atts) if self._session_event_log is not None else None
                 base_emit, on_approval = self._build_run_callbacks(ws, provider=provider, options=options)
                 turn_state: dict[str, Any] = {"runId": None, "checkpointed": False}
+                codex_settled = False
                 if provider == "hermes":
                     self._external_run_ids.pop(sid, None)
                 stream = self._session_streams.setdefault(run_key, SessionStream())
@@ -2072,6 +2073,18 @@ class AgentNodeDaemon:
                     del self._session_streams[oldest]
 
                 async def wrapped_emit(evt: dict[str, Any]) -> None:
+                    nonlocal codex_settled
+                    if codex_settled:
+                        # Codex can reuse this emitter after the next run owns the session stream.
+                        current_ws = self._ws
+                        try:
+                            await self._send_ws(
+                                current_ws, evt, provider=provider, stream=self._session_streams.get(run_key),
+                                forward=current_ws is not None,
+                            )
+                        except (OSError, websockets.ConnectionClosed):
+                            _LOG.debug("Late Codex frame could not reach Core", exc_info=True)
+                        return
                     if cmd == "handoff.send" and evt.get("type") == "Accepted":
                         evt = {**evt, "handoffSummary": str(frame.get("summary") or frame.get("text") or ""),
                                "handoffSource": str(frame.get("sourceSessionKey") or "")[:512]}
@@ -2138,6 +2151,8 @@ class AgentNodeDaemon:
                             self._idle_transcripts.setdefault(sid, IdleTranscript())
                         if idle := self._idle_transcripts.get(sid):
                             idle.last_event_at = time.monotonic()
+                    if provider == "codex" and evt.get("type") in ("Completed", "Failed"):
+                        codex_settled = True
 
                 extra_kwargs = {"options": runtime} if runtime else {}
                 try:

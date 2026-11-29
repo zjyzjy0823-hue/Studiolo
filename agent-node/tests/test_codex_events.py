@@ -2,9 +2,12 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from agent_node.adapters import codex
 from agent_node.adapters.codex import ActiveTurn, CodexAdapter
 
 
@@ -17,24 +20,28 @@ PLAN_DELTA = "item/plan/delta"
 PLAN_UPDATED = "turn/plan/updated"
 
 
-async def _dispatch(tmp_path, *notifications):
-    adapter = CodexAdapter((tmp_path,))
-    events = []
-
+def _active_turn(events, run_id=EVENT_IDS["runId"], request_id=EVENT_IDS["requestId"]):
     async def emit(event):
         events.append(event)
 
     async def approve(*_args):
         pytest.fail("An event notification should not request approval")
 
-    active = ActiveTurn(
-        request_id=EVENT_IDS["requestId"],
+    return ActiveTurn(
+        request_id=request_id,
         model="demo",
         emit=emit,
         approve=approve,
         done=asyncio.get_running_loop().create_future(),
-        run_id=EVENT_IDS["runId"],
+        run_id=run_id,
+        ready=True,
     )
+
+
+async def _dispatch(tmp_path, *notifications):
+    adapter = CodexAdapter((tmp_path,))
+    events = []
+    active = _active_turn(events)
     for method, params in notifications:
         await adapter._dispatch_notification(
             EVENT_IDS["sessionId"], active, method, {"turnId": active.run_id, **params},
@@ -183,3 +190,124 @@ def test_notifications_from_a_different_turn_are_ignored(tmp_path, caplog):
 
     assert events == [{"type": "ThoughtDelta", "text": "current text", **EVENT_IDS}]
     assert all(record.name != CodexAdapter.__module__ for record in caplog.records)
+
+
+async def _notify(adapter, method, *, thread_id=EVENT_IDS["sessionId"], **params):
+    await adapter._on_notification(method, {"threadId": thread_id, **params})
+
+
+@pytest.mark.parametrize("status,terminal_type", [("completed", "Completed"), ("failed", "Failed")])
+def test_late_notifications_update_the_original_run(tmp_path, status, terminal_type):
+    async def run():
+        adapter = CodexAdapter((tmp_path,))
+        old_events, new_events = [], []
+        thread_id, old_run_id = EVENT_IDS["sessionId"], EVENT_IDS["runId"]
+        old = adapter._turns[thread_id] = _active_turn(old_events)
+        item = {"id": "cmd-1", "type": "commandExecution"}
+        await _notify(adapter, "item/started", turnId=old_run_id, item={**item, "command": "pwd"})
+        terminal = {"id": old_run_id, "status": status}
+        await _notify(adapter, "turn/completed", turn=terminal)
+        assert old.done.done()
+        del adapter._turns[thread_id]
+
+        await _notify(adapter, "item/commandExecution/outputDelta", turnId=old_run_id, itemId="cmd-1", delta="/tmp")
+        new = adapter._turns[thread_id] = _active_turn(new_events, "turn-2", "request-2")
+        await _notify(adapter, "turn/completed", turn=terminal)
+        await _notify(adapter, "item/completed", turnId=old_run_id, item={**item, "exitCode": 0})
+        await _notify(adapter, "item/agentMessage/delta", turnId=old_run_id, delta="late text")
+        await _notify(adapter, "item/agentMessage/delta", turnId=new.run_id, delta="current text")
+
+        assert [event["type"] for event in old_events] == [
+            "ToolCallUpdate", terminal_type, "ToolCallUpdate", "ToolCallUpdate", "TextDelta",
+        ]
+        assert all({key: event[key] for key in EVENT_IDS} == EVENT_IDS for event in old_events)
+        assert old_events[2]["deltaOutput"] == "/tmp"
+        assert old_events[3]["status"] == "completed"
+        assert old_events[3]["callId"] == old_events[0]["callId"] == "cmd-1"
+        assert old_events[2]["title"] == old_events[3]["title"] == "pwd"
+        assert old_events[4]["text"] == "late text"
+        assert new_events == [{
+            "type": "TextDelta", "text": "current text", "sessionId": thread_id,
+            "runId": "turn-2", "requestId": "request-2",
+        }]
+        assert not new.done.done()
+
+    asyncio.run(run())
+
+
+def test_settled_turn_expires_after_thirty_minutes_without_a_frame(tmp_path, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def run():
+        nonlocal now
+        adapter = CodexAdapter((tmp_path,))
+        events = []
+        thread_id, run_id = EVENT_IDS["sessionId"], EVENT_IDS["runId"]
+        adapter._turns[thread_id] = _active_turn(events)
+        await _notify(adapter, "turn/completed", turn={"id": run_id})
+        del adapter._turns[thread_id]
+
+        for now in (1799, 3598, 5399):
+            await _notify(adapter, "item/agentMessage/delta", turnId=run_id, delta=str(now))
+
+        assert [event["text"] for event in events[1:]] == ["1799", "3598"]
+        assert not adapter._settled_turns
+
+    asyncio.run(run())
+
+
+def test_settled_turn_limit_evicts_least_recently_active(tmp_path):
+    async def run():
+        adapter = CodexAdapter((tmp_path,))
+        events = []
+        thread_id = EVENT_IDS["sessionId"]
+
+        async def complete(run_id):
+            adapter._turns[thread_id] = _active_turn(events, run_id)
+            await _notify(adapter, "turn/completed", turn={"id": run_id})
+            del adapter._turns[thread_id]
+
+        for i in range(50):
+            await complete(f"t{i}")
+        await _notify(adapter, "item/agentMessage/delta", turnId="t0", delta="refresh oldest turn")
+        await complete("t50")
+        await _notify(adapter, "item/agentMessage/delta", turnId="t1", delta="evicted turn")
+        await _notify(adapter, "item/agentMessage/delta", turnId="t0", delta="kept turn")
+
+        assert len(adapter._settled_turns) == 50
+        assert (thread_id, "t1") not in adapter._settled_turns
+        assert [event["text"] for event in events if event["type"] == "TextDelta"] == [
+            "refresh oldest turn", "kept turn",
+        ]
+
+    asyncio.run(run())
+
+
+def test_cancel_clears_only_its_thread_and_close_clears_all(tmp_path):
+    async def run():
+        adapter = CodexAdapter((tmp_path,))
+        events, other_events = [], []
+        thread_id, run_id = EVENT_IDS["sessionId"], EVENT_IDS["runId"]
+        for sid, sink in ((thread_id, events), ("other", other_events)):
+            adapter._turns[sid] = _active_turn(sink)
+            await _notify(adapter, "turn/completed", thread_id=sid, turn={"id": run_id})
+            del adapter._turns[sid]
+
+        adapter._proc = AsyncMock()
+        active = adapter._turns[thread_id] = _active_turn(events, "turn-2", "request-2")
+        await adapter.cancel(session_id=thread_id, run_id=active.run_id)
+        adapter._proc.call.assert_awaited_once_with("turn/interrupt", {"threadId": thread_id, "turnId": "turn-2"})
+        await _notify(adapter, "turn/completed", turn={"id": active.run_id, "status": "interrupted"})
+        await _notify(adapter, "item/agentMessage/delta", turnId=run_id, delta="cancelled thread")
+        await _notify(adapter, "item/agentMessage/delta", turnId=active.run_id, delta="interrupted turn")
+        await _notify(adapter, "item/agentMessage/delta", thread_id="other", turnId=run_id, delta="other thread")
+        assert [event["type"] for event in events] == ["Completed", "Failed"]
+        assert other_events[-1]["text"] == "other thread"
+
+        proc = adapter._proc
+        await adapter.close()
+        proc.stop.assert_awaited_once()
+        assert not adapter._settled_turns
+
+    asyncio.run(run())

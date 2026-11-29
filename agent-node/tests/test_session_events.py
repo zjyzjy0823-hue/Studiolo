@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent_node.adapters.codex import CodexAdapter
 from agent_node.adapters.mock import MockAdapter
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon, SessionStream
@@ -267,6 +268,76 @@ def test_daemon_commits_before_wire_and_replay_is_read_only(node, tmp_path, monk
     assert forwarded[0]["type"] == "Accepted"
     assert forwarded[-2]["type"] == "Completed"
     assert snapshot.running is False
+
+
+def test_daemon_routes_late_codex_frames_across_core_reconnect(node, tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIOLO_SESSION_EVENTS", "1")
+    config, _, staging = node
+    adapter = CodexAdapter(config.allowed_roots)
+    with patch("agent_node.session_events.Path.home", return_value=tmp_path):
+        daemon = AgentNodeDaemon(config, adapters={"codex": adapter}, staging_dir=staging)
+    first_ws, second_ws = AsyncMock(), AsyncMock()
+    key = ("codex", "s")
+    item = {"id": "cmd-1", "type": "commandExecution"}
+
+    async def notify(method, **params):
+        await adapter._on_notification(method, {"threadId": "s", **params})
+
+    async def start(method, params):
+        assert method == "turn/start"
+        run_id = params["input"][0]["text"]
+        if run_id == "old":
+            await notify("item/started", turnId=run_id, item={**item, "command": "pwd"})
+            await notify("turn/completed", turn={"id": run_id})
+            await notify("item/commandExecution/outputDelta", turnId=run_id, itemId="cmd-1", delta="/tmp")
+        else:
+            await notify("item/completed", turnId="old", item={**item, "exitCode": 0})
+            await notify("turn/completed", turn={"id": run_id})
+        return {"turn": {"id": run_id}}
+
+    async def wait_closed():
+        await asyncio.Future()
+
+    async def send_on_second(raw):
+        if json.loads(raw)["runId"] == "old":
+            assert daemon._session_streams[key].run_id == "req-new"
+
+    proc = AsyncMock(call=AsyncMock(side_effect=start), wait_closed=AsyncMock(side_effect=wait_closed))
+    second_ws.send.side_effect = send_on_second
+
+    async def prompt(ws, run_id):
+        await daemon.handle_command(ws, {
+            "type": "prompt.send", "provider": "codex", "sessionId": "s",
+            "requestId": f"req-{run_id}", "text": run_id,
+        })
+
+    async def run():
+        with patch.object(adapter, "_ensure_proc", return_value=proc):
+            daemon._ws = first_ws
+            await prompt(first_ws, "old")
+            daemon._ws = None
+            await notify("item/agentMessage/delta", turnId="old", delta="offline text")
+            daemon._ws = second_ws
+            await prompt(second_ws, "new")
+
+    asyncio.run(run())
+    first_wire = [json.loads(args.args[0]) for args in first_ws.send.await_args_list]
+    second_wire = [json.loads(args.args[0]) for args in second_ws.send.await_args_list]
+    assert [frame["type"] for frame in first_wire] == ["Accepted", "ToolCallUpdate", "Completed", "ToolCallUpdate"]
+    assert first_wire[-1]["deltaOutput"] == "/tmp"
+    assert [(frame["type"], frame["runId"], frame["requestId"]) for frame in second_wire] == [
+        ("ToolCallUpdate", "old", "req-old"),
+        ("Accepted", "new", "req-new"),
+        ("Completed", "new", "req-new"),
+    ]
+    assert second_wire[0]["status"] == "completed"
+    log = daemon._session_event_log
+    with log.store as db:
+        snapshot = fold(db.events_since("s", log.epoch, 0))
+    old_reply = next(message for message in snapshot.messages if message["role"] == "assistant")
+    assert old_reply["turnId"] == "old"
+    assert old_reply["text"] == "offline text"
+    assert old_reply["toolCalls"][0]["status"] == "completed"
 
 
 def test_daemon_does_not_buffer_or_send_uncommitted_frame(node, tmp_path, monkeypatch):
