@@ -2631,7 +2631,7 @@ async function retryTurn(msg: ChatMessage) {
                 <OpusIcon name="chevR" />
               </summary>
               <div class="context-event-detail">
-                <p v-if="event.detail.summary">{{ event.detail.summary }}</p>
+                <p v-if="event.detail.summary" class="context-event-summary">{{ event.detail.summary }}</p>
                 <p v-else-if="event.kind === 'compacted'">该代理未提供可读的压缩摘要。</p>
                 <p v-if="compactionTokenChange(event)">{{ compactionTokenChange(event) }}</p>
                 <button type="button" class="context-event-original" @click="openRawHistory(row.msg.id, event.detail.sourceSessionKey)">
@@ -5929,6 +5929,14 @@ dialog.img-lightbox::backdrop {
 .context-event-rule:hover, .context-event-original:hover { color: var(--text); }
 .context-event-detail { padding: 0 12px 10px; color: var(--text-2); line-height: 1.6; }
 .context-event-detail p { margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 摘要可能上万字：展开后限高，卡片内滚动，按钮始终可见 */
+.context-event-summary {
+  max-height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+  scrollbar-gutter: stable;
+}
 .context-event-original {
   display: inline-flex;
   align-items: center;
