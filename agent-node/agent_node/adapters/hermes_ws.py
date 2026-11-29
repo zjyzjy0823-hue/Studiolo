@@ -135,6 +135,7 @@ class _Session:
     stored_id: str
     runtime_id: str = ""
     connection: _GatewayConnection | None = None
+    interactive_connection: _GatewayConnection | None = None
     epoch: str = ""
     seq: int = 0
     generation: int | None = None
@@ -261,8 +262,8 @@ class HermesWsAdapter(HermesAdapter):
         self.on_session_event: Callable[[str, dict[str, Any]], None] | None = None
         self._session_running_cache: dict[str, _SessionRunningState] = {}
         self._session_running_probes: dict[str, asyncio.Task[_SessionRunningState]] = {}
-        self._resume_cache: dict[str, _ResumeCacheEntry] = {}
-        self._resume_inflight: dict[tuple[int, str], asyncio.Task[dict[str, Any]]] = {}
+        self._resume_cache: dict[tuple[str, bool], _ResumeCacheEntry] = {}
+        self._resume_inflight: dict[tuple[int, str, bool], asyncio.Task[dict[str, Any]]] = {}
 
     async def _credentials(self) -> tuple[str, list[str] | None]:
         async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
@@ -565,28 +566,31 @@ class HermesWsAdapter(HermesAdapter):
             raise PathOutsideAllowedRootsError("Hermes 会话目录不在节点允许范围内")
         return ensure_allowed_path(cwd, self.allowed_roots)
 
-    async def _resume(self, connection: _GatewayConnection, sid: str, session: _Session) -> dict[str, Any]:
+    async def _resume(
+        self, connection: _GatewayConnection, sid: str, session: _Session, *, lazy: bool = True,
+    ) -> dict[str, Any]:
         now = monotonic()
-        cached = self._resume_cache.get(sid)
+        cached = self._resume_cache.get((sid, lazy))
         if cached is not None and cached.connection is connection and cached.expires_at > now:
             self._remember_snapshot(connection, sid, session, cached.result)
             return deepcopy(cached.result)
 
-        key = (id(connection), sid)
+        key = (id(connection), sid, lazy)
         inflight = self._resume_inflight.get(key)
         if inflight is None or inflight.done():
-            inflight = asyncio.create_task(self._do_resume(connection, sid, session, key))
+            inflight = asyncio.create_task(self._do_resume(connection, sid, session, key, lazy=lazy))
             inflight.add_done_callback(lambda t: None if t.cancelled() else t.exception())
             self._resume_inflight[key] = inflight
         result = await asyncio.shield(inflight)
         return deepcopy(result)
 
     async def _do_resume(
-        self, connection: _GatewayConnection, sid: str, session: _Session, key: tuple[int, str],
+        self, connection: _GatewayConnection, sid: str, session: _Session, key: tuple[int, str, bool],
+        *, lazy: bool = True,
     ) -> dict[str, Any]:
         params = {"session_id": session.stored_id, "omit_messages": True}
         if not self._canonical:
-            params["lazy"] = True
+            params["lazy"] = lazy
         try:
             async with asyncio.timeout(_SESSION_RESUME_TIMEOUT):
                 result = await connection.call("session.resume", params, timeout=_SESSION_RESUME_TIMEOUT)
@@ -599,20 +603,27 @@ class HermesWsAdapter(HermesAdapter):
                 self._resume_inflight.pop(key, None)
         self._remember_snapshot(connection, sid, session, result)
         now = monotonic()
-        for cached_sid, entry in list(self._resume_cache.items()):
+        for cache_key, entry in list(self._resume_cache.items()):
             if entry.expires_at <= now:
-                del self._resume_cache[cached_sid]
-        self._resume_cache[sid] = _ResumeCacheEntry(deepcopy(result), connection, now + _SESSION_RESUME_TTL)
+                del self._resume_cache[cache_key]
+        self._resume_cache[sid, lazy] = _ResumeCacheEntry(deepcopy(result), connection, now + _SESSION_RESUME_TTL)
         return result
 
-    async def _session(self, connection: _GatewayConnection, sid: str) -> _Session:
+    async def _session(self, connection: _GatewayConnection, sid: str, *, lazy: bool = True) -> _Session:
         session = self._sessions.setdefault(sid, _Session(sid))
-        if session.connection is not connection:
-            # A previous path refusal is sticky until a fresh resume validates the actual cwd.
-            result = await self._resume(connection, sid, session)
-            session.epoch = result.get("replay_epoch") or self._epoch
-            session.seq = result.get("last_sequence") or 0
+        attached = session.connection is connection
+        needs_interactive_resume = not lazy and not self._canonical and session.interactive_connection is not connection
+        if not attached or needs_interactive_resume:
+            # An attachment created for history or probing still needs an interactive resume.
+            previous_runtime_id = session.runtime_id
+            result = await self._resume(connection, sid, session, lazy=lazy)
+            epoch = result.get("replay_epoch") or self._epoch
+            if not attached or previous_runtime_id != session.runtime_id or epoch != session.epoch:
+                session.epoch = epoch
+                session.seq = result.get("last_sequence") or 0
         self._require_cwd(sid)
+        if not lazy:
+            session.interactive_connection = connection
         return session
 
     async def _session_list(self, session_id: str, method: str, *list_fields: str) -> dict[str, Any]:
@@ -859,7 +870,10 @@ class HermesWsAdapter(HermesAdapter):
                 replay_params["replay_epoch"] = session.epoch
                 with suppress(JsonRpcError):
                     replay = await connection.call("session.events.since", replay_params)
-            snapshot = await self._resume(connection, sid, session)
+            interactive = session.interactive_connection is not None
+            snapshot = await self._resume(connection, sid, session, lazy=not interactive)
+            if interactive:
+                session.interactive_connection = connection
             if not self._canonical and session.epoch == self._epoch and previous_runtime_id == session.runtime_id:
                 replay_params["session_id"] = session.runtime_id
                 with suppress(JsonRpcError):
@@ -982,7 +996,7 @@ class HermesWsAdapter(HermesAdapter):
         async with self._history_lock:
             if session_id:
                 sid = session_id
-                session = await self._session(connection, sid)
+                session = await self._session(connection, sid, lazy=False)
                 if use_worktree and sid not in self._active and self._session_cwds[sid] != path:
                     if self._canonical:
                         await self._mutate(connection, session, "workspace", {"cwd": str(path)})
@@ -1001,6 +1015,7 @@ class HermesWsAdapter(HermesAdapter):
                 session = self._sessions.setdefault(sid, _Session(sid))
                 self._session_cwds[sid] = path
                 self._remember_snapshot(connection, sid, session, result)
+                session.interactive_connection = connection
                 session.epoch = result.get("replay_epoch") or self._epoch
                 session.seq = result.get("last_sequence") or 0
         return {"sessionId": sid, "provider": self.provider, "cwd": str(path), "worktreePath": worktree,
@@ -1196,8 +1211,10 @@ class HermesWsAdapter(HermesAdapter):
                 await connection.call("session.delete", {"session_id": session.stored_id})
             self._runtime_sessions.pop(session.runtime_id, None)
             for cache in (self._sessions, self._session_cwds, self._history, self._attachment_writes, self._context_usage,
-                          self._model_by_session, self._effort_current, self._resume_cache):
+                          self._model_by_session, self._effort_current):
                 cache.pop(session_id, None)
+            self._resume_cache.pop((session_id, True), None)
+            self._resume_cache.pop((session_id, False), None)
 
     async def compact_session(self, *, session_id: str) -> dict[str, Any]:
         connection = await self._online()
@@ -1238,7 +1255,7 @@ class HermesWsAdapter(HermesAdapter):
         async with self._history_lock:
             if sid in self._active:
                 raise ValueError("当前会话已有任务运行中")
-            session = await self._session(connection, sid)
+            session = await self._session(connection, sid, lazy=False)
             if not self._canonical:
                 snapshot = await connection.call("session.activate", {"session_id": session.runtime_id,
                                                                      "omit_messages": True})

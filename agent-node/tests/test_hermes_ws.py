@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from agent_node.adapters.hermes import HermesAdapter
-from agent_node.adapters.hermes_ws import HermesWsAdapter, ProviderError
+from agent_node.adapters.hermes_ws import HermesWsAdapter, ProviderError, _Session
 from agent_node.adapters.registry import build_adapter_registry
 from agent_node.config import DirectTransferConfig, HermesMediaConfig, NodeConfig, load_node_config
 from agent_node.daemon import AgentNodeDaemon, SessionStream
@@ -114,10 +114,12 @@ def test_session_lists_resume_before_using_runtime_id(tmp_path, wire_adapter, se
             return {"result": {}}
         calls.append(method)
         if method == "session.resume":
-            expected = {"session_id": "ui-session", "omit_messages": True}
-            if not canonical:
-                expected["lazy"] = True
-            assert params == expected
+            assert params["session_id"] == "ui-session"
+            assert params["omit_messages"] is True
+            if canonical:
+                assert "lazy" not in params
+            else:
+                assert params["lazy"] is True
             return {"result": {"session_id": "runtime-id", "session_key": "ui-session",
                                "info": {"cwd": str(tmp_path)}}}
         assert method == rpc_method
@@ -131,6 +133,169 @@ def test_session_lists_resume_before_using_runtime_id(tmp_path, wire_adapter, se
             assert await read("ui-session") == result
             assert await read("ui-session") == result
             assert calls == ["session.resume", rpc_method, rpc_method]
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("canonical", [False, True], ids=["standalone", "authority"])
+@pytest.mark.parametrize("entrypoint", ["open_session", "send_prompt"])
+@pytest.mark.parametrize("read_history_first", [False, True], ids=["cold", "after-history"])
+def test_interactive_session_resume_does_not_request_lazy(tmp_path, wire_adapter, canonical, entrypoint,
+                                                         read_history_first):
+    resumes = []
+    snapshot = {"session_id": "runtime-id", "session_key": "saved", "info": {"cwd": str(tmp_path)}}
+
+    def dispatch(_, request):
+        method, params = request["method"], request["params"]
+        if method == "session.resume":
+            resumes.append(params)
+            return {"result": snapshot}
+        if method == "session.activate":
+            return {"result": snapshot}
+        if method == "prompt.submit":
+            assert params["session_id"] == "runtime-id"
+            return {"result": {"status": "stopped"}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=canonical)
+        try:
+            if read_history_first:
+                await adapter.get_history(session_id="saved")
+            if entrypoint == "open_session":
+                await adapter.open_session(cwd=str(tmp_path), session_id="saved")
+            else:
+                emit = AsyncMock()
+                await adapter.send_prompt(session_id="saved", text="hello", request_id="req",
+                                          emit=emit, request_approval=AsyncMock())
+                assert [call.args[0]["type"] for call in emit.await_args_list] == ["Accepted", "Completed"]
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+    if canonical:
+        [params] = resumes
+        assert "lazy" not in params
+    elif read_history_first:
+        history_params, interactive_params = resumes
+        assert history_params["lazy"] is True
+        assert interactive_params.get("lazy") is not True
+    else:
+        [params] = resumes
+        assert params.get("lazy") is not True
+
+
+@pytest.mark.parametrize("canonical", [False, True], ids=["standalone", "authority"])
+@pytest.mark.parametrize("entrypoint", ["get_history", "rename_session", "delete_session"])
+def test_maintenance_session_resume_requests_lazy(tmp_path, wire_adapter, canonical, entrypoint):
+    resumes = []
+    snapshot = {"session_id": "runtime-id", "session_key": "saved", "info": {"cwd": str(tmp_path)},
+                "revision": 1, "execution_generation": 0}
+
+    def dispatch(_, request):
+        if request["method"] == "session.resume":
+            resumes.append(request["params"])
+            return {"result": snapshot}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=canonical)
+        try:
+            kwargs = {"title": "New title"} if entrypoint == "rename_session" else {}
+            await getattr(adapter, entrypoint)(session_id="saved", **kwargs)
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+    assert len(resumes) == (2 if canonical and entrypoint != "get_history" else 1)
+    for params in resumes:
+        if canonical:
+            assert "lazy" not in params
+        else:
+            assert params["lazy"] is True
+
+
+def test_resume_cache_distinguishes_lazy(tmp_path, wire_adapter):
+    resumes = []
+
+    def dispatch(_, request):
+        if request["method"] == "session.resume":
+            resumes.append(request["params"]["lazy"])
+            return {"result": {"session_id": "runtime-id", "info": {"cwd": str(tmp_path)}}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=False)
+        try:
+            connection = await adapter._online()
+            session = _Session("saved")
+            await adapter._resume(connection, "saved", session, lazy=True)
+            await adapter._resume(connection, "saved", session, lazy=False)
+            assert resumes == [True, False]
+            await adapter._resume(connection, "saved", session, lazy=True)
+            await adapter._resume(connection, "saved", session, lazy=False)
+            assert resumes == [True, False]
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_resume_inflight_distinguishes_lazy(tmp_path):
+    async def run():
+        adapter = HermesWsAdapter((tmp_path,))
+        started = {True: asyncio.Event(), False: asyncio.Event()}
+        release = asyncio.Event()
+
+        async def call(method, params, *, timeout):
+            assert method == "session.resume"
+            started[params["lazy"]].set()
+            await release.wait()
+            return {"session_id": "runtime-id", "info": {"cwd": str(tmp_path)}}
+
+        connection = AsyncMock()
+        connection.call.side_effect = call
+        session = _Session("saved")
+        try:
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                tasks.create_task(adapter._resume(connection, "saved", session, lazy=True))
+                await started[True].wait()
+                tasks.create_task(adapter._resume(connection, "saved", session, lazy=False))
+                await started[False].wait()
+                release.set()
+            assert connection.call.await_count == 2
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_standalone_reconnect_preserves_resume_intent(tmp_path, wire_adapter):
+    async def run():
+        resumes = {}
+        reattached = asyncio.Event()
+
+        def dispatch(socket, request):
+            if request["method"] == "session.resume":
+                params = request["params"]
+                sid = params["session_id"]
+                resumes.setdefault(socket, {})[sid] = params["lazy"]
+                if len(resumes) == 2 and len(resumes[socket]) == 2:
+                    reattached.set()
+                return {"result": {"session_id": f"runtime-{sid}", "info": {"cwd": str(tmp_path)}}}
+            return {"result": {}}
+
+        adapter, sockets = wire_adapter(dispatch, canonical=False)
+        try:
+            await adapter.get_history(session_id="read-only")
+            await adapter.open_session(cwd=str(tmp_path), session_id="interactive")
+            await sockets[0].close()
+            async with asyncio.timeout(5):
+                await reattached.wait()
+                await adapter._online()
+            assert resumes[sockets[0]] == resumes[sockets[1]] == {"read-only": True, "interactive": False}
         finally:
             await adapter.close()
 
@@ -811,6 +976,7 @@ def test_replays_after_disconnect_and_preserves_approval(tmp_path, wire_adapter)
             method, params = msg["method"], msg["params"]
             calls.append(method)
             if method in ("session.create", "session.resume"):
+                assert "lazy" not in params
                 prompts = [{"kind": "approval", **request}] if method == "session.resume" else []
                 return {"result": {**snapshot, "prompts": prompts}}
             if method == "session.transcript":
