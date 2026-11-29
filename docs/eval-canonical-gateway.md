@@ -70,3 +70,14 @@
 | 风险 | 中（协议/能力面） | 低（只动适配器） |
 | 见效时间 | 0.5–1.5 天 | 当天 |
 | 长期价值 | 高 | 中 |
+
+---
+
+## 九、A1 实切记录（2026-11-29 22:47）
+
+- 生产节点已切到 canonical（`wsControlSocket = ~/.hermes/gateway.sock`），连接 `127.0.0.1:49383`。
+- 实测通过：新会话创建 + 对话（`Accepted`/`TextDelta`/`Completed`）；空闲旧会话 `session.resume` 成功（样例 54 / 965 条历史）；`session.transcript` 读取含 `row_kind`。
+- 两个必须知道的行为：
+  1. **会话正被另一个运行时占用**（桌面面板里有回合在跑）时返回 `runtime_coordination_required`，节点提示「会话正在另一处运行，等当前回合结束后再打开」，只记 INFO，不刷堆栈。
+  2. 重开旧会话时若其 cwd 超出 `allowedRoots`，节点用默认根打开（文件工具仍受 roots 约束）；新建会话的越界 cwd 仍拒绝。
+- 回滚：删掉 `providers.hermes.wsControlSocket` / `wsTokenFile` 两个键 + `launchctl kickstart -k ai.riri.studiolo-agent-node`。
