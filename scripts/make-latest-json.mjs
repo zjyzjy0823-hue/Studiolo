@@ -87,15 +87,23 @@ export function generateLatestManifest({ version, releaseDir, baseUrl, notes = '
     throw new Error(`Release directory does not exist: ${resolvedDir}`);
   }
 
-  const entries = fs.readdirSync(resolvedDir);
+  // 递归收集 .sig：CI 的 download-artifact 会把不同平台的产物放在各自子目录里，
+  // 只读顶层会漏掉 macOS 签名，生成没有 darwin 条目的 latest.json。
+  const sigFiles = [];
+  (function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.sig')) sigFiles.push({ name: entry.name, full });
+    }
+  })(resolvedDir);
+
   const platforms = {};
 
-  for (const entry of entries) {
-    if (!entry.endsWith('.sig')) continue;
+  for (const { name: entry, full: sigFilePath } of sigFiles) {
     const platform = matchPlatform(entry);
     if (!platform) continue;
 
-    const sigFilePath = path.join(resolvedDir, entry);
     const signature = fs.readFileSync(sigFilePath, 'utf8').trim();
     const assetFilename = entry.slice(0, -4); // remove .sig
     const cleanBaseUrl = baseUrl.replace(/\/+$/, '');
