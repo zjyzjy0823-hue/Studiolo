@@ -333,6 +333,7 @@ export interface ToolCallBadge {
   title?: string
   detail?: string
   status?: ToolCallStatus
+  backgrounded?: boolean
   input?: unknown
   output?: string
   error?: string
@@ -530,6 +531,8 @@ export interface FleetWsEvent {
   code?: string
   message?: string
   status?: ToolCallStatus | string
+  backgrounded?: boolean
+  toolOutlivesPrompt?: boolean
   input?: unknown
   output?: string
   deltaOutput?: string

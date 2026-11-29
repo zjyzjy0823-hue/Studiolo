@@ -140,6 +140,8 @@ export function mergeToolCallUpdate(
     | 'title'
     | 'detail'
     | 'status'
+    | 'backgrounded'
+    | 'toolOutlivesPrompt'
     | 'input'
     | 'output'
     | 'deltaOutput'
@@ -156,6 +158,7 @@ export function mergeToolCallUpdate(
     : -1
 
   const eventStartedAt = evt.startedAt ?? evt.tool?.startedAt
+  const backgrounded = evt.backgrounded ?? evt.toolOutlivesPrompt
 
   if (matchIdx === -1) {
     const status: ToolCallStatus = evt.status
@@ -169,6 +172,7 @@ export function mergeToolCallUpdate(
       title: evt.title || evt.detail || evt.name || 'tool',
       detail: evt.detail,
       status,
+      backgrounded,
       input: evt.input,
       output: evt.output ?? evt.deltaOutput ?? '',
       error: evt.error,
@@ -196,6 +200,7 @@ export function mergeToolCallUpdate(
     title: evt.title ?? evt.detail ?? prev.title,
     detail: evt.detail ?? prev.detail,
     status: nextStatus,
+    backgrounded: backgrounded ?? prev.backgrounded,
     input: evt.input !== undefined ? evt.input : prev.input,
     output: nextOutput,
     error: evt.error !== undefined ? evt.error : prev.error,

@@ -85,6 +85,7 @@ import type {
   SubagentItem,
   TerminalSessionState,
   TodoItem,
+  ToolCallBadge,
   WorkspaceRule,
   WorkspaceSkill,
   WorkspaceTreeEntry,
@@ -665,13 +666,14 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   }
 
   function downgradeRunningTools(list: readonly ChatMessage[]): ChatMessage[] {
-    if (!list.some(msg => msg.toolCalls?.some(tool => tool.status === 'running'))) return list as ChatMessage[]
+    const shouldSettle = (tool: ToolCallBadge) => tool.status === 'running' && tool.backgrounded !== true
+    if (!list.some(msg => msg.toolCalls?.some(shouldSettle))) return list as ChatMessage[]
     return list.map(msg => (
-      msg.toolCalls?.some(tool => tool.status === 'running')
+      msg.toolCalls?.some(shouldSettle)
         ? {
             ...msg,
             toolCalls: msg.toolCalls.map(tool => (
-              tool.status === 'running' ? { ...tool, status: 'completed' } : tool
+              shouldSettle(tool) ? { ...tool, status: 'completed' } : tool
             )),
           }
         : msg
@@ -1732,12 +1734,13 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     })
   }
 
-  function ensureStreamingAssistantMessage(
+  function ensureAssistantMessage(
     sKey: string,
     nodeId: string,
     provider: AdapterProvider,
     runId?: string,
     requestId?: string,
+    streaming = true,
   ): ChatMessage {
     const list = [...(messagesBySession.value[sKey] ?? [])]
     let idx = list.findIndex(
@@ -1756,7 +1759,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         provider,
         text: '',
         thought: '',
-        streaming: true,
+        streaming,
         toolCalls: [],
         approvals: [],
         artifacts: [],
@@ -1776,8 +1779,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     runId: string | undefined,
     requestId: string | undefined,
     mutator: (msg: ChatMessage) => ChatMessage,
+    streamingOnCreate = true,
   ) {
-    ensureStreamingAssistantMessage(sKey, nodeId, provider, runId, requestId)
+    ensureAssistantMessage(sKey, nodeId, provider, runId, requestId, streamingOnCreate)
     const list = [...(messagesBySession.value[sKey] ?? [])]
     let idx = list.findIndex(
       m => m.role === 'assistant' && (runId ? m.runId === runId : m.streaming),
@@ -2465,6 +2469,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
               title: tc.title || tc.detail || tc.name,
               detail: tc.detail,
               status: tc.status || 'completed',
+              backgrounded: tc.backgrounded,
               input: tc.input,
               output: tc.output,
               error: tc.error,
@@ -2739,7 +2744,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         delete nextInt[sKey]
         interruptedBySession.value = nextInt
       }
-      ensureStreamingAssistantMessage(sKey, nodeId, effProvider, rid, frame.requestId)
+      ensureAssistantMessage(sKey, nodeId, effProvider, rid, frame.requestId)
       return
     }
 
@@ -2764,17 +2769,17 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       return
     }
 
+    const isActiveRun = Boolean(frame.runId && frame.runId === runningBySession.value[sKey])
+
     if (etype === 'ThoughtDelta' && frame.text) {
       const deltaText = frame.text
       updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, msg => ({
         ...msg,
         thought: (msg.thought ?? '') + deltaText,
         parts: appendMessagePart(msg.parts, { type: 'thought', text: deltaText }),
-        liveProgress: { type: 'thought' },
-        // 快照可能在回合开始前生成（streaming=false），后续增量必须把它重新标成活回合，
-        // 否则 messageSegments 不会回填 progress → 工作步骤头部退化成「工作步骤」且没有流光。
-        streaming: true,
-      }))
+        // 活跃回合的增量可以恢复快照尚未标记的流式状态。
+        ...(isActiveRun ? { streaming: true, liveProgress: { type: 'thought' } } : {}),
+      }), isActiveRun)
       return
     }
 
@@ -2794,9 +2799,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         ...msg,
         text: msg.text + deltaText,
         parts: appendMessagePart(msg.parts, { type: 'text', text: deltaText }),
-        liveProgress: { type: 'text' },
-        streaming: true,
-      }))
+        ...(isActiveRun ? { streaming: true, liveProgress: { type: 'text' } } : {}),
+      }), isActiveRun)
       return
     }
 
@@ -2820,11 +2824,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...msg,
           toolCalls,
           parts: appendMessagePart(msg.parts, { type: 'tool', callId: callKey }),
-          liveProgress: { type: 'tool', callId: callKey },
-          streaming: true,
+          ...(isActiveRun ? { streaming: true, liveProgress: { type: 'tool', callId: callKey } } : {}),
           ...(nextMedia ? { media: nextMedia } : {}),
         }
-      })
+      }, isActiveRun)
       if (refreshActivity) void refreshSessionActivity(sKey, true)
       return
     }

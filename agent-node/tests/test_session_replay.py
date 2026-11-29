@@ -174,11 +174,13 @@ def test_external_start_records_turn_without_user_message(make_node, start_event
 
         events = log.store.events_since("external", log.epoch, 0)
         assert [event["type"] for event in events] == ["turn.started", "session.running"]
+        assert events[0]["payload"]["source"] == "continuation"
         snapshot = log.store.snapshot("external", log.epoch)
         assert snapshot.messages == []
         assert len(snapshot.turns) == 1
         assert snapshot.turns[0]["turnId"] == snapshot.runId == "external-1234"
         assert snapshot.turns[0]["startedAt"] == 1234750
+        assert snapshot.turns[0]["source"] == "continuation"
         assert snapshot.running is True
 
     with log.store:
@@ -532,7 +534,7 @@ def test_gateway_native_epoch_pagination_and_projection(make_node, tmp_path, wir
             assert len(projected["turns"]) == sum(frame["type"] == "message.start" for frame in frames) == 1
             assert projected["turns"][0] == {
                 "turnId": "fixture-turn", "participantId": "hermes", "startedAt": None,
-                "endedAt": None, "status": "completed", "usage": {},
+                "endedAt": None, "status": "completed", "usage": {}, "source": "prompt",
             }
             user, assistant = projected["messages"]
             assert (user["role"], user["text"]) == ("user", "Verify two tools")

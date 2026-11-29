@@ -786,6 +786,71 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  await t.test('结算后迟到的思考、正文和工具结果仍追加，但不会恢复 streaming', t => {
+    const f = fixture(t)
+    const assistant = () => f.fleet.messagesBySession[f.key].find(row => row.runId === 'run')
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.receive(f.event(2, { type: 'ThoughtDelta', text: '思考' }))
+    assert.equal(assistant().streaming, true)
+    assert.deepEqual(assistant().liveProgress, { type: 'thought' })
+    f.receive(f.event(3, { text: '回复' }))
+    assert.deepEqual(assistant().liveProgress, { type: 'text' })
+    f.receive(f.event(4, { type: 'ToolCall', callId: 'tool', name: 'shell', deltaOutput: 'first\n' }))
+    assert.deepEqual(assistant().liveProgress, { type: 'tool', callId: 'tool' })
+    f.receive(f.event(5, { type: 'Completed' }))
+
+    const lateFrames = [f.event(6, { type: 'ThoughtDelta', text: '补充' }), f.event(7, { text: '完毕' }),
+      f.event(8, { type: 'ToolCallUpdate', callId: 'tool', status: 'completed', deltaOutput: 'last' })]
+    for (const frame of lateFrames) {
+      f.receive(frame)
+      assert.equal(assistant().streaming, false)
+      assert.equal(assistant().liveProgress, undefined)
+      assert.equal(f.fleet.runningBySession[f.key], undefined)
+      assert.equal(f.fleet.currentIsStreaming, false)
+    }
+    assert.equal(assistant().thought, '思考补充')
+    assert.equal(assistant().text, '回复完毕')
+    assert.equal(assistant().toolCalls[0].output, 'first\nlast')
+    assert.equal(assistant().toolCalls[0].status, 'completed')
+    f.clean()
+  })
+
+  await t.test('收到其他回合的首条增量时，新消息不进入 streaming', t => {
+    const f = fixture(t)
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.receive(f.event(2, { runId: 'older', requestId: 'older', text: '迟到正文' }))
+    const [active, older] = f.fleet.messagesBySession[f.key]
+    assert.equal(active.runId, 'run')
+    assert.equal(active.streaming, true)
+    assert.equal(older.runId, 'older')
+    assert.equal(older.text, '迟到正文')
+    assert.equal(older.streaming, false)
+    assert.equal(older.liveProgress, undefined)
+    assert.equal(f.fleet.runningBySession[f.key], 'run')
+    f.clean()
+  })
+
+  await t.test('Completed 保留后台工具 running，后续工具结果仍可结算', t => {
+    const f = fixture(t)
+    const assistant = () => f.fleet.messagesBySession[f.key].find(row => row.runId === 'run')
+    f.receive(f.event(1, { type: 'Accepted' }))
+    f.receive(f.event(2, { type: 'ToolCallUpdate', callId: 'background', name: 'shell', backgrounded: true }))
+    f.receive(f.event(3, { type: 'ToolCallUpdate', callId: 'background', deltaOutput: 'working\n' }))
+    f.receive(f.event(4, { type: 'ToolCallUpdate', callId: 'outlives', name: 'shell', toolOutlivesPrompt: true }))
+    f.receive(f.event(5, { type: 'ToolCallUpdate', callId: 'foreground', name: 'shell' }))
+    f.receive(f.event(6, { type: 'Completed' }))
+    assert.deepEqual(assistant().toolCalls.map(tool => [tool.callId, tool.status]), [
+      ['background', 'running'], ['outlives', 'running'], ['foreground', 'completed'],
+    ])
+    assert.equal(assistant().streaming, false)
+    assert.equal(f.fleet.runningBySession[f.key], undefined)
+    f.receive(f.event(7, { type: 'ToolCallUpdate', callId: 'background', status: 'completed', deltaOutput: 'done' }))
+    assert.equal(assistant().toolCalls[0].status, 'completed')
+    assert.equal(assistant().toolCalls[0].output, 'working\ndone')
+    assert.equal(assistant().streaming, false)
+    f.clean()
+  })
+
   const formRequest = (formId = 'choice-form') => ({
     type: 'FormRequest', formId, title: '选择一个选项', fields: [{ id: 'choice', type: 'text' }],
     runId: 'form-run', requestId: 'form-request',

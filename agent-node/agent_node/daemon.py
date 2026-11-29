@@ -440,6 +440,7 @@ class AgentNodeDaemon:
         self._queue_external_frame(None, {
             "type": "Accepted", "provider": "hermes", "sessionId": session_id,
             "runId": run_id, "requestId": run_id, "startedAt": int(started_at * 1000),
+            "source": "continuation",
         })
         return run_id
 

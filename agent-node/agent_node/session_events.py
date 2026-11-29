@@ -291,11 +291,12 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
             snapshot.upToSeq = payload["upToSeq"]
         elif kind in ("turn.started", "turn.ended"):
             if turn_id not in turns:
-                turns[turn_id] = {**attrs, "startedAt": None, "endedAt": None, "usage": {}}
+                turns[turn_id] = {**attrs, "startedAt": None, "endedAt": None, "usage": {}, "source": "prompt"}
                 snapshot.turns.append(turns[turn_id])
             turn = turns[turn_id]
             if kind == "turn.started":
                 turn["startedAt"] = payload["startedAt"] or None
+                turn["source"] = payload.get("source", "prompt")
             else:
                 turn.update(endedAt=payload["endedAt"] or None, status=payload["status"],
                             usage=payload.get("usage", {}))
@@ -672,7 +673,10 @@ class SessionEventLog:
         elif not turn_id:
             return
         elif kind == "Accepted":
-            events.append(("turn.started", {"startedAt": frame.get("startedAt", at)}))
+            source = frame.get("source")
+            if source not in ("prompt", "continuation", "background"):
+                source = "prompt"
+            events.append(("turn.started", {"startedAt": frame.get("startedAt", at), "source": source}))
             if prompt is not None:
                 user = {"text": prompt.text}
                 if prompt.attachments:

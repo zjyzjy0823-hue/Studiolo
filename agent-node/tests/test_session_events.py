@@ -10,7 +10,7 @@ import pytest
 from agent_node.adapters.mock import MockAdapter
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon, SessionStream
-from agent_node.session_events import EventStore, fold
+from agent_node.session_events import EventStore, SessionEventLog, fold
 
 
 def event(seq, kind="message.assistant.delta", payload=None, *, epoch="node-1", session="s1"):
@@ -94,6 +94,28 @@ def test_allocator_is_atomic_across_writers_and_retains_pruned_head(tmp_path):
         assert first.max_seq("s", "ep") == 25
 
 
+@pytest.mark.parametrize(("source_fields", "expected"), [
+    ({}, "prompt"),
+    ({"source": "prompt"}, "prompt"),
+    ({"source": "continuation"}, "continuation"),
+    ({"source": "background"}, "background"),
+    ({"source": "other"}, "prompt"),
+    ({"source": None}, "prompt"),
+    ({"source": {"invalid": True}}, "prompt"),
+])
+def test_turn_source_is_normalized_and_exposed_in_snapshot(tmp_path, source_fields, expected):
+    with EventStore(tmp_path / "events.db") as store:
+        log = SessionEventLog(store)
+        log.record({
+            "type": "Accepted", "sessionId": "s1", "provider": "hermes", "runId": "turn-1",
+            "startedAt": 1000, **source_fields,
+        })
+        events = store.events_since("s1", log.epoch, 0)
+        assert events[0]["type"] == "turn.started"
+        assert events[0]["payload"] == {"startedAt": 1000, "source": expected}
+        assert store.snapshot("s1", log.epoch).turns[0]["source"] == expected
+
+
 @pytest.fixture
 def conversation():
     events = [
@@ -134,6 +156,7 @@ def test_fold_conversation(conversation):
     assert [notice["text"] for notice in snapshot.notices] == ["Background finished"]
     turn = snapshot.turns[0]
     assert (turn["startedAt"], turn["endedAt"], turn["durationMs"]) == (1000, 1350, 350)
+    assert turn["source"] == "prompt"
     assert turn["usage"] == {"in": 20, "out": 10, "tps": 30}
     assert snapshot.usage == {"in": 20, "out": 10}
     assert snapshot.running is False
