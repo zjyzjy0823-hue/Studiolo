@@ -40,6 +40,7 @@ def build_adapter_registry(config: NodeConfig) -> dict[str, AgentAdapter]:
             registry["hermes"] = HermesWsAdapter(
                 roots, **common, ws_url=hm.get("wsUrl"), ws_port=hm.get("wsPort"),
                 token_file=hm.get("wsTokenFile"), token=hm.get("wsToken"), media=config.hermes_media,
+                control_socket=hm.get("wsControlSocket"),
             )
         else:
             registry["hermes"] = HermesAdapter(roots, **common, mode=str(hm.get("mode") or "acp"))

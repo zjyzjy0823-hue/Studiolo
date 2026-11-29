@@ -13,6 +13,7 @@ import logging
 from math import isfinite
 from pathlib import Path
 import re
+import socket
 from shlex import quote as quote_arg
 from time import monotonic, time
 from typing import Any
@@ -46,6 +47,26 @@ _SESSION_RUNNING_TIMEOUT = 3.0
 _SESSION_RESUME_TTL = 300.0
 _SESSION_RESUME_TIMEOUT = 5.0
 _STEER_REFUSALS = ("session_idle", "stale_generation", "steer_unavailable")
+
+
+def _control_identify(path: Path, timeout: float = 1.5) -> str | None:
+    """向 gateway.sock 发 identify，返回 api_origin（canonical 网关端口是临时的）。"""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall(json.dumps({"protocol": 1, "verb": "identify", "id": 1}).encode() + b"\n")
+        buf = b""
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    line = buf.split(b"\n", 1)[0].strip()
+    if not line:
+        return None
+    payload = json.loads(line)
+    origin = (payload.get("result") or {}).get("api_origin")
+    return origin if isinstance(origin, str) and origin else None
 
 
 def _loopback(host: str) -> bool:
@@ -220,7 +241,7 @@ class HermesWsAdapter(HermesAdapter):
         self, allowed_roots: tuple[Path, ...], *, command: str = "hermes", mode: str = "acp",
         serve_url: str | None = None, api_key: str | None = None, ws_url: str | None = None,
         ws_port: int | str | None = None, token_file: str | Path | None = None, token: str | None = None,
-        media: HermesMediaConfig | None = None,
+        media: HermesMediaConfig | None = None, control_socket: str | Path | None = None,
     ) -> None:
         super().__init__(allowed_roots, command=command, mode=mode, serve_url=serve_url, api_key=api_key)
         if ws_url is None:
@@ -247,6 +268,7 @@ class HermesWsAdapter(HermesAdapter):
             media.token_file if media and media.base_url.rstrip("/") == self._http_base else None
         )
         self._token = token or (api_key if serve_url and serve_url.rstrip("/") == self._http_base else None)
+        self._control_socket = Path(control_socket).expanduser() if control_socket else None
         self._dashboard_token: str | None = None
         self._socket_task: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
@@ -298,7 +320,7 @@ class HermesWsAdapter(HermesAdapter):
     @asynccontextmanager
     async def _dial(self) -> AsyncIterator[ClientConnection]:
         url, protocols = await self._credentials()
-        options: dict[str, Any] = {"open_timeout": 5, "close_timeout": 1, "max_size": 8 * 1024 * 1024}
+        options: dict[str, Any] = {"open_timeout": 5, "close_timeout": 1, "max_size": 64 * 1024 * 1024}
         if self._local and "proxy" in signature(websockets.connect).parameters:
             options["proxy"] = None
         async with AsyncExitStack() as stack:
@@ -313,10 +335,26 @@ class HermesWsAdapter(HermesAdapter):
                 socket = await stack.enter_async_context(websockets.connect(f"{self._ws_url}?{query}", **options))
             yield socket
 
+    async def _refresh_control_origin(self) -> None:
+        if self._control_socket is None:
+            return
+        try:
+            origin = await asyncio.to_thread(_control_identify, self._control_socket)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        base = urlsplit(origin or "")
+        if base.scheme not in ("http", "https") or not base.hostname:
+            return
+        prefix = base.path.rstrip("/")
+        scheme = "wss" if base.scheme == "https" else "ws"
+        self._ws_url = urlunsplit((scheme, base.netloc, prefix + "/api/ws", "", ""))
+        self._http_base = urlunsplit((base.scheme, base.netloc, prefix, "", ""))
+
     async def _serve(self) -> None:
         delay = 1
         while not self._closed:
             try:
+                await self._refresh_control_origin()
                 async with self._dial() as socket:
                     connection = _GatewayConnection(socket, self._on_frame)
                     tasks = [asyncio.create_task(connection.read())]

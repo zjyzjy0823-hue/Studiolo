@@ -1,4 +1,5 @@
 import asyncio
+import pathlib
 import json
 from unittest.mock import AsyncMock
 
@@ -1224,3 +1225,43 @@ def test_legacy_compaction_without_transcript_falls_back_to_turn_card(tmp_path, 
             await adapter.close()
 
     asyncio.run(run())
+
+
+def test_control_socket_refreshes_ephemeral_gateway_port(tmp_path):
+    """canonical 网关端口是临时的：连之前要用 gateway.sock 的 identify 拉新 origin。"""
+    import socket
+    import threading
+
+    import tempfile
+    short_dir = pathlib.Path(tempfile.mkdtemp(dir="/tmp", prefix="hws-"))
+    sock_path = short_dir / "gw.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    server.listen(1)
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(json.dumps({
+                "id": 1, "ok": True, "protocol": 1,
+                "result": {"api_origin": "http://127.0.0.1:5555", "state": "ready"},
+            }).encode() + b"\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        adapter = HermesWsAdapter((tmp_path,), ws_url="ws://127.0.0.1:9119/api/ws",
+                                  control_socket=sock_path)
+        asyncio.run(adapter._refresh_control_origin())
+        assert adapter._ws_url == "ws://127.0.0.1:5555/api/ws"
+        assert adapter._http_base == "http://127.0.0.1:5555"
+    finally:
+        server.close()
+
+
+def test_control_socket_missing_keeps_static_url(tmp_path):
+    adapter = HermesWsAdapter((tmp_path,), ws_url="ws://127.0.0.1:9119/api/ws",
+                              control_socket=tmp_path / "nope.sock")
+    asyncio.run(adapter._refresh_control_origin())
+    assert adapter._ws_url == "ws://127.0.0.1:9119/api/ws"
+    assert adapter._http_base == "http://127.0.0.1:9119"
