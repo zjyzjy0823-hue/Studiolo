@@ -27,6 +27,22 @@ function patchBuildTask(source, cli, filename) {
 const root = fileURLToPath(new URL('..', import.meta.url))
 const tauri = join(root, 'src-tauri')
 const config = JSON.parse(await readFile(join(tauri, 'tauri.conf.json'), 'utf8'))
+// tauri.android.conf.json 会覆盖基础配置，里面的 version 必须跟着发版走，
+// 否则 Android 包会一直沿用上一次的 versionName（0.9.16 的包因此仍是 0.9.15/9015）。
+await (async () => {
+  const androidConfPath = join(tauri, 'tauri.android.conf.json')
+  let androidConf
+  try {
+    androidConf = JSON.parse(await readFile(androidConfPath, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
+  if (androidConf.version === config.version) return
+  androidConf.version = config.version
+  await writeFile(androidConfPath, JSON.stringify(androidConf, null, 2) + '\n')
+  console.log(`[android-prepare] tauri.android.conf.json version -> ${config.version}`)
+})()
 const android = join(tauri, 'gen/android/app/src/main')
 const cli = join(root, 'node_modules/@tauri-apps/cli/tauri.js')
 // Tauri picks the generated Gradle command from npm_execpath when this script runs via npm.
