@@ -3083,8 +3083,15 @@ async function retryTurn(msg: ChatMessage) {
         </button>
       </Transition>
 
-      <div v-if="isStreaming && effectiveKey && fleet.contextCompacting[effectiveKey]" class="interrupted-bar" role="status">
-        <span class="interrupted-txt">正在压缩上下文…</span>
+      <div v-if="effectiveKey && fleet.contextCompacting[effectiveKey]" class="compaction-progress" role="status">
+        <div class="compaction-progress-rule">
+          <span class="compaction-spinner" aria-hidden="true"></span>
+          <span class="compaction-progress-label">正在压缩上下文…</span>
+        </div>
+        <div class="compaction-skeleton" aria-hidden="true">
+          <i></i>
+          <i></i>
+        </div>
       </div>
       <div v-if="stopStatus?.requestId || stopStatus?.message || (isInterrupted && !isStreaming)" class="interrupted-bar" role="status">
         <span class="interrupted-txt">{{ stopStatus?.message ||
@@ -6115,6 +6122,70 @@ dialog.img-lightbox::backdrop {
 }
 .interrupted-txt {
   color: var(--text-2);
+}
+.compaction-progress {
+  padding: 8px 0 12px;
+}
+.compaction-progress-rule {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: calc(12px * var(--fs));
+  color: var(--text-2);
+}
+.compaction-progress-rule::before,
+.compaction-progress-rule::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.compaction-progress-label {
+  flex: none;
+  white-space: nowrap;
+}
+.compaction-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  border-top-color: var(--accent);
+  animation: compaction-spin .9s linear infinite;
+}
+@keyframes compaction-spin {
+  to { transform: rotate(360deg); }
+}
+.compaction-skeleton {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+.compaction-skeleton i {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  animation: compaction-pulse 1.6s ease-in-out infinite;
+}
+.compaction-skeleton i:nth-child(1) {
+  width: 92%;
+}
+.compaction-skeleton i:nth-child(2) {
+  width: 61%;
+  animation-delay: .25s;
+}
+@keyframes compaction-pulse {
+  0%, 100% { opacity: .45; }
+  50% { opacity: .9; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .compaction-spinner,
+  .compaction-skeleton i {
+    animation: none;
+  }
 }
 .permission-warning {
   margin: 0;
