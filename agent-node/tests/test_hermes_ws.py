@@ -1182,3 +1182,45 @@ def test_ticket_is_minted_each_dial_and_token_stays_on_same_origin(tmp_path, mon
         assert second[1][-1] == "hermes-gateway-ticket.ticket-2"
 
     asyncio.run(run())
+
+
+def test_legacy_compaction_without_transcript_falls_back_to_turn_card(tmp_path, wire_adapter):
+    """legacy 网关没有 session.transcript：压缩完成要落一张无摘要兜底卡，而不是什么都不显示。"""
+    def dispatch(socket, message):
+        method = message["method"]
+        if method in ("session.create", "session.resume", "session.activate"):
+            return {"result": {"session_id": "stored", "stored_session_id": "stored",
+                               "info": {"cwd": str(tmp_path)}}}
+        if method == "session.transcript":
+            return {"error": {"code": -32601, "message": "unknown method: session.transcript"}}
+        if method == "prompt.submit":
+            stamp = {"session_id": "stored", "admission_id": "admit", "execution_generation": 7}
+            socket.event("session.usage", {"context_used": 142_000, "context_max": 200_000}, **stamp)
+            socket.event("status.update", {"kind": "compacting"}, **stamp)
+            socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("message.complete", {"text": "Done"}, **stamp)
+            return {"result": {"status": "started", "admission_id": "admit", "execution_generation": 7}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=False)
+        emit = AsyncMock()
+        try:
+            await adapter.open_session(cwd=str(tmp_path))
+            await adapter.send_prompt(session_id="stored", text="Continue", request_id="run-1",
+                                      emit=emit, request_approval=AsyncMock())
+            frames = [call.args[0] for call in emit.await_args_list
+                      if call.args[0]["type"].startswith("SessionCompact")]
+            assert [frame["type"] for frame in frames] == [
+                "SessionCompacting", "SessionCompacted", "SessionCompacting",
+            ]
+            card = frames[1]
+            assert card["messageId"] == "sys-cmp-turn-run-1"
+            assert card["systemEvent"]["detail"]["fallback"] is True
+            assert card["systemEvent"]["detail"]["beforeTokens"] == 142_000
+            assert frames[2]["active"] is False
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())

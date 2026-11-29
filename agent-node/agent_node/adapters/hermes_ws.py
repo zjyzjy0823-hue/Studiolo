@@ -14,7 +14,7 @@ from math import isfinite
 from pathlib import Path
 import re
 from shlex import quote as quote_arg
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -179,6 +179,7 @@ class _Turn:
     legacy_queued: bool = False
     approvals: dict[str, str] = field(default_factory=dict)
     approval_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    compaction_card_sent: bool = False
 
 
 def _usage_counts(raw: dict[str, Any]) -> dict[str, int]:
@@ -258,6 +259,7 @@ class HermesWsAdapter(HermesAdapter):
         self._runtime_sessions: dict[str, str] = {}
         self._active: dict[str, _Turn] = {}
         self._seen_compactions: dict[str, set[str]] = {}
+        self._transcript_available = True
         self.on_session_event: Callable[[str, dict[str, Any]], None] | None = None
         self._session_running_cache: dict[str, _SessionRunningState] = {}
         self._session_running_probes: dict[str, asyncio.Task[_SessionRunningState]] = {}
@@ -1283,7 +1285,11 @@ class HermesWsAdapter(HermesAdapter):
             params["include_compacted"] = "true"
         try:
             result = await connection.call("session.transcript", params, timeout=5)
-        except (*_TRANSPORT_ERRORS, JsonRpcError):
+        except JsonRpcError as exc:
+            if getattr(exc, "code", None) == -32601:
+                self._transcript_available = False
+            return None
+        except _TRANSPORT_ERRORS:
             return None
         seen = self._seen_compactions.setdefault(sid, set())
         rows = [row for row in result.get("rows") or []
@@ -1511,9 +1517,31 @@ class HermesWsAdapter(HermesAdapter):
                 await self._emit_turn(sid, turn, {"type": "SessionCompacting", "supported": True})
             elif status == "compacted":
                 if compacted := await self.compaction_from_transcript(sid):
+                    turn.compaction_card_sent = True
                     await self._emit_turn(sid, turn, compacted)
-                else:
+                elif turn.compaction_card_sent or self._transcript_available:
                     await self._emit_turn(sid, turn, {"type": "SessionCompacting", "active": False})
+                else:
+                    # legacy 网关没有 session.transcript，拿不到权威压缩行；
+                    # 用回合 id 兜底成一张无摘要卡片（进事件日志，刷新仍在），
+                    # 避免"压缩了但界面什么都不显示"。
+                    before = self._context_usage.get(sid) or {}
+                    detail: dict[str, Any] = {}
+                    if type(before.get("usedTokens")) is int:
+                        detail["beforeTokens"] = before["usedTokens"]
+                    if type(before.get("capacityTokens")) is int:
+                        detail["capacityTokens"] = before["capacityTokens"]
+                    await self._emit_turn(sid, turn, {
+                        "type": "SessionCompacted",
+                        "supported": True,
+                        "messageId": f"sys-cmp-turn-{turn.request_id}",
+                        "systemEvent": {
+                            "kind": "compacted",
+                            "at": int(time() * 1000),
+                            "detail": {**detail, "fallback": True},
+                        },
+                    })
+                    turn.compaction_card_sent = True
             elif status == "warn" and isinstance(text, str) and "compact" in text.lower():
                 await self._emit_turn(sid, turn, {"type": "SessionCompacting", "active": False})
                 await self._emit_turn(sid, turn, {"type": "Notice", "level": "error", "text": text})
