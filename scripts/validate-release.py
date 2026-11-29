@@ -59,10 +59,25 @@ def commands(result):
     return selected
 
 
+def required_jobs_for(workflow_text, is_tag_run):
+    jobs_section = re.search(r"^jobs:[^\n]*\n(.*?)(?=^[\w-]+:|\Z)", workflow_text, re.M | re.S)
+    job_blocks = re.split(r"^  ([\w-]+):", jobs_section[1] if jobs_section else "", flags=re.M)
+    required_jobs = set()
+    for name, block in zip(job_blocks[1::2], job_blocks[2::2]):
+        job_if = re.search(r"^    if:(.*)$", block, re.M)
+        condition = job_if[1] if job_if else ""
+        if not is_tag_run and "refs/tags/" in condition and not any(
+            marker in condition for marker in ("refs/heads/", "workflow_dispatch")
+        ):
+            continue
+        required_jobs.add(name)
+    return required_jobs
+
+
 def ci_status(run_id, head):
     if not run_id:
         return {"status": "NOT_RUN", "runId": None, "url": None}
-    response = subprocess.run(["gh", "run", "view", run_id, "--json", "headSha,workflowName,status,conclusion,url,jobs"], cwd=ROOT, capture_output=True, text=True)
+    response = subprocess.run(["gh", "run", "view", run_id, "--json", "headSha,headBranch,workflowName,status,conclusion,url,jobs"], cwd=ROOT, capture_output=True, text=True)
     if response.returncode:
         raise ValueError("Unable to verify GitHub CI run")
     run = json.loads(response.stdout)
@@ -70,10 +85,19 @@ def ci_status(run_id, head):
         raise ValueError("CI run belongs to a different commit")
     if run["workflowName"] != "CI":
         raise ValueError("Run is not the repository CI workflow")
-    required_jobs = set(re.findall(r"^  ([\w-]+):\s*$", (ROOT / ".github/workflows/ci.yml").read_text(), re.M))
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    is_tag_run = re.match(r"^v\d", run["headBranch"] or "") is not None
+    required_jobs = required_jobs_for(workflow, is_tag_run)
     # A matrix job surfaces as "<job> (<values>)" in the run payload; match on the base job name.
-    completed_jobs = {job["name"].split(" (")[0].strip() for job in run["jobs"] if job["conclusion"] == "success"}
-    passed = bool(required_jobs) and required_jobs <= completed_jobs and run["conclusion"] == "success" and all(job["conclusion"] == "success" for job in run["jobs"])
+    job_results = [(job["name"].split(" (", 1)[0].strip(), job["conclusion"]) for job in run["jobs"]]
+    completed_jobs = {name for name, conclusion in job_results if conclusion == "success"}
+    passed = (
+        bool(required_jobs)
+        and required_jobs <= completed_jobs
+        and run["conclusion"] == "success"
+        and all(conclusion == "success" for name, conclusion in job_results
+                if name in required_jobs or conclusion != "skipped")
+    )
     return {"status": "PASS" if passed else "PENDING" if run["status"] != "completed" else "FAIL", "runId": run_id, "url": run["url"]}
 
 

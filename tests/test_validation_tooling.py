@@ -18,6 +18,21 @@ spec.loader.exec_module(release)
 BASELINE = json.loads((ROOT / ".validation-baseline.json").read_text())
 
 
+def ci_run(head_branch):
+    # Matrix jobs are reported as "<job> (<values>)" — the gate compares base names.
+    jobs = (
+        "frontend", "backend", "backend-postgres", "device-client", "openclaw-adapter",
+        "agent-node-and-edge", "desktop-windows", "desktop-macos (macos-15-intel, x64)",
+        "desktop-macos (macos-latest, aarch64)", "validation-impact", "contracts",
+    )
+    return {
+        "headSha": "current", "headBranch": head_branch, "workflowName": "CI",
+        "status": "completed", "conclusion": "success", "url": "https://example.invalid",
+        "jobs": [{"name": name, "conclusion": "success"} for name in jobs]
+        + [{"name": "release-manifest", "conclusion": "skipped"}],
+    }
+
+
 class ImpactTests(unittest.TestCase):
     def test_low_medium_high_and_multiple(self):
         for path, risk in [("src/components/automation/Workflow.vue", "LOW"), ("src/styles/app.css", "LOW"),
@@ -117,10 +132,18 @@ class ImpactTests(unittest.TestCase):
         self.assertNotIn("packaged-smoke", release.commands(result))
         self.assertEqual(release.ci_status(None, "head")["status"], "NOT_RUN")
 
+    def test_ci_required_jobs_for_real_workflow(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        branch_jobs = {
+            "validation-impact", "frontend", "contracts", "backend", "backend-postgres",
+            "device-client", "openclaw-adapter", "agent-node-and-edge", "desktop-windows",
+            "desktop-macos",
+        }
+        self.assertEqual(release.required_jobs_for(workflow, False), branch_jobs)
+        self.assertEqual(release.required_jobs_for(workflow, True), branch_jobs | {"release-manifest"})
+
     def test_ci_requires_exact_commit_and_all_jobs_success(self):
-        run = {"headSha": "current", "workflowName": "CI", "status": "completed", "conclusion": "success", "url": "https://example.invalid",
-               # Matrix jobs are reported as "<job> (<values>)" — the gate compares base names.
-               "jobs": [{"name": name, "conclusion": "success"} for name in ("frontend", "backend", "backend-postgres", "device-client", "openclaw-adapter", "agent-node-and-edge", "desktop-windows", "desktop-macos (macos-15-intel, x64)", "desktop-macos (macos-latest, aarch64)", "validation-impact", "contracts")]}
+        run = ci_run("main")
         with patch.object(release.subprocess, "run", return_value=SimpleResult(json.dumps(run))):
             self.assertEqual(release.ci_status("123", "current")["status"], "PASS")
             with self.assertRaises(ValueError):
@@ -143,6 +166,14 @@ class ImpactTests(unittest.TestCase):
         run.update(workflowName="CI", status="completed", conclusion="success", jobs=[])
         with patch.object(release.subprocess, "run", return_value=SimpleResult(json.dumps(run))):
             self.assertEqual(release.ci_status("123", "current")["status"], "FAIL")
+
+    def test_ci_tag_requires_release_manifest_success(self):
+        run = ci_run("v0.9.16")
+        with patch.object(release.subprocess, "run", return_value=SimpleResult(json.dumps(run))):
+            self.assertEqual(release.ci_status("123", "current")["status"], "FAIL")
+        run["jobs"][-1]["conclusion"] = "success"
+        with patch.object(release.subprocess, "run", return_value=SimpleResult(json.dumps(run))):
+            self.assertEqual(release.ci_status("123", "current")["status"], "PASS")
 
 
 class SimpleResult:
