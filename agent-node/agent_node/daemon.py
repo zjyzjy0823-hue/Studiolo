@@ -85,6 +85,14 @@ _PROVIDER_READS = {
     "provider.auth.read": ("read_auth_status", "ProviderAuthSnapshot", "auth", "认证状态"),
     "provider.service.status": ("service_status", "ProviderServiceSnapshot", "service", "服务状态"),
 }
+_EXTERNAL_PROCESS_COMMAND = re.compile(
+    r"^Background Process (?:Finished|Failed to Start|Failed|Terminated|Lost)"
+    r"(?: \(exit [^)]+\))?:\s*[`'\"]?([^\s`'\"]+)", re.IGNORECASE,
+)
+_EXTERNAL_PROCESS_REFERENCE = re.compile(
+    r"\b(proc[_-][\w-]+)\b|\bprocess\s+[`'\"]?([\w.-]+)[`'\"]?\s+"
+    r"(?:completed|finished|failed|exited|terminated|lost)\b", re.IGNORECASE,
+)
 
 
 def _is_secret_config_key(key: object) -> bool:
@@ -127,6 +135,13 @@ class SessionStream:
         while len(self.events) > 500 or self.byte_count > 4 * 1024 * 1024:
             self.byte_count -= self.events.popleft()[0]
         return frame
+
+
+@dataclass
+class ExternalProcessEvents:
+    seen: set[tuple[str | None, bytes]] = field(default_factory=set)
+    run_id: str | None = None
+    started: set[str] = field(default_factory=set)
 
 
 def _coerce_external_id(value: Any) -> str | None:
@@ -183,6 +198,42 @@ def map_external_gateway_event(
         payload = raw_payload
     else:
         return None
+
+    if event_type == "agent.terminal.output":
+        process_id = _coerce_external_id(payload.get("process_id"))
+        chunk = payload.get("chunk")
+        if process_id is None or not isinstance(chunk, str) or not chunk:
+            return None
+        return {
+            "type": "ToolCallUpdate",
+            "callId": f"proc-{process_id}",
+            "name": "terminal",
+            "status": "running",
+            "output": chunk,
+            "runId": run_id,
+            "sessionId": session_id,
+            "provider": provider,
+        }
+
+    if event_type == "status.update" and payload.get("kind") == "process":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        process_id = "latest"
+        if command := _EXTERNAL_PROCESS_COMMAND.match(text.strip()):
+            process_id = command[1]
+        elif reference := _EXTERNAL_PROCESS_REFERENCE.search(text):
+            process_id = reference[1] or reference[2]
+        return {
+            "type": "ToolCallUpdate",
+            "callId": f"proc-{process_id}",
+            "name": "terminal",
+            "status": "completed",
+            "output": text,
+            "runId": run_id,
+            "sessionId": session_id,
+            "provider": provider,
+        }
 
     if event_type in ("message.delta", "message.token", "message.interim"):
         if payload.get("already_streamed"):
@@ -355,6 +406,7 @@ class AgentNodeDaemon:
         self._external_run_ids: dict[str, str] = {}
         self._last_external_run_ids: dict[str, str] = {}
         self._external_run_seq: dict[str, int] = {}
+        self._external_process_events: dict[str, ExternalProcessEvents] = {}
         self._external_event_tasks: set[asyncio.Task[None]] = set()
         session_events_setting = os.getenv("STUDIOLO_SESSION_EVENTS", "1").strip().lower()
         self._session_event_log = (
@@ -471,13 +523,48 @@ class AgentNodeDaemon:
                 if running is False and session_id not in self._external_run_ids:
                     return
             run_id = self._external_run_ids.get(session_id)
-            if run_id is None:
-                if map_external_gateway_event(session_id, params, "__probe__") is None:
-                    return
-                run_id = self._next_external_run_id(session_id, params)
-            frame = map_external_gateway_event(session_id, params, run_id)
+            frame = map_external_gateway_event(session_id, params, run_id or "__probe__")
             if frame is None:
                 return
+            event_is_chunk = event_type == "agent.terminal.output"
+            event_is_status = event_type == "status.update"
+            process_events = None
+            if (event_is_chunk or event_is_status
+                    or (frame["type"] == "ToolCall" and frame["callId"].startswith("proc-"))):
+                process_events = self._external_process_events.get(session_id)
+                if process_events is None:
+                    process_events = self._external_process_events[session_id] = ExternalProcessEvents()
+                if event_is_chunk or event_is_status:
+                    # Dedup across turn boundaries before a repeat can mint an empty continuation.
+                    scope = frame["callId"] if event_is_chunk else None
+                    key = (scope, sha256(frame["output"].encode()).digest())
+                    if key in process_events.seen:
+                        return
+                    process_events.seen.add(key)
+            if run_id is None:
+                run_id = self._next_external_run_id(session_id, params)
+                frame["runId"] = run_id
+                if "requestId" in frame:
+                    frame["requestId"] = run_id
+            if process_events is not None:
+                # Tool cards are scoped to the turn in both the store and the UI.
+                if process_events.run_id != run_id:
+                    process_events.run_id = run_id
+                    process_events.started.clear()
+                call_id = frame["callId"]
+                first_frame = call_id not in process_events.started
+                process_events.started.add(call_id)
+                if event_is_chunk:
+                    if first_frame:
+                        frame["type"] = "ToolCall"
+                    else:
+                        frame["deltaOutput"] = frame.pop("output")
+                elif event_is_status and first_frame:
+                    self._queue_external_frame(self._ws, {
+                        "type": "ToolCall", "callId": call_id, "name": frame["name"],
+                        "status": "running", "runId": run_id, "sessionId": session_id,
+                        "provider": frame["provider"],
+                    })
             if frame["type"] == "Completed":
                 self._external_run_ids.pop(session_id, None)
             self._queue_external_frame(self._ws, frame)
@@ -1962,6 +2049,7 @@ class AgentNodeDaemon:
                 self._session_allowed_commands.pop((provider, sid), None)
                 if provider == "hermes":
                     self._external_run_ids.pop(sid, None)
+                    self._external_process_events.pop(sid, None)
                 await self.port_previews.close((provider, sid))
                 await send_back({"type": "SessionDeleted", "provider": provider, "sessionId": sid})
             elif cmd == "session.compact":
