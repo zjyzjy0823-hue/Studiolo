@@ -2231,12 +2231,17 @@ class AgentNodeDaemon:
                 compaction_event = self._compaction_done[key] = asyncio.Event()
                 usage = self._compaction_usage.setdefault(key, CompactionUsage())
                 usage.last_manual_compact_at = time.monotonic()
+                # 大会话压缩要几分钟，先给前端一个「正在压缩」瞬态，否则界面像卡死
+                await send_back({"type": "SessionCompacting", "provider": provider,
+                                 "sessionId": sid, "active": True})
                 try:
                     res = await adapter.compact_session(session_id=sid)
                 finally:
                     self._compacting_sessions.discard(key)
                     self._compaction_done.pop(key, None)
                     compaction_event.set()
+                    await send_back({"type": "SessionCompacting", "provider": provider,
+                                     "sessionId": sid, "active": False})
                     usage.last_manual_compact_at = time.monotonic()
                 await send_back(
                     {

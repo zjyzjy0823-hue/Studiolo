@@ -266,6 +266,14 @@ test('压缩进度为瞬态，同 ID 用量更新保留卡片位置', async t =>
   assert.equal(fleet.contextCompacting[key], true)
   assert.deepEqual(messages().map(message => message.id), beforeProgress)
 
+  // 手动压缩帧没有 runId：也要显示瞬态，结束时能清掉
+  fleet.handleWsEvent({ ...session, type: 'SessionCompacting', active: true })
+  assert.equal(fleet.contextCompacting[key], true)
+  fleet.handleWsEvent({ ...session, type: 'SessionCompacting', active: false })
+  assert.equal(fleet.contextCompacting[key], undefined)
+  receive({ type: 'SessionCompacting', supported: true })
+  assert.equal(fleet.contextCompacting[key], true)
+
   const frame = {
     type: 'SessionCompacted', messageId: 'sys-cmp-42',
     systemEvent: { kind: 'compacted', at: now, detail: { summary: 'Saved', beforeTokens: 142_000 } },
@@ -2452,3 +2460,4 @@ test('历史消息内容指纹匹配角色、正文与工具调用顺序', async
     await t.test(name, () => assert.equal(sameTurnContent(left, right), expected))
   }
 })
+

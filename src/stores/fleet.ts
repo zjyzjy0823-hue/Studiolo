@@ -3185,8 +3185,12 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     if (etype === 'SessionCompacting') {
       const active = runningBySession.value[sKey]
       if (frame.active === false) {
-        if (!active || !frame.runId || frame.runId === active) delete contextCompacting.value[sKey]
-      } else if (frame.runId && active === frame.runId) {
+        // 手动压缩没有 runId，直接清；自动压缩只在对应回合结束/切换时清
+        if (!frame.runId || !active || frame.runId === active) delete contextCompacting.value[sKey]
+      } else if (!frame.runId) {
+        // 手动压缩会跑几分钟，没有 runId 也要给出「正在压缩」瞬态
+        contextCompacting.value[sKey] = true
+      } else if (active === frame.runId) {
         contextCompacting.value[sKey] = true
       }
       return
