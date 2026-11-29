@@ -70,6 +70,63 @@ def wire_adapter(monkeypatch, tmp_path):
     return make
 
 
+@pytest.mark.parametrize("canonical", [False, True], ids=["standalone", "authority"])
+def test_compaction_status_requires_new_transcript_row_and_uses_history_id(tmp_path, wire_adapter, canonical):
+    old = {"row_kind": "compaction", "row_id": 17, "text": "Old summary", "timestamp": 100}
+    new = {"row_kind": "compaction", "row_id": 42, "text": "Durable summary", "timestamp": 110}
+    transcript_reads = []
+    recent_rows = iter(([old], [old, new], [old, new]))
+    history = [old]
+    stamp = {"session_id": "stored", "admission_id": "admit", "execution_generation": 7}
+    info = {"session_id": "stored", "stored_session_id": "stored", "info": {"cwd": str(tmp_path)}}
+
+    def dispatch(socket, message):
+        method, params = message["method"], message["params"]
+        if method in ("session.create", "session.resume", "session.activate"):
+            return {"result": info}
+        if method == "session.transcript":
+            if params["limit"] == 8:
+                transcript_reads.append(params)
+                return {"result": {"rows": next(recent_rows), "next_cursor": "must-not-follow"}}
+            return {"result": {"rows": history}}
+        if method == "prompt.submit":
+            socket.event("session.usage", {"context_used": 142_000, "context_max": 200_000}, **stamp)
+            socket.event("status.update", {"kind": "compacting"}, **stamp)
+            socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("status.update", {"kind": "compacted"}, **stamp)
+            socket.event("message.complete", {"text": "Done"}, **stamp)
+            return {"result": {"status": "started", "admission_id": "admit", "execution_generation": 7}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=canonical)
+        emit = AsyncMock()
+        try:
+            assert "context-compact" in (await adapter.probe()).capabilities
+            await adapter.open_session(cwd=str(tmp_path))
+            await adapter.send_prompt(session_id="stored", text="Continue", request_id="run",
+                                      emit=emit, request_approval=AsyncMock())
+            frames = [call.args[0] for call in emit.await_args_list if call.args[0]["type"].startswith("SessionCompact")]
+            assert [frame["type"] for frame in frames] == ["SessionCompacting", "SessionCompacted"]
+            assert frames[0]["runId"] == "run" and frames[0]["supported"] is True
+            compacted = frames[1]
+            assert compacted["systemEvent"]["detail"] == {
+                "summary": "Durable summary", "beforeTokens": 142_000, "capacityTokens": 200_000,
+            }
+            history.append(new)
+            rows = await adapter.get_history(session_id="stored")
+            assert compacted["messageId"] == rows[-1]["id"] == "sys-cmp-42"
+            params = {"session_id": "stored", "limit": 8, "order": "latest"}
+            if not canonical:
+                params["include_compacted"] = "true"
+            assert transcript_reads == [params, params, params]
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("canonical", "source"), [(True, "gui"), (False, "desktop")],
                          ids=["authority", "standalone"])
 def test_create_session_uses_local_ui_source(tmp_path, wire_adapter, canonical, source):

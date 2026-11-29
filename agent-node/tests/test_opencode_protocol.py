@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from agent_node.adapters.opencode import OpenCodeAdapter, UnsupportedProtocol
+from agent_node.adapters.opencode import OpenCodeAdapter, UnsupportedProtocol, _opencode_compaction
 
 
 HTML = "<html>SPA fallback</html>"
@@ -20,6 +20,73 @@ def _adapter(tmp_path, respond):
 def _sse(events):
     return httpx.Response(200, text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
                           headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.parametrize("event_type", [
+    "session.next.compaction.ended", "session.next.compaction.ended.1",
+    "session.compaction.ended", "session.compacted",
+])
+def test_v2_compaction_event_names_and_reconnect_history_dedup(tmp_path, event_type):
+    session_path = f"/api/session/{SESSION}"
+    history_ids = ["msg_old"]
+    history_limits = []
+    subscriptions = 0
+
+    def ended(message_id):
+        data = {"sessionID": SESSION, "messageID": message_id, "text": message_id, "timestamp": 1000}
+        if event_type == "session.next.compaction.ended.1":
+            return {"type": "sync", "syncEvent": {"type": event_type, "data": data}}
+        if event_type == "session.compacted":
+            return {"type": event_type, "data": {"sessionID": SESSION}}
+        return {"type": event_type, "data": data}
+
+    def respond(request):
+        nonlocal subscriptions
+        path = request.url.path
+        if path == "/api/info":
+            return httpx.Response(200, json={"version": "2.0.0"})
+        if path == session_path:
+            return httpx.Response(200, json={"id": SESSION, "directory": str(tmp_path)})
+        if path == f"{session_path}/message":
+            history_limits.append(int(request.url.params["limit"]))
+            return httpx.Response(200, json=[
+                {"id": item, "type": "compaction", "summary": item, "time": {"created": time}}
+                for time, item in enumerate(history_ids, 1)
+            ])
+        if path == "/api/event":
+            subscriptions += 1
+            frames = [ended("msg_old"), ended("msg_new")] if event_type != "session.compacted" else [ended("msg_new")]
+            return _sse([*frames, {"type": "session.execution.succeeded", "data": {"sessionID": SESSION}}])
+        if path == f"{session_path}/prompt":
+            if "msg_new" not in history_ids:
+                history_ids.append("msg_new")
+            return httpx.Response(204)
+        raise AssertionError(path)
+
+    async def run():
+        adapter = _adapter(tmp_path, respond)
+        assert [row["id"] for row in await adapter.get_history(session_id=SESSION)] == ["sys-cmp-msg_old"]
+        emit = AsyncMock()
+        for request_id in ("run-1", "run-2"):
+            await adapter.send_prompt(session_id=SESSION, text="Continue", request_id=request_id,
+                                      emit=emit, request_approval=AsyncMock())
+        [compacted] = [call.args[0] for call in emit.await_args_list if call.args[0]["type"] == "SessionCompacted"]
+        assert compacted["runId"] == "run-1" and compacted["messageId"] == "sys-cmp-msg_new"
+        assert compacted["systemEvent"]["detail"]["summary"] == "msg_new"
+        assert subscriptions == 2
+        assert history_limits[1:] == ([8, 8] if event_type == "session.compacted" else [])
+        assert (await adapter.get_history(session_id=SESSION))[-1]["id"] == compacted["messageId"]
+
+    asyncio.run(run())
+
+
+def test_v1_compaction_with_empty_summary_keeps_boundary():
+    row = {"info": {"id": "msg-summary", "role": "assistant", "summary": True}, "parts": []}
+    boundary = _opencode_compaction(row, event_id="evt-fallback")
+    assert boundary["id"] == "sys-cmp-msg-summary"
+    assert boundary["systemEvents"][0]["detail"].get("summary", "") == ""
+    del row["info"]["id"]
+    assert _opencode_compaction(row, event_id="evt-fallback")["id"] == "sys-cmp-evt-fallback"
 
 
 @pytest.mark.parametrize("info_status, generation, prefix", [(200, "2.x", "/api"), (404, "1.x", "")])

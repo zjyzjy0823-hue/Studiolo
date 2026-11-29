@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -30,11 +30,11 @@ from ..session_events import (
 )
 from .base import (
     AdapterProbe, ApprovalCallback, EventEmitter, build_todo_updated_event,
-    build_token_usage_event, build_tool_call_update, compaction_frame, compaction_record,
+    build_token_usage_event, build_tool_call_update, compaction_frame,
     extract_usage_counts, merge_prompt_with_attachments, prepare_session_dir,
 )
 from .hermes import HermesAdapter, _gateway_history, _hermes_context, _HISTORY_LIMIT
-from .hermes_replay import merge_transcript_snapshot, normalize_gateway_replay
+from .hermes_replay import merge_transcript_snapshot, normalize_gateway_replay, transcript_compaction
 from .jsonrpc import JsonRpcError
 
 
@@ -194,9 +194,7 @@ def _transcript_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         role = row.get("role")
         rid = row.get("row_id")
         if row.get("row_kind") == "compaction":
-            at = row.get("timestamp")
-            history.append(compaction_record(str(rid or at), at=int(at * 1000) if isinstance(at, (int, float)) else None,
-                                             summary=str(row.get("text") or "")))
+            history.append(transcript_compaction(row))
             continue
         if role == "tool":
             call_id = str(row.get("tool_call_id") or rid or f"tool-{len(history)}")
@@ -259,6 +257,7 @@ class HermesWsAdapter(HermesAdapter):
         self._sessions: dict[str, _Session] = {}
         self._runtime_sessions: dict[str, str] = {}
         self._active: dict[str, _Turn] = {}
+        self._seen_compactions: dict[str, set[str]] = {}
         self.on_session_event: Callable[[str, dict[str, Any]], None] | None = None
         self._session_running_cache: dict[str, _SessionRunningState] = {}
         self._session_running_probes: dict[str, asyncio.Task[_SessionRunningState]] = {}
@@ -467,7 +466,7 @@ class HermesWsAdapter(HermesAdapter):
 
     async def probe(self) -> AdapterProbe:
         caps = ("chat", "history", "approval", "worktree", "models", "cron", "files", "diff", "checkpoints",
-                "todos", "context-usage", "session-model", "session-effort")
+                "todos", "context-usage", "context-compact", "session-model", "session-effort")
         try:
             connection = await self._online(timeout=3)
             await connection.call("gateway.ping", timeout=3)
@@ -519,6 +518,11 @@ class HermesWsAdapter(HermesAdapter):
         if turn is not None:
             turn.events.put_nowait(params)
         elif self._session_cwds.get(sid) is not None and (callback := self.on_session_event):
+            if params.get("type") in ("session.info", "session.usage"):
+                payload = params.get("payload") or {}
+                usage = payload.get("usage")
+                if context := self._context({**payload, **usage} if isinstance(usage, dict) else payload):
+                    self._context_usage[sid] = context
             callback(sid, params)
 
     async def _notify_effort(self, sid: str, current: dict[str, Any]) -> None:
@@ -654,6 +658,7 @@ class HermesWsAdapter(HermesAdapter):
     async def read_session_replay(
         self, session_id: str, *, epoch: str | None, last_seq: int, limit: int,
         before_cursor: str | None = None, page_limit: int | None = None,
+        compactions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """An absent ready epoch permits the daemon to read its local side log."""
         try:
@@ -677,7 +682,13 @@ class HermesWsAdapter(HermesAdapter):
         replay_epoch, events = normalize_gateway_replay(session_id, gateway_epoch, frames)
         result = {"sessionId": session_id, "source": "gateway", "epoch": replay_epoch}
         if epoch is None:
-            snapshot = fold(events) if rows is None else merge_transcript_snapshot(session_id, rows, events)
+            if rows is not None:
+                self._remember_compactions(session_id, (transcript_compaction(row) for row in rows
+                                                       if row.get("row_kind") == "compaction"))
+            seen = self._seen_compactions.setdefault(session_id, set())
+            seen.update(payload["messageId"].removeprefix("sys-cmp-") for payload in compactions or [])
+            snapshot = (merge_transcript_snapshot(session_id, rows or [], events, compactions=compactions)
+                        if rows is not None or compactions else fold(events))
             max_messages = DEFAULT_WINDOW_MESSAGES if page_limit is None else page_limit
             max_turns = DEFAULT_WINDOW_TURNS if max_messages <= DEFAULT_WINDOW_MESSAGES else max_messages
             sliced = window_snapshot(
@@ -1031,6 +1042,7 @@ class HermesWsAdapter(HermesAdapter):
             session = await self._session(connection, session_id)
             history = await self._read_transcript(connection, session, limit)
             session.transcript = history
+            self._remember_compactions(session_id, history)
         return deepcopy(history[-limit:])
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -1197,6 +1209,7 @@ class HermesWsAdapter(HermesAdapter):
                 await connection.call("session.delete", {"session_id": session.stored_id})
             self._runtime_sessions.pop(session.runtime_id, None)
             for cache in (self._sessions, self._session_cwds, self._history, self._attachment_writes, self._context_usage,
+                          self._seen_compactions,
                           self._model_by_session, self._effort_current):
                 cache.pop(session_id, None)
             self._resume_cache.pop((session_id, True), None)
@@ -1216,13 +1229,43 @@ class HermesWsAdapter(HermesAdapter):
                 changed = bool(result.get("compressed"))
             if not changed:
                 return {"supported": True}
-            rows = await self._read_transcript(connection, session)
-            session.transcript = rows
-            for row in reversed(rows):
-                if row.get("systemEvents"):
-                    return compaction_frame(row)
-        summary = result.get("summary")
-        return compaction_frame(compaction_record(uuid4().hex, summary=summary if isinstance(summary, str) else ""))
+            return await self.compaction_from_transcript(session_id) or {"supported": True}
+
+    def _remember_compactions(self, sid: str, history: Iterable[dict[str, Any]]) -> None:
+        self._seen_compactions.setdefault(sid, set()).update(
+            row["id"].removeprefix("sys-cmp-") for row in history if row.get("systemEvents")
+        )
+
+    async def compaction_from_transcript(self, sid: str) -> dict[str, Any] | None:
+        session = self._sessions.get(sid)
+        connection = self._connection
+        if session is None or connection is None:
+            return None
+        before = self._context_usage.get(sid, {})
+        params = {"session_id": session.stored_id, "order": "latest", "limit": 8}
+        # The authority always includes compacted display rows and rejects extra RPC fields.
+        if not self._canonical:
+            params["include_compacted"] = "true"
+        try:
+            result = await connection.call("session.transcript", params, timeout=5)
+        except (*_TRANSPORT_ERRORS, JsonRpcError):
+            return None
+        seen = self._seen_compactions.setdefault(sid, set())
+        rows = [row for row in result.get("rows") or []
+                if isinstance(row, dict) and row.get("row_kind") == "compaction" and row.get("row_id") is not None]
+        latest = next((row for row in reversed(rows) if str(row["row_id"]) not in seen), None)
+        seen.update(str(row["row_id"]) for row in rows)
+        if latest is None:
+            return None
+        boundary = transcript_compaction(latest)
+        detail = boundary["systemEvents"][0]["detail"]
+        if "usedTokens" in before:
+            detail["beforeTokens"] = before["usedTokens"]
+        if before.get("capacityTokens"):
+            detail["capacityTokens"] = before["capacityTokens"]
+        if sid in self._active:
+            self._history[sid].append(boundary)
+        return compaction_frame(boundary)
 
     async def send_prompt(
         self,
@@ -1258,6 +1301,7 @@ class HermesWsAdapter(HermesAdapter):
                 turn.baseline = _usage_counts(await self._usage(connection, session))
             with suppress(JsonRpcError, TimeoutError):
                 session.transcript = await self._read_transcript(connection, session)
+                self._remember_compactions(sid, session.transcript)
             messages = deque(session.transcript, maxlen=_HISTORY_LIMIT)
             self._active[sid] = turn
             self._turns[sid] = (request_id, emit)
@@ -1425,6 +1469,12 @@ class HermesWsAdapter(HermesAdapter):
                 payload = {**payload, **payload["usage"]}
             session.info["usage"] = payload
             await self._emit_context(sid, turn, payload)
+        elif kind == "status.update":
+            if payload.get("kind") == "compacting":
+                await self._emit_turn(sid, turn, {"type": "SessionCompacting", "supported": True})
+            elif payload.get("kind") == "compacted":
+                if compacted := await self.compaction_from_transcript(sid):
+                    await self._emit_turn(sid, turn, compacted)
         elif kind == "approval.request":
             self._start_approval(sid, session, turn, payload, frame.get("rpc_id"))
         elif kind in ("approval.settled", "request.cancel"):

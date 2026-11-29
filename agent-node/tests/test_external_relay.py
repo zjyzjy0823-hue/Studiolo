@@ -7,6 +7,7 @@ import pytest
 from agent_node.adapters.hermes_ws import HermesWsAdapter
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon, map_external_gateway_event
+from agent_node.session_events import EventStore, SessionEventLog
 
 
 def _make_daemon(tmp_path, adapter):
@@ -30,6 +31,42 @@ def test_daemon_registers_on_session_event_idempotently(tmp_path):
     # 幂等：重复注册不叠加、仍为同一个绑定方法
     daemon._register_external_event_handlers()
     assert fake_adapter.on_session_event == first_handler
+
+
+def test_external_hermes_compaction_requires_evidence_and_keeps_the_external_run(tmp_path):
+    async def run():
+        adapter = HermesWsAdapter((tmp_path,))
+        daemon = _make_daemon(tmp_path, adapter)
+        daemon._session_event_log = SessionEventLog(EventStore(tmp_path / "compaction.sqlite"))
+        socket = daemon._ws = AsyncMock()
+        event = {"type": "status.update", "payload": {"kind": "compacted"}}
+        adapter.compaction_from_transcript = AsyncMock(side_effect=[
+            None,
+            {"type": "SessionCompacted", "supported": True, "messageId": "sys-cmp-42",
+             "systemEvent": {"kind": "compacted", "at": 110_000, "detail": {"summary": "Summary"}}},
+            None,
+        ])
+        try:
+            adapter.on_session_event("external-session", event)
+            await asyncio.gather(*daemon._external_event_tasks)
+            assert not daemon._external_run_ids
+            socket.send.assert_not_awaited()
+
+            adapter.on_session_event("external-session", {"type": "message.start", "payload": {}})
+            run_id = daemon._external_run_ids["external-session"]
+            for _ in range(2):
+                adapter.on_session_event("external-session", event)
+                await asyncio.gather(*daemon._external_event_tasks)
+            [call] = socket.send.await_args_list
+            frame = json.loads(call.args[0])
+            assert (frame["messageId"], frame["runId"]) == ("sys-cmp-42", run_id)
+            assert adapter.compaction_from_transcript.await_count == 3
+            snapshot = daemon._session_event_log.store.snapshot("external-session", daemon._session_event_log.epoch)
+            assert snapshot.messages[0]["id"] == "sys-cmp-42"
+        finally:
+            daemon._session_event_log.store.close()
+
+    asyncio.run(run())
 
 
 def test_map_external_gateway_event_six_event_types():

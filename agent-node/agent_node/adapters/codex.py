@@ -47,6 +47,10 @@ SETTLED_TURN_LIMIT = 50
 SETTLED_TURN_TTL_SECONDS = 30 * 60
 
 
+def _is_context_compaction(item: dict[str, Any]) -> bool:
+    return str(item.get("type") or "").lower() == "contextcompaction"
+
+
 def _parse_codex_version(text: str) -> tuple[int, int, int] | None:
     match = re.match(r"\s*(?:codex-cli\s+)?([0-9]+)\.([0-9]+)\.([0-9]+)(?=$|[\s+-])", text)
     if match is None:
@@ -256,7 +260,7 @@ def _read_rollout_messages(path: Path, session_id: str, limit: int) -> list[dict
                     text = "".join(p.get("text", "") for p in item.get("content") or [] if isinstance(p, dict))
                     if text:
                         items.append({"role": "assistant", "text": text})
-                elif item.get("type") == "ContextCompaction" and item.get("id"):
+                elif _is_context_compaction(item) and item.get("id"):
                     items.append(compaction_record(str(item["id"]), at=0))
             elif kind in ("user_message", "agent_message") and isinstance(event.get("message"), str):
                 role = "user" if kind == "user_message" else "assistant"
@@ -284,6 +288,8 @@ class CodexAdapter(AgentAdapter):
         self._turns: dict[str, ActiveTurn] = {}
         self._settled_turns: OrderedDict[tuple[str, str], SettledTurn] = OrderedDict()
         self._compactions: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._seen_compactions: set[str] = set()
+        self.on_external_compaction: EventEmitter | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._quota_lock = asyncio.Lock()
@@ -724,7 +730,7 @@ class CodexAdapter(AgentAdapter):
                     )
                 elif itype == "agentMessage":
                     pending_text.append(str(item.get("text") or ""))
-                elif itype == "contextCompaction" and item.get("id"):
+                elif _is_context_compaction(item) and item.get("id"):
                     _flush_assistant()
                     completed = turn.get("completedAt") or turn.get("startedAt")
                     messages.append(compaction_record(str(item["id"]), at=int(completed * 1000) if isinstance(completed, (int, float)) else 0))
@@ -919,21 +925,46 @@ class CodexAdapter(AgentAdapter):
             message = error.get("message") if isinstance(error, dict) else error
             logger.warning("Codex error for thread %s (willRetry=%s): %s", thread_id, params.get("willRetry"), message)
         completion = self._compactions.get(thread_id)
-        if completion and not completion.done() and method == "item/completed":
-            item = params.get("item") or {}
-            if item.get("type") == "contextCompaction" and item.get("id"):
-                completion.set_result(compaction_frame(compaction_record(str(item["id"]))))
-                return
         if completion and not completion.done() and method == "turn/completed":
             turn_data = params.get("turn") or {}
             if turn_data.get("status") in ("failed", "interrupted"):
                 completion.set_result({"supported": True, "message": "Codex 未完成上下文压缩"})
         await self._dispatch_notification(thread_id, self._turns.get(thread_id), method, params, buffer_early=True)
 
+    async def _complete_compaction(
+        self, thread_id: str, active: ActiveTurn | None, item_id: str, params: dict[str, Any], buffer_early: bool,
+    ) -> None:
+        if item_id in self._seen_compactions:
+            return
+        frame = compaction_frame(compaction_record(item_id))
+        completion = self._compactions.get(thread_id)
+        if completion is not None and not completion.done():
+            self._seen_compactions.add(item_id)
+            completion.set_result(frame)
+        elif active is not None and not active.done.done():
+            if buffer_early and not active.ready:
+                active.early.append(("item/completed", params))
+                return
+            self._seen_compactions.add(item_id)
+            await active.emit({**frame, "sessionId": thread_id, "runId": active.run_id, "requestId": active.request_id})
+        elif self.on_external_compaction is not None:
+            run_id = params.get("turnId") or params.get("turn_id")
+            self._seen_compactions.add(item_id)
+            await self.on_external_compaction({
+                **frame, "provider": self.provider, "sessionId": thread_id,
+                **({"runId": str(run_id)} if run_id else {}),
+            })
+
     async def _dispatch_notification(
         self, thread_id: str, active: ActiveTurn | None, method: str, params: dict[str, Any], *,
         buffer_early: bool = False,
     ) -> None:
+        if method == "item/completed":
+            item = params.get("item")
+            if isinstance(item, dict) and _is_context_compaction(item):
+                if thread_id and item.get("id"):
+                    await self._complete_compaction(thread_id, active, str(item["id"]), params, buffer_early)
+                return
         notified_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         event_turn_id = params.get("turnId") or params.get("turn_id") or notified_turn.get("id")
         if method == "thread/tokenUsage/updated" and not event_turn_id:
@@ -1042,9 +1073,6 @@ class CodexAdapter(AgentAdapter):
         elif method == "item/completed":
             item = params.get("item") or {}
             itype = str(item.get("type") or "")
-            if itype == "contextCompaction" and item.get("id"):
-                await emit(compaction_frame(compaction_record(str(item["id"]))))
-                return
             if itype in ("commandExecution", "fileChange", "mcpToolCall"):
                 call_id = str(item.get("id") or uuid4().hex[:8])
                 tmeta = turn.tools.pop(call_id, {})

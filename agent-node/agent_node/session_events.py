@@ -40,9 +40,9 @@ _EVENT_TYPES = frozenset({
     "message.assistant.delta", "message.assistant.completed",
     "thought.delta", "thought.completed", "tool.call.started", "tool.call.updated",
     "tool.call.completed", "approval.requested", "approval.resolved",
-    "session.running", "notice", "snapshot.ready",
+    "session.running", "notice", "snapshot.ready", "context.compacted",
 })
-_TURN_TYPES = _EVENT_TYPES - {"session.created", "session.running", "notice", "snapshot.ready"}
+_TURN_TYPES = _EVENT_TYPES - {"session.created", "session.running", "notice", "snapshot.ready", "context.compacted"}
 _NODE_EPOCH = str(uuid4())
 MAX_SESSION_SEQ = (1 << 63) - 1
 DEFAULT_WINDOW_TURNS = 40
@@ -223,6 +223,18 @@ class EventStore:
         # A single SQLite read fixes the snapshot boundary even while frames are being appended.
         return fold(self.events_since(session_id, epoch, 0, limit=MAX_SESSION_SEQ))
 
+    def recorded_compactions(self, session_id: str, provider: str) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT payload FROM session_events
+                   WHERE session_id = ? AND participant_id = ? AND type = 'context.compacted'
+                   ORDER BY at, seq""",
+                (session_id, provider),
+            ).fetchall()
+        return [json.loads(payload) for (payload,) in rows]
+
     def max_seq(self, session_id: str, epoch: str) -> int:
         with self._connection() as db:
             return db.execute(
@@ -272,6 +284,7 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
     assistants: dict[str, dict[str, Any]] = {}
     calls: dict[tuple[str, str], dict[str, Any]] = {}
     approvals: dict[tuple[str, str], dict[str, Any]] = {}
+    compactions: dict[str, dict[str, Any]] = {}
     completed_text: set[tuple[str, str]] = set()
 
     for event in events:
@@ -287,6 +300,17 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
             snapshot.runId = payload.get("runId") if snapshot.running else None
         elif kind == "notice":
             snapshot.notices.append({**payload, **attrs, "at": event["at"]})
+        elif kind == "context.compacted":
+            message_id = payload["messageId"]
+            system_event = payload["systemEvent"]
+            if message_id in compactions:
+                compactions[message_id]["detail"].update(system_event["detail"])
+            else:
+                compactions[message_id] = system_event
+                snapshot.messages.append({
+                    **attrs, "id": message_id, "role": "system", "text": "", "toolCalls": [],
+                    "createdAt": system_event["at"], "systemEvents": [system_event],
+                })
         elif kind == "snapshot.ready":
             snapshot.upToSeq = payload["upToSeq"]
         elif kind in ("turn.started", "turn.ended"):
@@ -667,6 +691,14 @@ class SessionEventLog:
                 "level": frame.get("level") or "info", "text": frame.get("text") or "",
                 "source": frame.get("source") or provider,
             }))
+        elif kind == "SessionCompacted":
+            system_event, message_id = frame.get("systemEvent"), frame.get("messageId")
+            if (not isinstance(message_id, str) or not message_id or not isinstance(system_event, dict)
+                    or system_event.get("kind") != "compacted" or not isinstance(system_event.get("detail"), dict)
+                    or type(system_event.get("at")) is not int):
+                return
+            turn_id = run_id or frame.get("turnId")
+            events.append(("context.compacted", {"messageId": message_id, "systemEvent": system_event}))
         elif kind == "Failed" and not (run_id or frame.get("turnId") or prompt):
             turn_id = None
             events.append(("notice", {"level": "error", "text": frame.get("message") or "", "source": provider}))

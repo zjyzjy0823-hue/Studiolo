@@ -113,6 +113,7 @@ ALLOWED_NODE_EVENTS = frozenset({
     "SessionHistory",
     "SessionStreamReplay",
     "ActiveRunsSnapshot",
+    "SessionCompacting",
     "SessionCompacted",
     "TerminalPreview",
     "RunStopStatus",

@@ -1,13 +1,14 @@
 """Project Hermes' native replay and durable transcript into session snapshots."""
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from typing import Any, cast
 
 from ..session_events import MAX_SESSION_SEQ, SessionEvent, SessionEventUpdate, Snapshot, fold, validate_event
+from .base import compaction_frame, compaction_record
 
 
 def normalize_gateway_replay(
@@ -249,11 +250,21 @@ class _TranscriptTurn:
 
 
 def _transcript_role(row: dict[str, Any]) -> str | None:
-    if row.get("row_kind") == "compaction" or row.get("display_kind") == "hidden":
+    if row.get("row_kind") == "compaction":
+        return "compaction"
+    if row.get("display_kind") == "hidden":
         return None
     if _identifier(row.get("tool_call_id")) is not None:
         return "tool"
     return row.get("role")
+
+
+def transcript_compaction(row: dict[str, Any]) -> dict[str, Any]:
+    at = row.get("timestamp")
+    row_id = row.get("row_id")
+    return compaction_record(str(row_id if row_id is not None else at),
+                             at=int(at * 1000) if isinstance(at, (int, float)) else None,
+                             summary=str(row.get("text") or ""))
 
 
 def _assistant_completed(row: dict[str, Any]) -> bool:
@@ -264,10 +275,13 @@ def _assistant_completed(row: dict[str, Any]) -> bool:
                  or not (row.get("tool_calls") or row.get("toolCalls"))))
 
 
-def _transcript_turns(rows: list[dict[str, Any]]) -> Iterator[_TranscriptTurn]:
+def _transcript_turns(rows: Iterable[dict[str, Any]]) -> Iterator[_TranscriptTurn]:
     turn = _TranscriptTurn()
     for row in rows:
         role = _transcript_role(row)
+        if role == "compaction":
+            turn.rows.append(row)
+            continue
         if role not in ("user", "assistant", "tool"):
             continue
         turn_id = _identifier(row.get("turnId")) or _identifier(row.get("turn_id"))
@@ -301,7 +315,13 @@ def _transcript_updates(turn: _TranscriptTurn) -> Iterator[tuple[str, dict[str, 
     declarations: dict[str, dict[str, Any]] = {}
     for row in turn.rows:
         role = _transcript_role(row)
-        if role == "user":
+        if role == "compaction":
+            if event := row.get("compaction_event"):
+                yield "context.compacted", event
+            else:
+                frame = compaction_frame(transcript_compaction(row))
+                yield "context.compacted", {"messageId": frame["messageId"], "systemEvent": frame["systemEvent"]}
+        elif role == "user":
             yield "message.user", _transcript_text(row)
         elif role == "assistant":
             tools = row.get("tool_calls") or row.get("toolCalls") or []
@@ -396,11 +416,53 @@ def _open_replay_turn(events: list[SessionEvent]) -> str | None:
     return None
 
 
-def merge_transcript_snapshot(session_id: str, rows: list[dict[str, Any]], events: list[SessionEvent]) -> Snapshot:
+def _restore_logged_compactions(
+    rows: list[dict[str, Any]], compactions: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    """The REST display transcript can omit handoffs present in the gateway transcript."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for payload in compactions:
+        row_id = payload["messageId"].removeprefix("sys-cmp-")
+        system_event = payload["systemEvent"]
+        prior = by_id.get(row_id)
+        if prior:
+            system_event = {**system_event, "detail": {**prior["systemEvent"]["detail"], **system_event["detail"]}}
+        by_id[row_id] = {**payload, "systemEvent": system_event}
+    explicit = {str(row.get("row_id")) for row in rows if row.get("row_kind") == "compaction"}
+    physical = {str(row.get("row_id", row.get("id"))) for row in rows}
+    remaining = iter(sorted((payload["systemEvent"]["at"], row_id, payload)
+                            for row_id, payload in by_id.items() if row_id not in physical))
+    next_boundary = next(remaining, None)
+
+    for row in rows:
+        timestamp = row.get("timestamp")
+        while (next_boundary is not None and isinstance(timestamp, (int, float))
+               and next_boundary[0] < timestamp * 1000):
+            yield {"row_kind": "compaction", "compaction_event": next_boundary[2]}
+            next_boundary = next(remaining, None)
+        row_id = str(row.get("row_id", row.get("id")))
+        payload = by_id.pop(row_id, None) if row_id not in explicit or row.get("row_kind") == "compaction" else None
+        if payload:
+            if row.get("row_kind") == "compaction":
+                row = {**row, "compaction_event": payload}
+            else:
+                yield {"row_kind": "compaction", "compaction_event": payload}
+        yield row
+    if next_boundary is not None:
+        yield {"row_kind": "compaction", "compaction_event": next_boundary[2]}
+    for _, _, payload in remaining:
+        yield {"row_kind": "compaction", "compaction_event": payload}
+
+
+def merge_transcript_snapshot(
+    session_id: str, rows: list[dict[str, Any]], events: list[SessionEvent],
+    *, compactions: list[dict[str, Any]] | None = None,
+) -> Snapshot:
     """Merge a durable transcript with a retained gateway replay window."""
     replay = fold(events)
     running_turn = replay.runId or _open_replay_turn(events)
-    turns = list(_transcript_turns(rows))
+    transcript = _restore_logged_compactions(rows, compactions) if compactions else rows
+    turns = list(_transcript_turns(transcript))
     updates = [list(_transcript_updates(turn)) for turn in turns]
     matched = _matching_replay_turns(turns, updates, events, running_turn)
     reserved = {event["turnId"] for event in events} | {turn.turn_id for turn in turns}
@@ -409,10 +471,18 @@ def merge_transcript_snapshot(session_id: str, rows: list[dict[str, Any]], event
     history_events: list[SessionEvent] = []
     ordinal = 0
     for index, turn in enumerate(turns):
-        if not turn.completed:
-            continue
-        ordinal += 1
-        if turn.running or (running_turn is not None and matched.get(index) == running_turn):
+        if turn.completed:
+            ordinal += 1
+        include_turn = turn.completed and not turn.running and (
+            running_turn is None or matched.get(index) != running_turn
+        )
+        if not include_turn:
+            for kind, payload in updates[index]:
+                if kind == "context.compacted":
+                    history_events.append(SessionEvent(
+                        sessionId=session_id, epoch="transcript", seq=len(history_events) + 1,
+                        turnId=None, participantId="hermes", at=0, type=kind, payload=payload,
+                    ))
             continue
         turn_key = turn.turn_id or f"t{ordinal}"
         if turn.turn_id is None:
@@ -440,7 +510,7 @@ def merge_transcript_snapshot(session_id: str, rows: list[dict[str, Any]], event
     tail_turns: dict[str, dict[str, Any]] = {}
     for event in events:
         turn_key, kind = event["turnId"], event["type"]
-        if turn_key in covered:
+        if turn_key in covered and kind != "context.compacted":
             continue
         if turn_key is not None:
             tail_turns.setdefault(turn_key, {"turnId": turn_key, "participantId": event["participantId"],
@@ -454,7 +524,14 @@ def merge_transcript_snapshot(session_id: str, rows: list[dict[str, Any]], event
     tail = fold(tail_events)
     tail_turns.update((turn["turnId"], turn) for turn in tail.turns)
     tail.turns = history.turns + list(tail_turns.values())
-    tail.messages = history.messages + tail.messages
+    boundaries = {row["id"]: row for row in history.messages if row.get("systemEvents")}
+    for row in tail.messages:
+        existing = boundaries.get(row.get("id"))
+        if existing:
+            existing["systemEvents"][0]["detail"].update(row["systemEvents"][0]["detail"])
+        else:
+            history.messages.append(row)
+    tail.messages = history.messages
     if running_turn is not None:
         tail.running, tail.runId = True, running_turn
     tail.lastSeq = replay.lastSeq

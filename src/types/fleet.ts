@@ -467,7 +467,15 @@ export interface PermissionRequestCard {
 export interface ChatSystemEvent {
   kind: 'compacted' | 'handoff' | 'reconnected'
   at: number
-  detail: { summary?: string; retainedTurns?: number; sourceSessionKey?: string }
+  detail: {
+    summary?: string
+    retainedTurns?: number
+    sourceSessionKey?: string
+    beforeTokens?: number
+    afterTokens?: number
+    capacityTokens?: number
+    inferred?: boolean
+  }
 }
 
 export interface ChatMessage {

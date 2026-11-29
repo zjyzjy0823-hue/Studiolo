@@ -209,6 +209,86 @@ test('会话快照保留历史、去重压缩事件，并将快照分界线留�
   assert.equal(systemEventLabel(compact.systemEvents[0]), '上下文已压缩 · 保留最近 2 轮')
 })
 
+test('压缩标签区分完整用量、压缩前用量和推断事件', () => {
+  const event = detail => ({ kind: 'compacted', at: 1, detail })
+  const before = { beforeTokens: 142_000 }
+  const both = { ...before, afterTokens: 48_000, capacityTokens: 200_000 }
+  assert.equal(systemEventLabel(event(both)), '上下文已压缩 · 142k → 48k（71% → 24%）')
+  assert.equal(systemEventLabel(event(before)), '上下文已压缩 · 压缩前 142k')
+  assert.equal(systemEventLabel(event({ ...both, inferred: true })), '上下文用量骤降 · 约 142k → 48k（可能已自动压缩）')
+})
+
+test('压缩进度为瞬态，同 ID 用量更新保留卡片位置', async t => {
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { useFleetStore, sessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: () => null, removeItem() {} },
+  })
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+  const pinia = createPinia()
+  t.after(() => disposePinia(pinia))
+  const fleet = useFleetStore(pinia)
+  const session = { nodeId: 'node', provider: 'hermes', sessionId: 'compaction-test' }
+  const key = sessionKey(session.nodeId, session.provider, session.sessionId)
+  fleet.sessionsByKey = { [key]: { ...session, title: 'Compaction test', cwd: '' } }
+  let now = 100_000
+  t.mock.method(Date, 'now', () => now)
+  const receive = frame => fleet.handleWsEvent({ ...session, runId: 'run', ...frame })
+  const messages = () => fleet.messagesBySession[key] ?? []
+  const boundary = () => messages().find(message => message.id === 'sys-cmp-42')
+  receive({ type: 'Accepted', requestId: 'request' })
+  const beforeProgress = messages().map(message => message.id)
+  receive({ type: 'SessionCompacting', supported: true })
+  assert.equal(fleet.contextCompacting[key], true)
+  assert.deepEqual(messages().map(message => message.id), beforeProgress)
+
+  const frame = {
+    type: 'SessionCompacted', messageId: 'sys-cmp-42',
+    systemEvent: { kind: 'compacted', at: now, detail: { summary: 'Saved', beforeTokens: 142_000 } },
+  }
+  receive(frame)
+  assert.equal(fleet.contextCompacting[key], undefined)
+  receive({ type: 'TextDelta', text: 'Continued' })
+  const initialOrder = messages().map(message => message.id)
+  const update = { afterTokens: 48_000, capacityTokens: 200_000 }
+  receive({ ...frame, systemEvent: { ...frame.systemEvent, detail: update } })
+  assert.deepEqual(messages().map(message => message.id), initialOrder)
+  assert.deepEqual(boundary().systemEvents[0].detail, { ...frame.systemEvent.detail, ...update })
+
+  const pendingFrame = { ...frame, messageId: 'sys-cmp-43', systemEvent: { ...frame.systemEvent, detail: { beforeTokens: 110_000 } } }
+  receive(pendingFrame)
+  const beforeUsage = messages().map(message => message.id)
+  now += 29_000
+  receive({ type: 'ContextUsage', contextUsage: { usedTokens: 46_000, capacityTokens: 200_000, source: 'reported' } })
+  assert.deepEqual(messages().map(message => message.id), beforeUsage)
+  assert.equal(messages().find(message => message.id === 'sys-cmp-43').systemEvents[0].detail.afterTokens, 46_000)
+  assert.equal(boundary().systemEvents[0].detail.afterTokens, 48_000)
+
+  receive({ ...pendingFrame, messageId: 'sys-cmp-44' })
+  now += 31_000
+  receive({ type: 'ContextUsage', contextUsage: { usedTokens: 44_000, source: 'reported' } })
+  assert.equal(messages().find(message => message.id === 'sys-cmp-44').systemEvents[0].detail.afterTokens, undefined)
+  const historyCard = { ...boundary(), systemEvents: [{ ...frame.systemEvent, detail: { summary: 'Saved' } }] }
+  const [merged] = mergeHistoryBoundaries([boundary()], [historyCard])
+  assert.deepEqual(merged.systemEvents[0].detail, boundary().systemEvents[0].detail)
+
+  receive({ type: 'SessionCompacting', supported: true })
+  receive({ type: 'Completed', text: 'Done' })
+  assert.equal(fleet.contextCompacting[key], undefined)
+  receive({ type: 'SessionCompacting', supported: true })
+  assert.equal(fleet.contextCompacting[key], undefined)
+})
+
 test('epoch 快照恢复待处理表单、审批和 todo，并清除本会话过期状态', async t => {
   const server = await createServer({
     configFile: false,

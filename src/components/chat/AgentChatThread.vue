@@ -16,6 +16,7 @@ import {
   readTurnTestResult,
   repliedUserMessageIds,
   shouldConvertToPastedBlock,
+  compactionTokenChange,
   systemEventLabel,
 } from '../../services/chatHelpers'
 import {
@@ -2632,6 +2633,7 @@ async function retryTurn(msg: ChatMessage) {
               <div class="context-event-detail">
                 <p v-if="event.detail.summary">{{ event.detail.summary }}</p>
                 <p v-else-if="event.kind === 'compacted'">该代理未提供可读的压缩摘要。</p>
+                <p v-if="compactionTokenChange(event)">{{ compactionTokenChange(event) }}</p>
                 <button type="button" class="context-event-original" @click="openRawHistory(row.msg.id, event.detail.sourceSessionKey)">
                   查看原始记录 <OpusIcon name="external" />
                 </button>
@@ -3081,6 +3083,9 @@ async function retryTurn(msg: ChatMessage) {
         </button>
       </Transition>
 
+      <div v-if="isStreaming && effectiveKey && fleet.contextCompacting[effectiveKey]" class="interrupted-bar" role="status">
+        <span class="interrupted-txt">正在压缩上下文…</span>
+      </div>
       <div v-if="stopStatus?.requestId || stopStatus?.message || (isInterrupted && !isStreaming)" class="interrupted-bar" role="status">
         <span class="interrupted-txt">{{ stopStatus?.message ||
           (stopStatus?.state === 'accepted' ? '节点已收到请求，等待代理停止' : stopStatus?.requestId ? '正在发送停止请求…' : '上次生成已中断') }}</span>

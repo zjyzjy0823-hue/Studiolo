@@ -23,7 +23,10 @@ from uuid import uuid4
 import uvicorn
 import websockets
 
-from .adapters.base import AgentAdapter, ApprovalCallback, EventEmitter, merge_prompt_with_attachments
+from .adapters.base import (
+    AgentAdapter, ApprovalCallback, EventEmitter, compaction_frame, compaction_record, merge_prompt_with_attachments,
+)
+from .adapters.codex import CodexAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.hermes_ws import HermesWsAdapter, ProviderError, ResumeTimeoutError
 from .adapters.jsonrpc import JsonRpcError
@@ -144,6 +147,22 @@ class ExternalProcessEvents:
     started: set[str] = field(default_factory=set)
 
 
+@dataclass
+class CompactionUsage:
+    prev_used: int | None = None
+    prev_capacity: int | None = None
+    prev_model: str | None = None
+    prev_estimated: bool | None = None
+    turns_seen: int = 0
+    last_authoritative_at: float | None = None
+    last_manual_compact_at: float = -math.inf
+    last_model_change_at: float | None = None
+    model: str | None = None
+    run_id: str | None = None
+    authoritative_run_id: str | None = None
+    inferred_run_id: str | None = None
+
+
 def _coerce_external_id(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value
@@ -214,6 +233,10 @@ def map_external_gateway_event(
             "sessionId": session_id,
             "provider": provider,
         }
+
+    if event_type == "status.update" and payload.get("kind") == "compacted":
+        # Internal routing marker. Only the transcript can confirm a boundary.
+        return {"type": "SessionCompacted", "runId": run_id, "sessionId": session_id, "provider": provider}
 
     if event_type == "status.update" and payload.get("kind") == "process":
         text = payload.get("text")
@@ -391,6 +414,7 @@ class AgentNodeDaemon:
         self._checkpoint_order: dict[tuple[str, str], list[str]] = {}
         self._active_runs: set[tuple[str, str]] = set()
         self._compacting_sessions: set[tuple[str, str]] = set()
+        self._compaction_usage: dict[tuple[str, str], CompactionUsage] = {}
         self._session_streams: OrderedDict[tuple[str, str], SessionStream] = OrderedDict()
         self._command_db = (staging_dir or Path.home() / ".studiolo" / "agent-node") / "chat-commands.sqlite3"
         self._project_permissions_file = self._command_db.with_name("project-permissions.json")
@@ -445,6 +469,11 @@ class AgentNodeDaemon:
         for adapter in self.adapters.values():
             if isinstance(adapter, HermesWsAdapter):
                 adapter.on_session_event = self._on_external_session_event
+            elif isinstance(adapter, CodexAdapter):
+                adapter.on_external_compaction = self._on_external_codex_compaction
+
+    async def _on_external_codex_compaction(self, frame: dict[str, Any]) -> None:
+        self._queue_external_frame(self._ws, frame)
 
     def _next_external_run_id(self, session_id: str, params: dict[str, Any]) -> str:
         existing = self._external_run_ids.get(session_id)
@@ -499,9 +528,22 @@ class AgentNodeDaemon:
         try:
             await self._send_ws(ws, frame, forward=ws is not None)
         except (OSError, websockets.ConnectionClosed):
-            _LOG.debug("External Hermes frame dropped on closed Core websocket")
+            _LOG.debug("External frame dropped on closed Core websocket")
         except Exception:
-            _LOG.debug("Failed to forward external Hermes session event", exc_info=True)
+            _LOG.debug("Failed to forward external session event", exc_info=True)
+
+    async def _confirm_external_hermes_compaction(
+        self, session_id: str, params: dict[str, Any], run_id: str | None,
+    ) -> None:
+        try:
+            hermes = self.adapters.get("hermes")
+            if isinstance(hermes, HermesWsAdapter) and (frame := await hermes.compaction_from_transcript(session_id)):
+                run_id = run_id or self._next_external_run_id(session_id, params)
+                await self._dispatch_external_frame(self._ws, {
+                    **frame, "provider": "hermes", "sessionId": session_id, "runId": run_id,
+                })
+        except Exception:
+            _LOG.debug("Failed to confirm external Hermes compaction", exc_info=True)
 
     def _on_external_session_event(self, session_id: str, params: dict[str, Any]) -> None:
         try:
@@ -525,6 +567,12 @@ class AgentNodeDaemon:
             run_id = self._external_run_ids.get(session_id)
             frame = map_external_gateway_event(session_id, params, run_id or "__probe__")
             if frame is None:
+                return
+            if frame["type"] == "SessionCompacted":
+                if ("hermes", session_id) not in self._compacting_sessions:
+                    task = asyncio.create_task(self._confirm_external_hermes_compaction(session_id, params, run_id))
+                    self._external_event_tasks.add(task)
+                    task.add_done_callback(self._external_event_tasks.discard)
                 return
             event_is_chunk = event_type == "agent.terminal.output"
             event_is_status = event_type == "status.update"
@@ -777,26 +825,83 @@ class AgentNodeDaemon:
         stream: SessionStream | None = None, provider: str | None = None,
     ) -> None:
         async with self._send_lock:
-            if self._session_event_log is not None:
-                event_frame = {"provider": provider, **frame} if provider is not None else frame
-                await asyncio.to_thread(self._session_event_log.record, event_frame, prompt)
-            if not forward:
-                return
-            if stream is not None:
-                frame = stream.append(frame)
             if provider is not None:
                 frame = {"provider": provider, **frame}
-            sequence = frame.get("seq")
-            audit_event(
-                "node",
-                session_id=frame.get("sessionId"),
-                run_id=frame.get("runId"),
-                stream_id=frame.get("streamId"),
-                seq=sequence if sequence is not None else frame.get("sequence"),
-                event_type=frame.get("type"),
-                call_id=frame.get("callId"),
-            )
-            await ws.send(json.dumps(frame, ensure_ascii=False))
+            inferred = self._observe_compaction_usage(frame)
+            events = (frame, inferred) if inferred is not None else (frame,)
+            for event in events:
+                if self._session_event_log is not None:
+                    await asyncio.to_thread(self._session_event_log.record, event, prompt)
+                if not forward:
+                    continue
+                if stream is not None:
+                    event = stream.append(event)
+                sequence = event.get("seq")
+                audit_event(
+                    "node",
+                    session_id=event.get("sessionId"),
+                    run_id=event.get("runId"),
+                    stream_id=event.get("streamId"),
+                    seq=sequence if sequence is not None else event.get("sequence"),
+                    event_type=event.get("type"),
+                    call_id=event.get("callId"),
+                )
+                await ws.send(json.dumps(event, ensure_ascii=False))
+
+    def _observe_compaction_usage(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        kind, provider, sid = (frame.get(field) for field in ("type", "provider", "sessionId"))
+        if (not isinstance(provider, str) or not isinstance(sid, str) or not provider or not sid
+                or kind not in ("Accepted", "ContextUsage", "SessionCompacted")):
+            return None
+        key = (provider, sid)
+        state = self._compaction_usage.setdefault(key, CompactionUsage())
+        now = time.monotonic()
+        run_id = frame.get("runId")
+        if kind == "SessionCompacted":
+            event = frame.get("systemEvent") or {}
+            if event.get("kind") == "compacted" and not event.get("detail", {}).get("inferred"):
+                state.last_authoritative_at = now
+                state.authoritative_run_id = run_id or state.run_id
+            return None
+        if kind == "Accepted" and run_id and run_id != state.run_id:
+            state.run_id = run_id
+            state.turns_seen += 1
+        if kind == "ContextUsage" and run_id and state.run_id and run_id != state.run_id:
+            return None
+
+        usage = frame.get("contextUsage")
+        usage = usage if isinstance(usage, dict) else {}
+        model = usage.get("model") or frame.get("currentModel")
+        if isinstance(model, str) and model and model != state.model:
+            state.last_model_change_at = now
+            state.model = model
+            state.prev_used = None
+        curr_used = usage.get("usedTokens")
+        if kind != "ContextUsage" or type(curr_used) is not int or curr_used < 0:
+            return None
+        curr_capacity = usage.get("capacityTokens")
+        curr_estimated = usage.get("estimated", usage.get("source") == "estimated")
+        prev_used = state.prev_used
+        same_context = (state.prev_model == state.model and state.prev_capacity == curr_capacity
+                        and state.prev_estimated == curr_estimated)
+        state.prev_used, state.prev_capacity = curr_used, curr_capacity
+        state.prev_model, state.prev_estimated = state.model, curr_estimated
+        if (provider != "antigravity" or not run_id or run_id != state.run_id
+                or state.turns_seen < 2 or prev_used is None or prev_used < 24_000
+                or not same_context or key in self._compacting_sessions
+                or now - state.last_manual_compact_at < 15
+                or state.authoritative_run_id == run_id or state.inferred_run_id == run_id):
+            return None
+        delta = prev_used - curr_used
+        if delta < 16_000 or delta / prev_used < 0.30:
+            return None
+        state.inferred_run_id = run_id
+        row = compaction_record(f"turn-{run_id}")
+        detail = row["systemEvents"][0]["detail"]
+        detail.update(beforeTokens=prev_used, afterTokens=curr_used, inferred=True)
+        if curr_capacity:
+            detail["capacityTokens"] = curr_capacity
+        return {**compaction_frame(row), "provider": provider, "sessionId": sid, "runId": run_id}
 
     def _claim_prompt_command(self, command_id: str) -> bool:
         self._command_db.parent.mkdir(parents=True, exist_ok=True)
@@ -1020,6 +1125,8 @@ class AgentNodeDaemon:
         if provider == "hermes" and isinstance(hermes, HermesWsAdapter) and (not is_snapshot or epoch is None):
             try:
                 async with asyncio.timeout(40):
+                    compactions = (await asyncio.to_thread(log.store.recorded_compactions, session_id, provider)
+                                   if epoch is None else None)
                     replay = await hermes.read_session_replay(
                         session_id,
                         epoch=epoch,
@@ -1027,6 +1134,7 @@ class AgentNodeDaemon:
                         limit=limit,
                         before_cursor=before_cursor,
                         page_limit=older_limit,
+                        compactions=compactions,
                     )
             except ResumeTimeoutError as exc:
                 return {**result, "source": "gateway", "code": exc.code, "error": str(exc)}
@@ -2046,6 +2154,7 @@ class AgentNodeDaemon:
                         pass
                 self._session_cwds.pop((provider, sid), None)
                 self._session_streams.pop((provider, sid), None)
+                self._compaction_usage.pop((provider, sid), None)
                 self._session_allowed_commands.pop((provider, sid), None)
                 if provider == "hermes":
                     self._external_run_ids.pop(sid, None)
@@ -2060,10 +2169,13 @@ class AgentNodeDaemon:
                 if self._session_busy(key):
                     raise ValueError("请等待当前会话任务结束后再压缩")
                 self._compacting_sessions.add(key)
+                usage = self._compaction_usage.setdefault(key, CompactionUsage())
+                usage.last_manual_compact_at = time.monotonic()
                 try:
                     res = await adapter.compact_session(session_id=sid)
                 finally:
                     self._compacting_sessions.discard(key)
+                    usage.last_manual_compact_at = time.monotonic()
                 await send_back(
                     {
                         "type": "SessionCompacted",
@@ -2211,11 +2323,8 @@ class AgentNodeDaemon:
                                         **diff_data,
                                     }
                                 )
-                    if prompt is None:
-                        await base_emit(stream.append(evt))
-                    else:
-                        self._track_pending_form({"provider": provider, **evt})
-                        await self._send_ws(ws, evt, provider=provider, stream=stream, prompt=prompt)
+                    self._track_pending_form({"provider": provider, **evt})
+                    await self._send_ws(ws, evt, provider=provider, stream=stream, prompt=prompt)
                     if provider == "codex" and evt.get("type") in ("Completed", "Failed"):
                         codex_settled = True
 

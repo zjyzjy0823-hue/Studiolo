@@ -530,6 +530,64 @@ def test_running_turn_overrides_transcript_with_explicit_id(transcript_rows):
     assert snapshot.running
 
 
+def test_epoch_transcript_keeps_compaction_rows_and_history_identity():
+    rows = [
+        {"role": "user", "content": "Prompt"},
+        {"role": "assistant", "content": "Answer"},
+        {"role": "system", "row_kind": "compaction", "row_id": 42, "timestamp": 120, "text": "Saved context"},
+        {"role": "user", "content": "Next prompt"},
+        {"role": "assistant", "content": "Next answer"},
+        {"role": "system", "row_kind": "compaction", "row_id": 43, "timestamp": 130, "text": ""},
+        {"role": "user", "content": "Unfinished prompt"},
+    ]
+    snapshot = merge_transcript_snapshot("session", rows, [])
+    assert [row["role"] for row in snapshot.messages] == ["user", "assistant", "system", "user", "assistant", "system"]
+    assert [(row["id"], row["systemEvents"][0]["detail"]) for row in snapshot.messages if row["role"] == "system"] == [
+        ("sys-cmp-42", {"summary": "Saved context"}), ("sys-cmp-43", {}),
+    ]
+
+
+def test_epoch_snapshot_restores_logged_boundary_when_rest_omits_it(make_node, tmp_path, wire_adapter, gateway_messages):
+    sid = "stored"
+    rows = [
+        {"id": 1, "role": "user", "content": "Prompt", "timestamp": 100},
+        {"id": 42, "role": "user", "display_kind": "hidden", "timestamp": 120},
+        {"id": 43, "role": "assistant", "content": "Answer", "timestamp": 130},
+    ]
+    gateway_messages(lambda _: httpx.Response(200, json={"messages": rows}))
+
+    def dispatch(_, request):
+        if request["method"] == "session.resume":
+            return {"result": {"session_id": sid, "stored_session_id": sid, "info": {"cwd": str(tmp_path)}}}
+        if request["method"] == "session.events.since":
+            return {"result": {"events": []}}
+        assert request["method"] == "client.capabilities"
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=True)
+        node = make_node(hermes=adapter)
+        log = node._session_event_log
+        event = {"kind": "compacted", "at": 120_000, "detail": {"summary": "Saved", "beforeTokens": 142_000}}
+        scope = {"provider": "hermes", "sessionId": sid, "runId": "run"}
+        try:
+            log.record({"type": "SessionCompacting", **scope})
+            log.record({"type": "SessionCompacted", **scope, "messageId": "sys-cmp-42", "systemEvent": event})
+            assert [row["type"] for row in log.store.events_since(sid, log.epoch, 0)] == ["context.compacted"]
+            snapshot = await rpc(node, "session.snapshot", sessionId=sid, provider="hermes")
+            messages = snapshot["snapshot"]["messages"]
+            assert [row["role"] for row in messages] == ["user", "system", "assistant"]
+            assert messages[1]["id"] == "sys-cmp-42" and messages[1]["systemEvents"] == [event]
+            rows[1] = {"row_kind": "compaction", "row_id": 42, "text": "Saved", "timestamp": 120}
+            snapshot = await rpc(node, "session.snapshot", sessionId=sid, provider="hermes")
+            assert snapshot["snapshot"]["messages"] == messages
+        finally:
+            await adapter.close()
+            log.store.close()
+
+    asyncio.run(run())
+
+
 def test_unmatched_event_turns_preserve_same_text_and_live_suffix():
     rows = [{"role": "user", "content": "Older prompt"}, {"role": "assistant", "content": "Same answer"}]
     # The newer turn completed after the transcript was read. The retained window

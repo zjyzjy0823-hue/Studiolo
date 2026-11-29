@@ -39,6 +39,9 @@ from .base import (
 _QUIET_TURN_SECONDS = 120.0
 _SERVE_READY_TIMEOUT_SECONDS = 15.0
 _SERVE_READY_POLL_SECONDS = 0.5
+_V2_COMPACTION_ENDED = {
+    "session.next.compaction.ended", "session.next.compaction.ended.1", "session.compaction.ended", "session.compacted",
+}
 logger = logging.getLogger(__name__)
 
 
@@ -95,25 +98,25 @@ def _question_answers(answer: dict[str, Any]) -> list[list[str]]:
             for values in values_by_question]
 
 
-def _opencode_compaction(message: dict[str, Any]) -> dict[str, Any] | None:
+def _opencode_compaction(message: dict[str, Any], *, event_id: str | None = None) -> dict[str, Any] | None:
     info = message.get("info")
     if isinstance(info, dict):
         if info.get("role") != "assistant" or info.get("summary") is not True or info.get("error"):
             return None
         summary = "".join(str(part.get("text") or "") for part in message.get("parts") or []
                           if isinstance(part, dict) and part.get("type") == "text")
-        if not summary.strip():
-            return None
-    elif message.get("type") == "compaction" and message.get("status") == "completed":
+    elif message.get("type") == "compaction" and message.get("status", "completed") == "completed":
         info = message
         summary = str(message.get("summary") or "")
     else:
         return None
-    if not info.get("id"):
+    boundary_id = info.get("id") or message.get("id") or event_id
+    if not boundary_id:
         return None
     timestamp = info.get("time")
     at = (timestamp.get("completed") or timestamp.get("created")) if isinstance(timestamp, dict) else None
-    return compaction_record(str(info["id"]), summary=summary, at=int(at) if isinstance(at, (int, float)) else 0)
+    return compaction_record(str(boundary_id), summary=summary if summary.strip() else "",
+                             at=int(at) if isinstance(at, (int, float)) else 0)
 
 
 def _extract_incremental_text(
@@ -312,6 +315,7 @@ class OpenCodeAdapter(AgentAdapter):
         self._transport = transport
         self._generation: Literal["1.x", "2.x"] | None = None
         self._global_forms: dict[str, set[str]] = {}
+        self._seen_compactions: dict[str, set[str]] = {}
         self._model_context_windows: dict[str, int] = {}
         self._model_efforts: dict[str, set[str]] = {}
         self._managed_proc: asyncio.subprocess.Process | None = None
@@ -873,11 +877,11 @@ class OpenCodeAdapter(AgentAdapter):
             })
         return todos
 
-    async def _history_items(self, session_id: str, limit: int) -> list[dict[str, Any]]:
+    async def _history_items(self, session_id: str, limit: int, *, exact_limit: bool = False) -> list[dict[str, Any]]:
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
             directory = await self._session_directory(c, prefix, session_id)
-            fetch_limit = max(limit * 3, 120) if prefix == "/api" else limit
+            fetch_limit = max(limit * 3, 120) if prefix == "/api" and not exact_limit else limit
             params = {"limit": fetch_limit, **({"directory": str(directory)} if not prefix else {})}
             res = await c.get(f"{self.serve_url}{prefix}/session/{session_id}/message", params=params)
             if res.status_code != 200:
@@ -972,11 +976,13 @@ class OpenCodeAdapter(AgentAdapter):
 
     async def get_history(self, *, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
         items = await self._history_items(session_id, limit)
+        seen_compactions = self._seen_compactions.setdefault(session_id, set())
         if items:
             out: list[dict[str, Any]] = []
             for msg in items:
                 boundary = _opencode_compaction(msg)
                 if boundary:
+                    seen_compactions.add(boundary["id"])
                     out.append(boundary)
                     continue
                 # OpenCode v2 消息结构：{type: "user"|"assistant"|"idle", text?, content?: [...]}
@@ -1219,8 +1225,8 @@ class OpenCodeAdapter(AgentAdapter):
         seen_usage: dict[str, dict[str, int]] = {}
         seen_permissions: set[str] = set()
 
-        async def history() -> list[dict[str, Any]] | None:
-            raw = self._optional_json(await c.get(history_url, params={**location, "limit": 24}, timeout=6))
+        async def history(limit: int = 24) -> list[dict[str, Any]] | None:
+            raw = self._optional_json(await c.get(history_url, params={**location, "limit": limit}, timeout=6))
             return [row for row in raw if isinstance(row, dict) and isinstance(row.get("info"), dict)] if isinstance(raw, list) else None
 
         async def session_state() -> str | None:
@@ -1241,13 +1247,13 @@ class OpenCodeAdapter(AgentAdapter):
             props = evt.get("properties") or {}
             if etype == "session.compacted" and props.get("sessionID") == session_id:
                 try:
-                    rows = await history()
+                    rows = await history(8)
                 except httpx.TransportError:
                     rows = None
                 for message in rows or []:
                     if str(message["info"].get("id")) in baseline:
                         continue
-                    boundary = _opencode_compaction(message)
+                    boundary = _opencode_compaction(message, event_id=evt.get("id"))
                     if boundary and boundary["id"] not in seen_compactions:
                         seen_compactions.add(boundary["id"])
                         await emit({**compaction_frame(boundary), **scoped})
@@ -1606,6 +1612,8 @@ class OpenCodeAdapter(AgentAdapter):
             prompt["files"] = v2_files
         tool_meta: dict[str, dict[str, Any]] = {}
         seen_permissions: set[str] = set()
+        # Existing history reads and earlier streams both feed this session baseline.
+        seen_compactions = self._seen_compactions.setdefault(session_id, set())
         global_forms = self._global_forms.setdefault(session_id, set())
         has_text_emitted = False
         last_seq: int | None = None
@@ -1633,8 +1641,13 @@ class OpenCodeAdapter(AgentAdapter):
                     continue
                 if not isinstance(evt, dict):
                     continue
+                sync = evt.get("syncEvent")
+                if evt.get("type") == "sync" and isinstance(sync, dict) and sync.get("type") in _V2_COMPACTION_ENDED:
+                    evt = sync
                 etype = str(evt.get("type") or "")
                 data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
+                if etype in _V2_COMPACTION_ENDED and not data and isinstance(evt.get("properties"), dict):
+                    data = evt["properties"]
                 form_obj = data.get("form") if isinstance(data.get("form"), dict) else {}
                 evt_sid = form_obj.get("sessionID") or data.get("sessionID")
                 global_form = evt_sid == "global" and (
@@ -1651,13 +1664,8 @@ class OpenCodeAdapter(AgentAdapter):
                             last_seq = max(last_seq or 0, seq)
                             break
 
-                if etype == "session.compaction.ended" and evt_sid == session_id:
-                    try:
-                        rows = await self.get_history(session_id=session_id, limit=8)
-                    except httpx.TransportError:
-                        rows = []
-                    boundary = next((row for row in reversed(rows) if row.get("systemEvents")), None)
-                    if boundary:
+                if etype in _V2_COMPACTION_ENDED and evt_sid == session_id:
+                    if boundary := await self._v2_compaction(session_id, data, seen_compactions):
                         await emit({**compaction_frame(boundary), "sessionId": session_id, "runId": run_id})
                 elif etype == "session.text.started":
                     if has_text_emitted:
@@ -2029,9 +2037,34 @@ class OpenCodeAdapter(AgentAdapter):
             res = await c.delete(f"{self.serve_url}{prefix}/session/{session_id}")
             if res.status_code != 404:
                 self._require_json_or_no_content(res)
+            self._seen_compactions.pop(session_id, None)
+
+    async def _v2_compaction(
+        self, session_id: str, data: dict[str, Any], seen: set[str],
+    ) -> dict[str, Any] | None:
+        if message_id := data.get("messageID"):
+            boundary = _opencode_compaction({
+                "type": "compaction", "id": message_id, "summary": data.get("text"),
+                "time": {"created": data.get("timestamp")},
+            })
+            if boundary and boundary["id"] not in seen:
+                seen.add(boundary["id"])
+                return boundary
+            return None
+        return await self._latest_compaction(session_id, seen)
+
+    async def _latest_compaction(self, session_id: str, seen: set[str]) -> dict[str, Any] | None:
+        try:
+            items = await self._history_items(session_id, limit=8, exact_limit=True)
+        except httpx.TransportError:
+            return None
+        boundaries = [boundary for item in items if (boundary := _opencode_compaction(item))]
+        latest = next((row for row in reversed(boundaries) if row["id"] not in seen), None)
+        seen.update(row["id"] for row in boundaries)
+        return latest
 
     async def compact_session(self, *, session_id: str) -> dict[str, Any]:
-        existing = {row["id"] for row in await self.get_history(session_id=session_id, limit=8) if row.get("systemEvents")}
+        seen = self._seen_compactions.setdefault(session_id, set())
         async with self._client() as c:
             prefix = await self._detect_api_prefix(c)
             directory = await self._session_directory(c, prefix, session_id)
@@ -2040,6 +2073,8 @@ class OpenCodeAdapter(AgentAdapter):
             else:
                 location = {"directory": str(directory)}
                 history = self._optional_json(await c.get(f"{self.serve_url}/session/{session_id}/message", params={**location, "limit": 8}))
+                seen.update(boundary["id"] for row in history or [] if isinstance(row, dict)
+                            and (boundary := _opencode_compaction(row)))
                 models = [row["info"].get("model") or row["info"] for row in history or []
                           if isinstance(row, dict) and isinstance(row.get("info"), dict)]
                 body = next(({"providerID": model["providerID"], "modelID": model["modelID"]}
@@ -2048,10 +2083,6 @@ class OpenCodeAdapter(AgentAdapter):
             if not res.is_success:
                 return {"supported": False, "message": "OpenCode 未接受上下文压缩请求"}
             self._require_json_or_no_content(res)
-        for delay in (0, 0.25, 0.75, 1.5, 2.5):
-            if delay:
-                await asyncio.sleep(delay)
-            for row in reversed(await self.get_history(session_id=session_id, limit=8)):
-                if row.get("systemEvents") and row["id"] not in existing:
-                    return compaction_frame(row)
+        if boundary := await self._latest_compaction(session_id, seen):
+            return compaction_frame(boundary)
         return {"supported": True, "compactionPending": True, "message": "已提交 OpenCode 压缩请求，等待代理报告结果"}

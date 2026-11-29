@@ -1,6 +1,7 @@
 """Codex notification mapping without launching an app server."""
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -47,6 +48,62 @@ async def _dispatch(tmp_path, *notifications):
             EVENT_IDS["sessionId"], active, method, {"turnId": active.run_id, **params},
         )
     return events
+
+
+@pytest.mark.parametrize("item_type", ["contextcompaction", "ContextCompaction", "contextCompaction"])
+def test_compaction_matches_case_in_rollout_and_bypasses_mismatched_turn_id(tmp_path, item_type):
+    item = {"type": item_type, "id": "compaction-item"}
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("\n".join(map(json.dumps, [
+        {"type": "session_meta", "payload": {"id": EVENT_IDS["sessionId"]}},
+        {"type": "event_msg", "payload": {"type": "item_completed", "item": item}},
+    ])))
+    history = codex._read_rollout_messages(rollout, EVENT_IDS["sessionId"], 8)
+    notification = ("item/completed", {"item": item, "turnId": "upstream-compaction-turn"})
+    [frame] = asyncio.run(_dispatch(tmp_path, notification, notification))
+    assert frame["type"] == "SessionCompacted"
+    assert frame["messageId"] == history[0]["id"] == "sys-cmp-compaction-item"
+    assert {key: frame[key] for key in EVENT_IDS} == EVENT_IDS
+
+
+def test_manual_compaction_shares_dedup_with_live_and_external_routes(tmp_path):
+    async def run():
+        adapter = CodexAdapter((tmp_path,))
+        sid = EVENT_IDS["sessionId"]
+        external = adapter.on_external_compaction = AsyncMock()
+        params = {"threadId": sid, "turnId": "manual", "item": {"id": "manual-item", "type": "ContextCompaction"}}
+        proc = AsyncMock()
+
+        async def rpc(method, _params):
+            if method == "thread/compact/start":
+                await adapter._on_notification("item/completed", params)
+                await adapter._on_notification("item/completed", params)
+            return {}
+
+        proc.call.side_effect = rpc
+        adapter._ensure_proc = AsyncMock(return_value=proc)
+        adapter._resume_thread = AsyncMock()
+        completed = await adapter.compact_session(session_id=sid)
+        assert completed["messageId"] == "sys-cmp-manual-item"
+        events = []
+        adapter._turns[sid] = _active_turn(events)
+        await adapter._on_notification("item/completed", params)
+        adapter._turns.pop(sid)
+        await adapter._on_notification("item/completed", params)
+        assert events == []
+        external.assert_not_awaited()
+
+        unknown = {**params, "turnId": "external-turn", "item": {**params["item"], "id": "external-item"}}
+        adapter.on_external_compaction = None
+        await adapter._on_notification("item/completed", unknown)
+        adapter.on_external_compaction = external
+        await adapter._on_notification("item/completed", unknown)
+        await adapter._on_notification("item/completed", unknown)
+        [call] = external.await_args_list
+        assert call.args[0]["runId"] == "external-turn"
+        assert call.args[0]["messageId"] == "sys-cmp-external-item"
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("first,second", [(SUMMARY_DELTA, TEXT_DELTA), (TEXT_DELTA, SUMMARY_DELTA)])

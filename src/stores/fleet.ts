@@ -490,6 +490,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   const contextReads = ref<Record<string, string>>({})
   const contextWaitingForModel = ref<Record<string, { runId?: string }>>({})
   const contextCompactions = ref<Record<string, string>>({})
+  const contextCompacting = ref<Record<string, boolean>>({})
+  const recentCompactions = new Map<string, { id: string; receivedAt: number }>()
   const historyStateBySession = ref<Record<string, { state: 'empty' | 'ready' | 'body-only' | 'error'; message?: string }>>({})
   const lastSeqBySession = ref<Record<string, number>>({})
   const streamIdBySession = new Map<string, string>()
@@ -694,6 +696,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     const active = new Set(running)
     for (const sKey of previous) {
       if (!active.has(sKey)) {
+        delete contextCompacting.value[sKey]
         settleSessionRunningTools(sKey)
         if (!intentionalClose) void refreshSessionActivity(sKey, true)
       }
@@ -836,6 +839,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     contextReads.value = {}
     contextWaitingForModel.value = {}
     contextCompactions.value = {}
+    contextCompacting.value = {}
+    recentCompactions.clear()
     historyStateBySession.value = {}
     lastSeqBySession.value = {}
     streamIdBySession.clear()
@@ -1316,6 +1321,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   }
 
   function reconcileRuntime(sKey: string, frame: FleetWsEvent) {
+    if (!frame.active || runningBySession.value[sKey] !== frame.runId) delete contextCompacting.value[sKey]
     if (frame.active && frame.runId) runningBySession.value = { ...runningBySession.value, [sKey]: frame.runId }
     else delete runningBySession.value[sKey]
     reconcileRunMessages(sKey)
@@ -1463,6 +1469,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     forcedHistoryRequests.clear()
     contextReads.value = {}
     contextCompactions.value = {}
+    contextCompacting.value = {}
     transmittingOutbox.clear()
     uploadingPromptIds.clear()
     for (const finish of projectPermissionWrites.values()) finish(new Error('节点连接已断开'))
@@ -2458,7 +2465,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
               Boolean(m.runId && (row.runId === m.runId || row.requestId === m.runId)) || Boolean(m.requestId && row.requestId === m.requestId)
             ))
           // 历史回放没有 runId/requestId：退回内容指纹，从最近的消息往前找
-          : [...existing].reverse().find(row => sameTurnContent(row, m))
+          : m.systemEvents?.length
+            ? existing.find(row => row.id === m.id)
+            : [...existing].reverse().find(row => sameTurnContent(row, m))
         if (!snapshot && live && live.text.length >= (m.text?.length ?? 0) && (live.thought?.length ?? 0) >= (m.thought?.length ?? 0) &&
           (live.toolCalls?.length ?? 0) >= (m.toolCalls?.length ?? 0)) {
           return live.delivery === 'sending' ? { ...live, delivery: 'sent' } : live
@@ -2735,6 +2744,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       if (frame.requestId && frame.runId && frame.runId !== frame.requestId) {
         if (submittedPrompt) pendingRunPrompts.set(`${sKey}::${frame.runId}`, submittedPrompt)
       }
+      if (runningBySession.value[sKey] !== rid) delete contextCompacting.value[sKey]
       runningBySession.value = { ...runningBySession.value, [sKey]: rid }
       delete stopStatusBySession.value[sKey]
       if (frame.handoffSummary) {
@@ -3086,6 +3096,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       delete contextReads.value[sKey]
       delete contextWaitingForModel.value[sKey]
       delete contextCompactions.value[sKey]
+      delete contextCompacting.value[sKey]
+      recentCompactions.delete(sKey)
       const local = storage
       cachedHistoryKeys.delete(sKey)
       cachedHistoryTimes.delete(sKey)
@@ -3144,20 +3156,60 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       if (usage && Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0) {
         delete contextWaitingForModel.value[sKey]
         contextUsageBySession.value[sKey] = usage
+        const recent = !snapshot && recentCompactions.get(sKey)
+        if (recent) {
+          recentCompactions.delete(sKey)
+          if (Date.now() - recent.receivedAt <= 30_000) {
+            const event = messagesBySession.value[sKey]?.find(row => row.id === recent.id)
+              ?.systemEvents?.find(event => event.kind === 'compacted')
+            if (event && event.detail.afterTokens === undefined) {
+              event.detail = {
+                ...event.detail,
+                afterTokens: usage.usedTokens,
+                ...(event.detail.capacityTokens === undefined && usage.capacityTokens !== undefined
+                  ? { capacityTokens: usage.capacityTokens } : {}),
+              }
+            }
+          }
+        }
       }
       return
     }
 
+    if (etype === 'SessionCompacting') {
+      if (frame.runId && runningBySession.value[sKey] === frame.runId) contextCompacting.value[sKey] = true
+      return
+    }
+
     if (etype === 'SessionCompacted') {
+      if (!frame.runId || frame.runId === runningBySession.value[sKey]) delete contextCompacting.value[sKey]
       if (frame.requestId === contextCompactions.value[sKey]) delete contextCompactions.value[sKey]
-      if (frame.compactionPending || frame.systemEvent?.kind === 'compacted') {
+      if (frame.systemEvent) {
+        const event = frame.systemEvent
+        const id = frame.messageId ?? `sys-${event.kind}-${event.at}`
+        const existing = messagesBySession.value[sKey]?.find(row => row.id === id)
+          ?.systemEvents?.find(row => row.kind === event.kind)
+        if (existing) {
+          existing.detail = { ...existing.detail, ...event.detail }
+        } else {
+          appendSystemEvent(sKey, nodeId, effProvider, id, { ...event, detail: { ...event.detail } })
+          if (event.kind === 'compacted' && !event.detail.inferred) {
+            delete contextUsageBySession.value[sKey]
+            delete contextReads.value[sKey]
+            requestContextUsage(sKey)
+          }
+        }
+        if (event.kind === 'compacted') {
+          const now = Date.now()
+          if (!existing || (!recentCompactions.has(sKey) && event.at <= now && now - event.at <= 30_000)) {
+            recentCompactions.set(sKey, { id, receivedAt: existing ? event.at : now })
+          }
+        }
+        return
+      }
+      if (frame.compactionPending) {
         delete contextUsageBySession.value[sKey]
         delete contextReads.value[sKey]
-        if (frame.systemEvent) requestContextUsage(sKey)
-      }
-      if (frame.systemEvent) {
-        appendSystemEvent(sKey, nodeId, effProvider, frame.messageId ?? `sys-${frame.systemEvent.kind}-${frame.systemEvent.at}`, frame.systemEvent)
-        return
       }
       appendMessage(sKey, {
         id: `sys-cmp-${Date.now()}`,
@@ -3210,6 +3262,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       const active = runningBySession.value[sKey]
       const knownRequest = frame.requestId && pendingRunPrompts.has(`${sKey}::${frame.requestId}`)
       if (active && frame.runId && active !== frame.runId && !knownRequest) return
+      if (!active || !frame.runId || active === frame.runId) delete contextCompacting.value[sKey]
       if (stopStatusBySession.value[sKey]?.requestId) {
         stopStatusBySession.value[sKey] = { state: 'unknown', message: '本轮已结束，代理未确认是否由停止请求触发' }
       }
@@ -3362,6 +3415,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }
       lastError.value = errText
       const deliveryId = frame.runId || frame.requestId
+      if (!runningBySession.value[sKey] || runningBySession.value[sKey] === deliveryId) delete contextCompacting.value[sKey]
       if (deliveryId && contextWaitingForModel.value[sKey]?.runId === deliveryId) {
         contextWaitingForModel.value[sKey] = {}
       }
@@ -5967,6 +6021,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     isSessionStreaming,
     contextUsageBySession,
     contextCompactions,
+    contextCompacting,
     requestContextUsage,
     applyDefaultModelPref,
     sessionPromptOptions,

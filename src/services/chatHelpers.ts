@@ -4,6 +4,7 @@
  */
 
 import { hasAnsiSequences, parseAnsiText } from './ansiParser.ts'
+import { formatTokenCount } from './tokenUsage.ts'
 import type {
   ChatMessage,
   ChatSession,
@@ -447,9 +448,23 @@ export function buildSessionMarkdown(
   return lines.join('\n')
 }
 
+export function compactionTokenChange(event: NonNullable<ChatMessage['systemEvents']>[number]) {
+  const { beforeTokens, afterTokens, capacityTokens } = event.detail
+  if (event.kind !== 'compacted') return ''
+  if (beforeTokens === undefined) return afterTokens === undefined ? '' : `压缩后 ${formatTokenCount(afterTokens)}`
+  if (afterTokens === undefined) return `压缩前 ${formatTokenCount(beforeTokens)}`
+  const change = `${formatTokenCount(beforeTokens)} → ${formatTokenCount(afterTokens)}`
+  if (!capacityTokens || capacityTokens <= 0 || event.detail.inferred) return change
+  const percent = (tokens: number) => `${Math.round(tokens / capacityTokens * 100)}%`
+  return `${change}（${percent(beforeTokens)} → ${percent(afterTokens)}）`
+}
+
 export function systemEventLabel(event: NonNullable<ChatMessage['systemEvents']>[number]) {
   if (event.kind === 'handoff') return '已交接会话'
   if (event.kind === 'reconnected') return '已重连 · 切换至快照'
+  const change = compactionTokenChange(event)
+  if (event.detail.inferred && change) return `上下文用量骤降 · 约 ${change}（可能已自动压缩）`
+  if (event.detail.beforeTokens !== undefined) return `上下文已压缩 · ${change}`
   return Number.isInteger(event.detail.retainedTurns)
     ? `上下文已压缩 · 保留最近 ${event.detail.retainedTurns} 轮`
     : '上下文已压缩'
@@ -457,6 +472,17 @@ export function systemEventLabel(event: NonNullable<ChatMessage['systemEvents']>
 
 export function mergeHistoryBoundaries(existing: ChatMessage[], snapshot: ChatMessage[]) {
   if (!existing.some(row => row.systemEvents?.length || row.interrupted)) return snapshot
+  const existingBoundaries = new Map(existing.flatMap(row => {
+    const event = row.systemEvents?.find(event => event.kind === 'compacted')
+    return event ? [[row.id, event] as const] : []
+  }))
+  snapshot = snapshot.map(row => {
+    const boundary = existingBoundaries.get(row.id)
+    if (!boundary || !row.systemEvents?.some(event => event.kind === 'compacted')) return row
+    return { ...row, systemEvents: row.systemEvents.map(event => event.kind === 'compacted'
+      ? { ...event, detail: { ...boundary.detail, ...event.detail } }
+      : event) }
+  })
   const snapshotIds = new Set(snapshot.map(row => row.id))
   const anchors = new Map<number, number>()
   let cursor = snapshot.length
