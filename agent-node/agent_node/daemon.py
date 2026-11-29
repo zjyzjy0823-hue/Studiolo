@@ -420,12 +420,12 @@ class AgentNodeDaemon:
             if type(raw_started) in (int, float) and math.isfinite(raw_started) and raw_started > 0:
                 turn_started_at = float(raw_started)
         now = time.time()
-        ts = (
-            int(turn_started_at)
+        started_at = (
+            turn_started_at
             if isinstance(turn_started_at, (int, float)) and math.isfinite(turn_started_at) and turn_started_at > 0
-            else int(now)
+            else now
         )
-        run_id = f"external-{ts}"
+        run_id = f"external-{int(started_at)}"
         if run_id == self._last_external_run_ids.get(session_id):
             now_id = f"external-{int(now)}"
             if now_id != self._last_external_run_ids.get(session_id):
@@ -436,11 +436,24 @@ class AgentNodeDaemon:
                 run_id = f"external-{int(now)}-{seq}"
         self._external_run_ids[session_id] = run_id
         self._last_external_run_ids[session_id] = run_id
+        # Persist the boundary before subsequent frames without sending a synthetic Accepted to Core.
+        self._queue_external_frame(None, {
+            "type": "Accepted", "provider": "hermes", "sessionId": session_id,
+            "runId": run_id, "requestId": run_id, "startedAt": int(started_at * 1000),
+        })
         return run_id
+
+    def _queue_external_frame(self, ws: Any, frame: dict[str, Any]) -> None:
+        if ws is None and self._session_event_log is None:
+            return
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self._dispatch_external_frame(ws, frame))
+        self._external_event_tasks.add(task)
+        task.add_done_callback(self._external_event_tasks.discard)
 
     async def _dispatch_external_frame(self, ws: Any, frame: dict[str, Any]) -> None:
         try:
-            await self._send_ws(ws, frame)
+            await self._send_ws(ws, frame, forward=ws is not None)
         except (OSError, websockets.ConnectionClosed):
             _LOG.debug("External Hermes frame dropped on closed Core websocket")
         except Exception:
@@ -477,13 +490,7 @@ class AgentNodeDaemon:
                 self._external_run_ids.pop(session_id, None)
             if idle := self._idle_transcripts.get(session_id):
                 idle.last_event_at = time.monotonic()
-            ws = self._ws
-            if ws is None:
-                return
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._dispatch_external_frame(ws, frame))
-            self._external_event_tasks.add(task)
-            task.add_done_callback(self._external_event_tasks.discard)
+            self._queue_external_frame(self._ws, frame)
         except Exception:
             _LOG.debug("Skipping invalid external Hermes session event", exc_info=True)
 
@@ -958,15 +965,26 @@ class AgentNodeDaemon:
 
         if is_snapshot or is_older:
             snapshot_epoch = (epoch or recorded_epoch or log.epoch) if is_snapshot else log.epoch
-            snapshot = await asyncio.to_thread(log.store.snapshot, session_id, snapshot_epoch)
             max_messages = DEFAULT_WINDOW_MESSAGES if older_limit is None else older_limit
             max_turns = DEFAULT_WINDOW_TURNS if max_messages <= DEFAULT_WINDOW_MESSAGES else max_messages
-            sliced = window_snapshot(
-                snapshot,
-                before_cursor=before_cursor,
-                max_turns=max_turns,
-                max_messages=max_messages,
-            )
+
+            def read_window(window_epoch: str):
+                return window_snapshot(
+                    log.store.snapshot(session_id, window_epoch),
+                    before_cursor=before_cursor,
+                    max_turns=max_turns,
+                    max_messages=max_messages,
+                )
+
+            sliced = await asyncio.to_thread(read_window, snapshot_epoch)
+            if is_older and sliced is None:
+                if recorded_epoch is None:
+                    owner = await asyncio.to_thread(log.store.session_owner, session_id, log.epoch)
+                    if owner is not None:
+                        recorded_epoch, _ = owner
+                if recorded_epoch is not None:
+                    snapshot_epoch = recorded_epoch
+                    sliced = await asyncio.to_thread(read_window, snapshot_epoch)
             if sliced is None:
                 return {**result, "code": "invalid_cursor", "error": "Cursor not found"}
             windowed, has_more_before, next_cursor = sliced
@@ -2336,10 +2354,10 @@ class AgentNodeDaemon:
                     hermes.on_effort_update = None
                 hb_task.cancel()
                 idle_task.cancel()
-                ext_tasks = list(self._external_event_tasks)
-                for t in (*bg_tasks, *ext_tasks):
+                # External tasks survive disconnect so queued frames can still be recorded.
+                for t in bg_tasks:
                     t.cancel()
-                await asyncio.gather(hb_task, idle_task, *bg_tasks, *ext_tasks, return_exceptions=True)
+                await asyncio.gather(hb_task, idle_task, *bg_tasks, return_exceptions=True)
                 await self.port_previews.close()
 
     async def run_forever(self) -> None:
@@ -2368,6 +2386,7 @@ class AgentNodeDaemon:
         finally:
             await self.terminal_manager.close_all()
             await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
+            await asyncio.gather(*self._external_event_tasks, return_exceptions=True)
             if self._session_event_log is not None:
                 await asyncio.to_thread(self._session_event_log.store.close)
             if direct_server is not None:

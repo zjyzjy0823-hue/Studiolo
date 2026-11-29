@@ -10,7 +10,7 @@ import pytest
 from agent_node.adapters.hermes_replay import merge_transcript_snapshot, normalize_gateway_replay
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon
-from agent_node.session_events import SessionEvent, fold, validate_event
+from agent_node.session_events import DEFAULT_WINDOW_TURNS, SessionEvent, fold, validate_event
 from test_hermes_ws import wire_adapter  # noqa: F401  (pytest fixture)
 
 
@@ -134,6 +134,145 @@ def test_node_snapshot_and_event_replay_after_restart(make_node, monkeypatch):
         unknown = await rpc(node, "session.events.since", sessionId=session, epoch="unknown", lastSeq=2)
         assert unknown == {"sessionId": session, "source": "node", "epoch": "epoch-b",
                            "events": [], "hasMore": False, "snapshotRequired": True}
+
+    with node._session_event_log.store:
+        asyncio.run(run())
+
+
+def test_external_text_is_recorded_while_core_is_offline(make_node):
+    node = make_node()
+    node._ws = None
+    log = node._session_event_log
+
+    async def run():
+        node._on_external_session_event("external", {"type": "message.delta", "payload": {"text": "offline"}})
+        await asyncio.gather(*node._external_event_tasks)
+
+        events = log.store.events_since("external", log.epoch, 0)
+        assert [event["type"] for event in events] == [
+            "turn.started", "session.running", "message.assistant.delta",
+        ]
+        assert len({event["turnId"] for event in events}) == 1
+        assert events[-1]["payload"] == {"text": "offline"}
+
+    with log.store:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("start_event", [
+    {"type": "message.start", "payload": {"turn_started_at": 1234.75}},
+    {"type": "session.info", "payload": {"running": True, "turn_started_at": 1234.75}},
+])
+def test_external_start_records_turn_without_user_message(make_node, start_event):
+    node = make_node()
+    node._ws = None
+    log = node._session_event_log
+
+    async def run():
+        node._on_external_session_event("external", start_event)
+        await asyncio.gather(*node._external_event_tasks)
+
+        events = log.store.events_since("external", log.epoch, 0)
+        assert [event["type"] for event in events] == ["turn.started", "session.running"]
+        snapshot = log.store.snapshot("external", log.epoch)
+        assert snapshot.messages == []
+        assert len(snapshot.turns) == 1
+        assert snapshot.turns[0]["turnId"] == snapshot.runId == "external-1234"
+        assert snapshot.turns[0]["startedAt"] == 1234750
+        assert snapshot.running is True
+
+    with log.store:
+        asyncio.run(run())
+
+
+def test_duplicate_external_start_is_recorded_once(make_node):
+    node = make_node()
+    node._ws = None
+    log = node._session_event_log
+
+    async def run():
+        for event in ({"type": "message.start"}, {"type": "message.start"},
+                      {"type": "session.info", "payload": {"running": True}}):
+            node._on_external_session_event("external", event)
+        await asyncio.gather(*node._external_event_tasks)
+
+        events = log.store.events_since("external", log.epoch, 0)
+        assert [event["type"] for event in events] == ["turn.started", "session.running"]
+
+    with log.store:
+        asyncio.run(run())
+
+
+def test_queued_external_events_are_recorded_when_core_disconnects(make_node, monkeypatch):
+    node = make_node()
+    log = node._session_event_log
+    ws = AsyncMock()
+    ws.__aenter__.return_value = ws
+    ws.recv.return_value = json.dumps({"type": "NodeReady"})
+    monkeypatch.setattr("agent_node.daemon.websockets.connect", lambda *args, **kwargs: ws)
+    events_at_send = []
+
+    async def incoming():
+        yield "[]"
+        node._on_external_session_event("external", {"type": "message.delta", "payload": {"text": "queued"}})
+
+    async def send(raw):
+        if json.loads(raw)["type"] == "TextDelta":
+            events_at_send.extend(log.store.events_since("external", log.epoch, 0))
+            raise OSError("Core disconnected")
+
+    ws.__aiter__.side_effect = incoming
+    ws.send.side_effect = send
+
+    async def run():
+        await node.run_once()
+        assert node._ws is None
+        await asyncio.gather(*node._external_event_tasks)
+
+        assert [json.loads(call.args[0])["type"] for call in ws.send.await_args_list] == ["auth", "TextDelta"]
+        assert [event["type"] for event in events_at_send] == [
+            "turn.started", "session.running", "message.assistant.delta",
+        ]
+        assert log.store.events_since("external", log.epoch, 0) == events_at_send
+
+    with log.store:
+        asyncio.run(run())
+
+
+def test_session_older_uses_recorded_epoch_after_restart(make_node, monkeypatch):
+    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-a")
+    original_node = make_node()
+    original = original_node._session_event_log
+    session, provider = "restarted-session", "codex"
+
+    async def latest_page():
+        for index in range(DEFAULT_WINDOW_TURNS + 5):
+            frame = {"sessionId": session, "provider": provider, "runId": f"turn-{index}"}
+            original.record({**frame, "type": "Accepted"})
+            original.record({**frame, "type": "TextDelta", "text": str(index)})
+            original.record({**frame, "type": "Completed"})
+        return await rpc(original_node, "session.snapshot", sessionId=session)
+
+    with original.store:
+        latest = asyncio.run(latest_page())
+    assert latest["epoch"] == "epoch-a"
+    assert latest["hasMoreBefore"] is True
+
+    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-b")
+    node = make_node()
+
+    async def run():
+        older = await rpc(node, "session.older", sessionId=session, provider=provider,
+                          beforeCursor=latest["beforeCursor"], limit=2)
+        assert older["epoch"] == "epoch-a"
+        assert [message["text"] for message in older["snapshot"]["messages"]] == ["3", "4"]
+        assert older["hasMoreBefore"] is True
+
+        first = await rpc(node, "session.older", sessionId=session, beforeCursor=older["beforeCursor"])
+        assert first["epoch"] == "epoch-a"
+        assert [message["text"] for message in first["snapshot"]["messages"]] == ["0", "1", "2"]
+        assert first["hasMoreBefore"] is False
+        assert first["beforeCursor"] is None
 
     with node._session_event_log.store:
         asyncio.run(run())
