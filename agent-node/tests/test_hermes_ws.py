@@ -1298,6 +1298,8 @@ def test_canonical_in_place_compaction_returns_transcript_card(tmp_path, wire_ad
             return {"result": {"operation": "compress", "revision": 2}}
         if method == "session.transcript":
             return {"result": {"rows": rows}}
+        if method == "session.stats":
+            return {"result": {"context_tokens": 1200, "context_length": 200000}}
         return {"result": {}}
 
     async def run():
@@ -1308,6 +1310,34 @@ def test_canonical_in_place_compaction_returns_transcript_card(tmp_path, wire_ad
             assert card["type"] == "SessionCompacted"
             assert card["messageId"] == "sys-cmp-77"
             assert card["systemEvent"]["detail"]["summary"] == "摘要"
+            assert card["systemEvent"]["detail"]["beforeTokens"] == 1200
+            assert card["systemEvent"]["detail"]["afterTokens"] == 1200
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_canonical_usage_falls_back_to_context_breakdown(tmp_path, wire_adapter):
+    """resume 后 session.stats 的 context_tokens 归零，用量要从 context_breakdown 取。"""
+    def dispatch(socket, message):
+        method = message["method"]
+        if method in ("session.create", "session.resume", "session.activate"):
+            return {"result": {"session_id": "stored", "stored_session_id": "stored", "revision": 1,
+                               "execution_generation": 7, "info": {"cwd": str(tmp_path)}}}
+        if method == "session.stats":
+            return {"result": {"context_tokens": 0, "context_length": None}}
+        if method == "session.context_breakdown":
+            return {"result": {"estimated_total": 64573, "context_max": 0,
+                               "categories": [{"tokens": 10545}, {"tokens": 17248}]}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=True)
+        try:
+            await adapter.open_session(cwd=str(tmp_path), session_id="stored")
+            usage = await adapter.get_context_usage(session_id="stored")
+            assert usage["usedTokens"] == 64573
         finally:
             await adapter.close()
 

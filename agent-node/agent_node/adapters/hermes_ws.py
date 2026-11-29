@@ -34,6 +34,7 @@ from .base import (
     build_token_usage_event, build_tool_call_update, compaction_frame, compaction_record,
     extract_usage_counts, merge_prompt_with_attachments, prepare_session_dir,
 )
+from .base import safe_token_int
 from .hermes import HermesAdapter, _gateway_history, _hermes_context, _HISTORY_LIMIT
 from .hermes_replay import merge_transcript_snapshot, normalize_gateway_replay, transcript_compaction
 from .jsonrpc import JsonRpcError
@@ -1232,8 +1233,22 @@ class HermesWsAdapter(HermesAdapter):
             return await self._set_effort(connection, session_id, session, effort)
 
     async def _usage(self, connection: _GatewayConnection, session: _Session) -> dict[str, Any]:
-        method = "session.stats" if self._canonical else "session.usage"
-        return await connection.call(method, {"session_id": session.runtime_id}, timeout=5)
+        if not self._canonical:
+            return await connection.call("session.usage", {"session_id": session.runtime_id}, timeout=5)
+        params = {"session_id": session.runtime_id}
+        stats = await connection.call("session.stats", params, timeout=5)
+        # resume 之后 stats 的 context_tokens 会归零，真实占用只在 context_breakdown 里
+        if not safe_token_int(stats.get("context_tokens")):
+            with suppress(JsonRpcError, TimeoutError):
+                breakdown = await connection.call("session.context_breakdown", params, timeout=5)
+                used = safe_token_int(breakdown.get("estimated_total")) or sum(
+                    safe_token_int(row.get("tokens")) for row in breakdown.get("categories") or []
+                    if isinstance(row, dict)
+                )
+                if used:
+                    return {**stats, "context_tokens": used,
+                            "context_length": breakdown.get("context_max") or stats.get("context_length")}
+        return stats
 
     @staticmethod
     def _context(usage: dict[str, Any]) -> dict[str, Any] | None:
@@ -1297,13 +1312,25 @@ class HermesWsAdapter(HermesAdapter):
                 raise ValueError("当前会话已有任务运行中")
             session = await self._session(connection, session_id)
             if self._canonical:
+                # 压缩前先取一次用量，卡片才能显示「x → y tokens」
+                with suppress(JsonRpcError, TimeoutError, _TRANSPORT_ERRORS):
+                    before = self._context(await self._usage(connection, session))
+                    if before:
+                        self._context_usage[session_id] = before
                 result = await self._mutate(connection, session, "compress", {}, timeout=120)
                 target = result.get("target_session_id")
                 if isinstance(target, str) and target:
                     # 压缩可能把会话拆到新 id，后续取证要跟过去
                     session.stored_id = target
                 # 原地压缩也会在 transcript 里留下 row_kind=compaction，统一单次取证
-                return await self.compaction_from_transcript(session_id) or {"supported": True}
+                card = await self.compaction_from_transcript(session_id)
+                if card is not None:
+                    with suppress(JsonRpcError, TimeoutError, _TRANSPORT_ERRORS):
+                        after = self._context(await self._usage(connection, session))
+                        if after and type(after.get("usedTokens")) is int:
+                            card["systemEvent"]["detail"]["afterTokens"] = after["usedTokens"]
+                    return card
+                return {"supported": True}
             result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=120)
             if not result.get("compressed") and result.get("status") != "compressed":
                 return {"supported": True}
