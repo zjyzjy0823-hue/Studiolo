@@ -1298,9 +1298,12 @@ class HermesWsAdapter(HermesAdapter):
             session = await self._session(connection, session_id)
             if self._canonical:
                 result = await self._mutate(connection, session, "compress", {}, timeout=120)
-                if result.get("target_session_id"):
-                    return await self.compaction_from_transcript(session_id) or {"supported": True}
-                return {"supported": True}
+                target = result.get("target_session_id")
+                if isinstance(target, str) and target:
+                    # 压缩可能把会话拆到新 id，后续取证要跟过去
+                    session.stored_id = target
+                # 原地压缩也会在 transcript 里留下 row_kind=compaction，统一单次取证
+                return await self.compaction_from_transcript(session_id) or {"supported": True}
             result = await connection.call("session.compress", {"session_id": session.runtime_id}, timeout=120)
             if not result.get("compressed") and result.get("status") != "compressed":
                 return {"supported": True}

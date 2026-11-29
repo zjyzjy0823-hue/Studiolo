@@ -1283,3 +1283,32 @@ def test_resume_coordination_conflict_maps_to_provider_error(tmp_path, wire_adap
             await adapter.close()
 
     asyncio.run(run())
+
+
+def test_canonical_in_place_compaction_returns_transcript_card(tmp_path, wire_adapter):
+    """canonical 原地压缩不返回 target_session_id，也要从 transcript 取证出卡。"""
+    rows = [{"row_kind": "compaction", "row_id": 77, "text": "摘要", "timestamp": 100}]
+
+    def dispatch(socket, message):
+        method = message["method"]
+        if method in ("session.create", "session.resume", "session.activate"):
+            return {"result": {"session_id": "stored", "stored_session_id": "stored", "revision": 1, "execution_generation": 7,
+                               "info": {"cwd": str(tmp_path)}}}
+        if method == "session.mutate":
+            return {"result": {"operation": "compress", "revision": 2}}
+        if method == "session.transcript":
+            return {"result": {"rows": rows}}
+        return {"result": {}}
+
+    async def run():
+        adapter, _ = wire_adapter(dispatch, canonical=True)
+        try:
+            await adapter.open_session(cwd=str(tmp_path), session_id="stored")
+            card = await adapter.compact_session(session_id="stored")
+            assert card["type"] == "SessionCompacted"
+            assert card["messageId"] == "sys-cmp-77"
+            assert card["systemEvent"]["detail"]["summary"] == "摘要"
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
