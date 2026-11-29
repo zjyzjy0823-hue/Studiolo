@@ -661,7 +661,7 @@ class SessionEventLog:
             events.append(("session.created", {"provider": provider, **_event_fields(frame, "title", "cwd")}))
         elif kind == "SessionRunning" and type(frame.get("running")) is bool:
             events.append(("session.running", _event_fields(frame, "running", "runId")))
-        elif kind == "Notice" or (kind == "TextDelta" and frame.get("idle")):
+        elif kind == "Notice":
             turn_id = None
             events.append(("notice", {
                 "level": frame.get("level") or "info", "text": frame.get("text") or "",

@@ -85,7 +85,6 @@ _PROVIDER_READS = {
     "provider.auth.read": ("read_auth_status", "ProviderAuthSnapshot", "auth", "认证状态"),
     "provider.service.status": ("service_status", "ProviderServiceSnapshot", "service", "服务状态"),
 }
-IDLE_TRANSCRIPT_INTERVAL_SECONDS = 2.0
 
 
 def _is_secret_config_key(key: object) -> bool:
@@ -106,13 +105,6 @@ def _redact_config(value: Any, depth: int = 0) -> Any:
     if value is None or isinstance(value, (str, int, bool)):
         return value
     return str(value)[:500]
-
-
-@dataclass
-class IdleTranscript:
-    opened_at: float = field(default_factory=lambda: time.time() * 1000)
-    last_event_at: float = float("-inf")
-    seen: deque[str] = field(default_factory=lambda: deque(maxlen=50))
 
 
 @dataclass
@@ -347,7 +339,6 @@ class AgentNodeDaemon:
         self._checkpoints: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._checkpoint_order: dict[tuple[str, str], list[str]] = {}
         self._active_runs: set[tuple[str, str]] = set()
-        self._idle_transcripts: dict[str, IdleTranscript] = {}
         self._compacting_sessions: set[tuple[str, str]] = set()
         self._session_streams: OrderedDict[tuple[str, str], SessionStream] = OrderedDict()
         self._command_db = (staging_dir or Path.home() / ".studiolo" / "agent-node") / "chat-commands.sqlite3"
@@ -489,8 +480,6 @@ class AgentNodeDaemon:
                 return
             if frame["type"] == "Completed":
                 self._external_run_ids.pop(session_id, None)
-            if idle := self._idle_transcripts.get(session_id):
-                idle.last_event_at = time.monotonic()
             self._queue_external_frame(self._ws, frame)
         except Exception:
             _LOG.debug("Skipping invalid external Hermes session event", exc_info=True)
@@ -1045,7 +1034,6 @@ class AgentNodeDaemon:
         client_conn_id = frame.get("_clientConnId")
         provider = str(frame.get("provider") or "mock")
         adapter = self.adapters.get(provider)
-        watch_idle = provider == "hermes" and hasattr(adapter, "fetch_transcript")
 
         async def send_back(payload: dict[str, Any]) -> None:
             if client_conn_id and "_clientConnId" not in payload:
@@ -1458,8 +1446,6 @@ class AgentNodeDaemon:
                                          "requestId": req_id, **fields})
             elif cmd == "session.subscribe":
                 sid = str(frame.get("sessionId") or "")
-                if watch_idle and sid:
-                    self._idle_transcripts.setdefault(sid, IdleTranscript())
                 key = (provider, sid)
                 is_active, turn_started_at = await self._session_running(adapter, key)
                 # A local run can start while the probe is in flight.
@@ -1543,8 +1529,6 @@ class AgentNodeDaemon:
                     use_worktree=bool(frame.get("useWorktree", False)),
                 )
                 meta = await asyncio.to_thread(self._remember_session_checkout, provider, meta, new=True)
-                if watch_idle:
-                    self._idle_transcripts.setdefault(meta["sessionId"], IdleTranscript())
                 await send_back({"type": "SessionOpened", **meta})
             elif cmd == "session.fork":
                 sid = str(frame.get("sessionId") or "")
@@ -1965,8 +1949,6 @@ class AgentNodeDaemon:
                 for form_key in list(self._pending_form_events):
                     if form_key[:2] == (provider, sid):
                         self._pending_form_events.pop(form_key, None)
-                if watch_idle:
-                    self._idle_transcripts.pop(sid, None)
                 wt_pair = self._session_worktrees.pop((provider, sid), None)
                 if wt_pair is not None:
                     try:
@@ -2146,11 +2128,6 @@ class AgentNodeDaemon:
                     else:
                         self._track_pending_form({"provider": provider, **evt})
                         await self._send_ws(ws, evt, provider=provider, stream=stream, prompt=prompt)
-                    if watch_idle:
-                        if evt.get("type") == "Accepted":
-                            self._idle_transcripts.setdefault(sid, IdleTranscript())
-                        if idle := self._idle_transcripts.get(sid):
-                            idle.last_event_at = time.monotonic()
                     if provider == "codex" and evt.get("type") in ("Completed", "Failed"):
                         codex_settled = True
 
@@ -2292,39 +2269,6 @@ class AgentNodeDaemon:
                 }
             )
 
-    async def _poll_idle_transcripts(self, ws: Any, node_id: str | None) -> None:
-        adapter = self.adapters.get("hermes")
-        if not hasattr(adapter, "fetch_transcript"):
-            return
-
-        def busy(sid: str, state: IdleTranscript) -> bool:
-            key = ("hermes", sid)
-            return self._session_busy(key) or time.monotonic() - state.last_event_at < 5
-
-        for sid, state in list(self._idle_transcripts.items()):
-            if self._idle_transcripts.get(sid) is not state or busy(sid, state):
-                continue
-            rows = await adapter.fetch_transcript(session_id=sid)
-            if self._idle_transcripts.get(sid) is not state or busy(sid, state):
-                continue
-            unseen = [row for row in rows if row["id"] and row["id"] not in state.seen]
-            latest = next((row for row in reversed(unseen) if row["role"] == "assistant" and row["text"]
-                           and (state.seen or row["created_at"] is None or row["created_at"] >= state.opened_at)), None)
-            if latest is not None:
-                msg_id = latest["id"]
-                await self._send_ws(ws, {"type": "TextDelta", "nodeId": node_id, "provider": "hermes", "sessionId": sid,
-                                         "text": latest["text"], "messageId": msg_id, "idle": True,
-                                         "requestId": f"idle-{msg_id}"})
-            state.seen.extend(row["id"] for row in unseen)
-
-    async def _idle_transcript_watcher(self, ws: Any, node_id: str | None) -> None:
-        try:
-            while True:
-                await asyncio.sleep(IDLE_TRANSCRIPT_INTERVAL_SECONDS)
-                await self._poll_idle_transcripts(ws, node_id)
-        except websockets.ConnectionClosed:
-            return
-
     async def run_once(self) -> None:
         hello = await self.build_hello()
         async with websockets.connect(self.config.ws_url, open_timeout=10.0) as ws:
@@ -2353,7 +2297,6 @@ class AgentNodeDaemon:
                     await self._send_ws(ws, {"type": "NodeHeartbeat", "adapters": await self.probe_adapters()})
 
             hb_task = asyncio.create_task(heartbeat_loop())
-            idle_task = asyncio.create_task(self._idle_transcript_watcher(ws, ready.get("nodeId")))
             bg_tasks: set[asyncio.Task[None]] = set()
             try:
                 async for raw in ws:
@@ -2369,11 +2312,10 @@ class AgentNodeDaemon:
                 if isinstance(hermes, HermesAdapter):
                     hermes.on_effort_update = None
                 hb_task.cancel()
-                idle_task.cancel()
                 # External tasks survive disconnect so queued frames can still be recorded.
                 for t in bg_tasks:
                     t.cancel()
-                await asyncio.gather(hb_task, idle_task, *bg_tasks, return_exceptions=True)
+                await asyncio.gather(hb_task, *bg_tasks, return_exceptions=True)
                 await self.port_previews.close()
 
     async def run_forever(self) -> None:
