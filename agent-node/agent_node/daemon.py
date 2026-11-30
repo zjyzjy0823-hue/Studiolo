@@ -120,18 +120,26 @@ def _redact_config(value: Any, depth: int = 0) -> Any:
 
 @dataclass
 class SessionStream:
-    stream_id: str = field(default_factory=lambda: uuid4().hex)
+    stream_id: str = ""
     sequence: int = 0
     turn_start: int = 0
     run_id: str | None = None
     byte_count: int = 0
     events: deque[tuple[int, dict[str, Any]]] = field(default_factory=deque)
     last_event_at: float = field(default_factory=time.monotonic)
+    epoch: str = field(default="", kw_only=True)
 
-    def append(self, event: dict[str, Any]) -> dict[str, Any]:
+    def __post_init__(self) -> None:
+        self.epoch = self.epoch or self.stream_id or uuid4().hex
+        self.stream_id = self.epoch
+
+    def append(self, event: dict[str, Any], *, sequence: int | None = None) -> dict[str, Any]:
         self.last_event_at = time.monotonic()
-        self.sequence += 1
-        frame = {**event, "seq": self.sequence, "sequence": self.sequence, "streamId": self.stream_id}
+        self.sequence = self.sequence + 1 if sequence is None else sequence
+        frame = {
+            **event, "epoch": self.epoch, "seq": self.sequence,
+            "sequence": self.sequence, "streamId": self.epoch,
+        }
         size = len(json.dumps(frame, ensure_ascii=False).encode("utf-8"))
         self.events.append((size, frame))
         self.byte_count += size
@@ -442,6 +450,17 @@ class AgentNodeDaemon:
 
     def _session_busy(self, key: tuple[str, str]) -> bool:
         return key in self._active_runs or key in self._compacting_sessions
+
+    async def _session_stream_head(self, session_id: str) -> tuple[str, int] | None:
+        if self._session_event_log is None:
+            return None
+        store = self._session_event_log.store
+
+        def read_head() -> tuple[str, int]:
+            epoch = store.epoch()
+            return epoch, store.max_seq(session_id, epoch)
+
+        return await asyncio.to_thread(read_head)
 
     async def _session_running(self, adapter: Any, key: tuple[str, str]) -> tuple[bool, int | None]:
         # 本地登记优先；未登记且 adapter 是 HermesWsAdapter 时用 session_running() 兜底。
@@ -840,7 +859,13 @@ class AgentNodeDaemon:
                 return
             for event in events:
                 if stream is not None:
-                    event = stream.append(event)
+                    sequence = None
+                    sid = event.get("sessionId")
+                    if self._session_event_log is not None and isinstance(sid, str) and sid:
+                        sequence = await asyncio.to_thread(
+                            self._session_event_log.store.next_stream_seq, sid, stream.epoch, stream.sequence,
+                        )
+                    event = stream.append(event, sequence=sequence)
                 sequence = event.get("seq")
                 audit_event(
                     "node",
@@ -956,6 +981,17 @@ class AgentNodeDaemon:
                 SELECT rowid FROM chat_commands ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 16384
             )""")
             return inserted.rowcount == 1
+
+    def _release_prompt_command(self, command_id: str) -> None:
+        receipt = sha256(command_id.encode()).hexdigest()
+        try:
+            with closing(sqlite3.connect(self._command_db)) as db, db:
+                db.execute(
+                    "DELETE FROM chat_commands WHERE scope = ? AND command_hash = ?",
+                    (self._command_scope, receipt),
+                )
+        except sqlite3.Error:
+            _LOG.warning("Could not release prompt command receipt", exc_info=True)
 
     async def _request_approval(
         self,
@@ -1147,17 +1183,18 @@ class AgentNodeDaemon:
                     or type(limit) is not int or not 0 < limit <= MAX_SESSION_SEQ):
                 return {"code": "invalid_params", "source": "node"}
 
+        node_epoch = await asyncio.to_thread(log.store.epoch)
         hermes = self.adapters.get("hermes")
         recorded_epoch = None
         if provider is None or (is_snapshot and epoch is None):
-            owner = await asyncio.to_thread(log.store.session_owner, session_id, epoch or log.epoch)
+            owner = await asyncio.to_thread(log.store.session_owner, session_id, epoch or node_epoch)
             if owner is not None:
                 recorded_epoch, recorded_provider = owner
                 if provider is None:
                     provider = recorded_provider
             elif provider is None:
                 provider = next((p for p, sid in self._session_cwds if sid == session_id), None)
-            if provider is None and epoch != log.epoch and isinstance(hermes, HermesWsAdapter):
+            if provider is None and epoch != node_epoch and isinstance(hermes, HermesWsAdapter):
                 # An unrecorded Hermes session may have been opened by another gateway client.
                 provider = "hermes"
 
@@ -1189,7 +1226,7 @@ class AgentNodeDaemon:
                 return replay
 
         if is_snapshot or is_older:
-            snapshot_epoch = (epoch or recorded_epoch or log.epoch) if is_snapshot else log.epoch
+            snapshot_epoch = (epoch or recorded_epoch or node_epoch) if is_snapshot else node_epoch
             max_messages = DEFAULT_WINDOW_MESSAGES if older_limit is None else older_limit
             max_turns = DEFAULT_WINDOW_TURNS if max_messages <= DEFAULT_WINDOW_MESSAGES else max_messages
 
@@ -1204,7 +1241,7 @@ class AgentNodeDaemon:
             sliced = await asyncio.to_thread(read_window, snapshot_epoch)
             if is_older and sliced is None:
                 if recorded_epoch is None:
-                    owner = await asyncio.to_thread(log.store.session_owner, session_id, log.epoch)
+                    owner = await asyncio.to_thread(log.store.session_owner, session_id, node_epoch)
                     if owner is not None:
                         recorded_epoch, _ = owner
                 if recorded_epoch is not None:
@@ -1236,9 +1273,9 @@ class AgentNodeDaemon:
                                      if (event["provider"], event["sessionId"]) == key],
                 "todos": todos or [],
             }
-        if epoch not in (log.epoch, recorded_epoch):
+        if epoch not in (node_epoch, recorded_epoch):
             # Neither an unknown epoch nor a gateway cursor belongs to this node log.
-            return {**result, "epoch": log.epoch, "events": [], "hasMore": False, "snapshotRequired": True}
+            return {**result, "epoch": node_epoch, "events": [], "hasMore": False, "snapshotRequired": True}
         events = await asyncio.to_thread(log.store.events_since, session_id, epoch, last_seq, min(limit + 1, MAX_SESSION_SEQ))
         return {**result, "epoch": epoch, "events": events[:limit], "hasMore": len(events) > limit}
 
@@ -1689,15 +1726,23 @@ class AgentNodeDaemon:
                 raw_last_seq = frame.get("afterSequence", frame.get("lastSeq"))
                 last_seq = raw_last_seq if type(raw_last_seq) is int and raw_last_seq > 0 else 0
                 stream = self._session_streams.get(key)
+                head = None
+                if stream is None and sid:
+                    head = await self._session_stream_head(sid)
+                    stream = self._session_streams.get(key)
                 run_id = stream.run_id if stream and is_active else None
                 if stream is None and probed_running and isinstance(adapter, HermesWsAdapter):
                     run_id = self._external_run_ids.get(sid) or f"external-{int(turn_started_at or 0)}"
                 if probed_running and not local_active and run_id and isinstance(adapter, HermesWsAdapter):
                     self._external_run_ids.setdefault(sid, run_id)
                     self._last_external_run_ids.setdefault(sid, run_id)
-                latest = stream.sequence if stream else 0
+                current_stream_id, latest = None, 0
+                if stream is not None:
+                    current_stream_id, latest = stream.stream_id, stream.sequence
+                elif head is not None and head[1]:
+                    current_stream_id, latest = head
                 stream_id = frame.get("streamId")
-                generation_matches = stream_id in (None, stream.stream_id if stream else None)
+                generation_matches = stream_id in (None, current_stream_id)
                 has_cursor = bool(last_seq or (stream_id and raw_last_seq == 0))
                 incremental = has_cursor and generation_matches
                 # An external turn doesn't start a new turn in the local stream.
@@ -1714,7 +1759,7 @@ class AgentNodeDaemon:
                         "runId": run_id,
                         "incremental": incremental,
                         "lastSeq": latest,
-                        "streamId": stream.stream_id if stream else None,
+                        "streamId": current_stream_id,
                         "snapshotRequired": snapshot_required,
                         "pendingApprovals": [event for event in self._pending_approval_events.values()
                                              if (event["provider"], event["sessionId"]) == key],
@@ -2287,13 +2332,23 @@ class AgentNodeDaemon:
                             raise ValueError("会话上下文压缩耗时过长，请稍后重试") from None
                     if run_key in self._compacting_sessions:
                         raise ValueError("会话上下文压缩耗时过长，请稍后重试")
-                if command_id and not await asyncio.to_thread(self._claim_prompt_command, command_id):
+                busy = self._session_busy(run_key)
+                steer_fn = getattr(adapter, "steer", None) if cmd == "prompt.send" else None
+                if busy and steer_fn is None:
+                    raise ValueError("当前会话已有任务运行中")
+                # Reserve the idle session before the SQLite claim yields to other commands.
+                if not busy:
+                    self._active_runs.add(run_key)
+                claimed = False
+                try:
+                    claimed = not command_id or await asyncio.to_thread(self._claim_prompt_command, command_id)
+                finally:
+                    if not busy and not claimed:
+                        self._active_runs.discard(run_key)
+                if not claimed:
                     await send_back({"type": "DuplicateIgnored", "commandId": command_id})
                     return
-                if self._session_busy(run_key):
-                    steer_fn = getattr(adapter, "steer", None) if cmd == "prompt.send" else None
-                    if steer_fn is None:
-                        raise ValueError("当前会话已有任务运行中")
+                if busy:
                     try:
                         ok = await steer_fn(session_id=sid, text=text)
                     except Exception as exc:
@@ -2304,11 +2359,16 @@ class AgentNodeDaemon:
                                      "sessionId": sid, "code": "" if ok else "not_redirected",
                                      "message": "已转为插话" if ok else "当前会话运行中，插话未被接受"})
                     return
-                self._active_runs.add(run_key)
                 try:
-                    before_tree = await asyncio.to_thread(
-                        create_git_checkpoint, session_dir, self.config.allowed_roots
-                    )
+                    try:
+                        before_tree = await asyncio.to_thread(
+                            create_git_checkpoint, session_dir, self.config.allowed_roots
+                        )
+                    except BaseException:
+                        if command_id:
+                            await asyncio.to_thread(self._release_prompt_command, command_id)
+                        raise
+                    head = await self._session_stream_head(sid)
                 except BaseException:
                     self._active_runs.discard(run_key)
                     raise
@@ -2318,7 +2378,14 @@ class AgentNodeDaemon:
                 codex_settled = False
                 if provider == "hermes":
                     self._external_run_ids.pop(sid, None)
-                stream = self._session_streams.setdefault(run_key, SessionStream())
+                stream = self._session_streams.get(run_key)
+                if head is not None and (stream is None or stream.epoch != head[0]):
+                    epoch, sequence = head
+                    stream = SessionStream(epoch=epoch, sequence=sequence)
+                elif stream is None:
+                    _LOG.info("Session event store disabled, using an in-memory stream (session=%s)", sid)
+                    stream = SessionStream()
+                self._session_streams[run_key] = stream
                 stream.turn_start = stream.sequence
                 stream.run_id = eff_req_id
                 self._session_streams.move_to_end(run_key)
@@ -2437,6 +2504,8 @@ class AgentNodeDaemon:
                                 "runId": turn_state["runId"] or eff_req_id, "steered": True,
                             })
                             return
+                    if command_id and not turn_state["runId"]:
+                        await asyncio.to_thread(self._release_prompt_command, command_id)
                     _LOG.exception("prompt failed (provider=%s)", provider)
                     await wrapped_emit({
                         "type": "Failed", "sessionId": sid, "requestId": eff_req_id,
