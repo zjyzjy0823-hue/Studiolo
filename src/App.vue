@@ -12,6 +12,7 @@ import OpusIcon from './components/ui/OpusIcon.vue'
 import OpusSyncBadge from './components/ui/OpusSyncBadge.vue'
 import { libraryItems } from './components/layout/opusNavigation'
 import OpusModulePage from './pages/OpusModulePage.vue'
+import UniversePage from './pages/UniversePage.vue'
 import ChatPage from './pages/ChatPage.vue'
 import SpacePage from './pages/SpacePage.vue'
 import DashboardPage from './pages/DashboardPage.vue'
@@ -41,10 +42,10 @@ import { nextWorkbenchTheme, useWorkbenchTheme, workbenchThemeLabel } from './co
 import type { WorkbenchTheme } from './composables/useWorkbenchTheme'
 import { applyThemeToRoot, resolveThemeState } from './theme/registry'
 
-type Page = 'Home' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads'
+type Page = 'Home' | 'Universe' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads'
 type SettingsDestination = 'sync' | 'downloads'
 const pagePaths: Record<Page, string> = {
-  Home: '/', Dashboard: '/dashboard', Websites: '/websites', Devices: '/devices', Agents: '/agents',
+  Home: '/', Universe: '/universe', Dashboard: '/dashboard', Websites: '/websites', Devices: '/devices', Agents: '/agents',
   Data: '/data', Ledger: '/ledger', Automation: '/automation', API: '/api', Settings: '/settings', Space: '/space', Chat: '/chat',
   Downloads: '/downloads',
 }
@@ -88,6 +89,7 @@ watch(currentPage, page => {
 const shellRef = ref<InstanceType<typeof OpusShell> | null>(null)
 const spacePageRef = ref<InstanceType<typeof SpacePage> | null>(null)
 const chatPageRef = ref<InstanceType<typeof ChatPage> | null>(null)
+const universePageRef = ref<InstanceType<typeof UniversePage> | null>(null)
 const storedPreviewMode = localStorage.getItem('studiolo:preview-mode')
 const previewMode = ref<'light' | 'dark' | null>(
   storedPreviewMode === 'light' || storedPreviewMode === 'dark' ? storedPreviewMode : null
@@ -106,7 +108,7 @@ const desktopError = ref('')
 let backendTimer: ReturnType<typeof setInterval> | undefined
 let restoringSession = false
 const currentComponent = computed(() => ({
-  Home: TodayPage, Dashboard: DashboardPage,
+  Home: TodayPage, Universe: OpusModulePage, Dashboard: DashboardPage,
   Websites: WebsitesPage, Devices: DevicesPage, Agents: AgentsPage,
   Data: DataPage, Ledger: LedgerPage, Automation: AutomationPage,
   API: ApiPage, Settings: SettingsPage, Space: OpusModulePage, Chat: OpusModulePage,
@@ -270,9 +272,10 @@ function back(): boolean {
   if (mobile.value) {
     if (closeTopDialog() || shellRef.value?.handleMobileBack()) return true
     const page = currentPage.value === 'Chat' ? chatPageRef.value
-      : currentPage.value === 'Settings' ? settingsPageRef.value
-        : currentPage.value === 'Space' ? spacePageRef.value
-          : pageRef.value
+      : currentPage.value === 'Universe' ? universePageRef.value
+        : currentPage.value === 'Settings' ? settingsPageRef.value
+          : currentPage.value === 'Space' ? spacePageRef.value
+            : pageRef.value
     if (page?.handleMobileBack?.()) return true
   }
   if (!auth.user && !auth.androidOffline) return false
@@ -379,6 +382,7 @@ onUnmounted(() => {
     @navigate="navigate" @mobile-tab="navigate($event, undefined, 'replace')" @create="create" @action="showToast" @open-space="openQuickSpace" @sync-settings="openSyncSettings" @back="back" @toggle-mode="toggleColorMode" @toggle-theme="toggleWorkbenchTheme" @set-theme="setThemeWithToast" @toggle-reduced-motion="setReducedMotionWithToast(!motionReduced)">
     <template #default="{ syncStatus, syncLabel, syncKind, openSync, inLibrary }">
       <TodayPage v-if="currentPage === 'Home'" :mobile="mobile" :sync-status="syncStatus" :sync-label="syncLabel" :sync-kind="syncKind" @navigate="navigate" @action="showToast" @create="create" @sync="openSync" @ask-agent="shellRef?.openDock()" />
+      <UniversePage v-else-if="currentPage === 'Universe'" ref="universePageRef" :mobile="mobile" :reduced-motion="motionReduced" @navigate="navigate" @action="showToast" />
       <ChatPage v-else-if="currentPage === 'Chat'" ref="chatPageRef" :mobile="mobile" @navigate="navigate" @action="showToast" @mobile-fullscreen="hideMobileTabbar = $event" />
       <SpacePage v-else-if="currentPage === 'Space'" ref="spacePageRef" :mobile="mobile" @action="showToast" @back="back" />
       <div v-else-if="inLibrary" :class="libraryDetailOpen ? 'opus-subpage-host' : 'mpage'">

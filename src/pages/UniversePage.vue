@@ -1,0 +1,1755 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import OpusIcon from '../components/ui/OpusIcon.vue'
+import { useFleetStore } from '../stores/fleet'
+import {
+  PROVIDER_COLORS,
+  buildLiveFleetUniverse,
+  bulletEase,
+  createDemoUniverse,
+  getMoonPosition,
+  getPlanetPosition,
+  parabolaPoint,
+  shortestAngleDelta,
+  syncEqualSpacing,
+  syncOrbitRanks,
+  type ClientBeacon,
+  type CoreHub,
+  type TracerBullet,
+  type TracerBulletRelay,
+  type UniversePlanet,
+  type UniverseRipple,
+  type UniverseSpark,
+  type UniverseStar,
+} from '../components/universe/universeModel'
+import {
+  readStudioloPalette,
+  renderUniverseFrame,
+  type CameraState,
+  type PointerFieldState,
+  type RenderSelection,
+  type UniversePalette,
+} from '../components/universe/universeCanvasRenderer'
+
+const props = defineProps<{
+  mobile?: boolean
+  reducedMotion?: boolean
+}>()
+
+const emit = defineEmits<{
+  navigate: [page: string]
+  action: [message: string]
+}>()
+
+const fleet = useFleetStore()
+
+const motionPaused = ref(Boolean(props.reducedMotion))
+const popoverOpen = ref(false)
+const draftMessage = ref('')
+const hoveringEntity = ref(false)
+const activeCameraId = ref<'overview' | string>('overview')
+
+const viewportEl = ref<HTMLElement | null>(null)
+const canvasEl = ref<HTMLCanvasElement | null>(null)
+const popoverEl = ref<HTMLElement | null>(null)
+const msgInputEl = ref<HTMLInputElement | null>(null)
+
+const stars = ref<UniverseStar[]>([])
+const planets = ref<UniversePlanet[]>([])
+const client = ref<ClientBeacon>({
+  id: 'client-beacon', name: 'Client', x: -405, y: 140, r: 14.5,
+  pulse: 0, recoilX: 0, recoilY: 0, muzzleFlash: 0, hoverScale: 1,
+})
+const core = ref<CoreHub>({
+  id: 'studiolo-core', name: 'Core', x: -308, y: 76, r: 16, online: true,
+  pulse: 0, recoilX: 0, recoilY: 0, muzzleFlash: 0, hoverScale: 1,
+})
+const bullets: TracerBullet[] = []
+const ripples: UniverseRipple[] = []
+const sparks: UniverseSpark[] = []
+
+const selectedType = ref<RenderSelection['type']>('planet')
+const selectedId = ref('')
+const selectedParentId = ref<string | null>(null)
+const uiTick = ref(0)
+
+let hoveredRef: RenderSelection | null = null
+/** 选中锁焦动效进度（0 -> 1） */
+let selectionAnim = 1
+/** 浮窗展开瞬间锁定的外展方向，避免慢速公转跨过中轴线时卡片突然左右跳边 */
+let popoverPreferLeft = false
+
+const popoverStyle = ref<{ left: string; top: string }>({ left: '0px', top: '0px' })
+
+const cam: CameraState = { x: -42, y: 2, zoom: 1.0 }
+const targetCam: CameraState = { x: -42, y: 2, zoom: 1.0 }
+
+let palette: UniversePalette = readStudioloPalette()
+let viewW = 900
+let viewH = 600
+let dpr = 1
+let rafId = 0
+let lastTs = 0
+let clock = 0
+let gatePingTimer = 0
+let themeObserver: MutationObserver | null = null
+let resizeObserver: ResizeObserver | null = null
+
+let dragging = false
+let dragMoved = false
+let dsX = 0
+let dsY = 0
+let csX = 0
+let csY = 0
+
+/** 多点触控指针表，用于手机端双指捏合缩放 */
+const activePointers = new Map<number, { x: number; y: number }>()
+let pinching = false
+let pinchStartDist = 0
+let pinchStartZoom = 1
+let pinchWorldAnchor = { x: 0, y: 0 }
+
+const pointerField: PointerFieldState = { x: 0, y: 0, strength: 0 }
+let rawPointerX = 0
+let rawPointerY = 0
+let pointerInside = false
+
+const isLiveMultiNode = computed(() => fleet.nodes.length >= 2)
+
+function bumpUi() {
+  uiTick.value++
+}
+
+function computeOverviewCamera(): CameraState {
+  const padX = props.mobile ? 36 : 92
+  const padY = props.mobile ? 180 : 96
+  const fitX = (viewW - padX) / 800
+  const fitY = (viewH - padY) / 435
+  const minZ = props.mobile ? 0.42 : 0.58
+  const zoom = Math.max(minZ, Math.min(1.32, Math.min(fitX, fitY)))
+  // 手机端底部有悬浮 TabBar，略微下移世界中心让星系落在上方可视区正中
+  return { x: -42, y: props.mobile ? 32 : 2, zoom }
+}
+
+function focusCamera(mode: 'overview' | string, immediate = false) {
+  activeCameraId.value = mode
+  if (mode === 'overview') {
+    const ov = computeOverviewCamera()
+    targetCam.x = ov.x
+    targetCam.y = ov.y
+    targetCam.zoom = ov.zoom
+  } else {
+    const s = stars.value.find(item => item.id === mode)
+    if (s) {
+      targetCam.x = s.x
+      targetCam.y = s.y
+      targetCam.zoom = 1.68
+    }
+  }
+  if (immediate) {
+    cam.x = targetCam.x
+    cam.y = targetCam.y
+    cam.zoom = targetCam.zoom
+  }
+}
+
+function loadUniverseData(immediateCam = false) {
+  const data = isLiveMultiNode.value
+    ? buildLiveFleetUniverse(
+        fleet.nodes,
+        fleet.sessionsByKey,
+        fleet.messagesBySession,
+        fleet.runningBySession,
+        fleet.pendingApprovalsList,
+      )
+    : createDemoUniverse()
+  stars.value = data.stars
+  planets.value = data.planets
+  client.value = data.client
+  core.value = data.core
+  bullets.length = 0
+  ripples.length = 0
+  sparks.length = 0
+  selectedType.value = data.planets.length ? 'planet' : 'star'
+  selectedId.value = data.planets[0]?.id ?? data.stars[0]?.id ?? ''
+  selectedParentId.value = null
+  popoverOpen.value = false
+  focusCamera('overview', immediateCam)
+  bumpUi()
+}
+
+watch(() => props.reducedMotion, value => {
+  motionPaused.value = Boolean(value)
+})
+
+watch(
+  () => [fleet.nodes.length, Object.keys(fleet.sessionsByKey).length, fleet.pendingApprovalsList.length],
+  () => {
+    if (isLiveMultiNode.value) loadUniverseData()
+  },
+)
+
+const activePlanet = computed<UniversePlanet | undefined>(() => {
+  void uiTick.value
+  if (selectedType.value === 'planet') return planets.value.find(p => p.id === selectedId.value)
+  if (selectedType.value === 'moon') return planets.value.find(p => p.id === selectedParentId.value)
+  return planets.value.find(p => p.starId === selectedId.value) ?? planets.value[0]
+})
+
+const activeStar = computed<UniverseStar | undefined>(() => {
+  void uiTick.value
+  if (selectedType.value === 'star') return stars.value.find(s => s.id === selectedId.value)
+  if (activePlanet.value) return stars.value.find(s => s.id === activePlanet.value!.starId)
+  return stars.value[0]
+})
+
+const activeOrbit = computed(() => {
+  void uiTick.value
+  if (!activeStar.value || !activePlanet.value) return undefined
+  return activeStar.value.agentOrbits.find(o => o.provider === activePlanet.value!.provider)
+})
+
+const activeMoon = computed(() => {
+  void uiTick.value
+  if (selectedType.value !== 'moon' || !activePlanet.value) return undefined
+  return activePlanet.value.moons.find(m => m.id === selectedId.value)
+})
+
+const sortedActiveOrbits = computed(() => {
+  void uiTick.value
+  if (!activeStar.value) return []
+  return [...activeStar.value.agentOrbits].sort((a, b) => b.requests - a.requests)
+})
+
+const openGates = computed(() => {
+  void uiTick.value
+  return planets.value.filter(p => p.status === 'gate' && p.gate?.state === 'open')
+})
+
+const latestMessages = computed(() => {
+  void uiTick.value
+  const list = activePlanet.value?.messages ?? []
+  return list.slice(-2)
+})
+
+function worldToScreen(wx: number, wy: number) {
+  return { x: (wx - cam.x) * cam.zoom + viewW / 2, y: (wy - cam.y) * cam.zoom + viewH / 2 }
+}
+
+function screenToWorld(sx: number, sy: number) {
+  return { x: (sx - viewW / 2) / cam.zoom + cam.x, y: (sy - viewH / 2) / cam.zoom + cam.y }
+}
+
+function getSelectedWorldAnchor(): { x: number; y: number } | null {
+  if (selectedType.value === 'planet' && activePlanet.value) {
+    return getPlanetPosition(stars.value, activePlanet.value)
+  }
+  if (selectedType.value === 'moon' && activePlanet.value && activeMoon.value) {
+    return getMoonPosition(stars.value, activePlanet.value, activeMoon.value)
+  }
+  if (selectedType.value === 'star' && activeStar.value) {
+    return { x: activeStar.value.x, y: activeStar.value.y }
+  }
+  if (selectedType.value === 'core') {
+    return { x: core.value.x, y: core.value.y }
+  }
+  if (selectedType.value === 'client') {
+    return { x: client.value.x, y: client.value.y }
+  }
+  return null
+}
+
+/** 始终沿「恒星 → 行星」径向外侧方向展开轻卡片，并锁定外展方向防止慢速公转时左右跳边 */
+function updatePopoverPosition(recomputeSide = false) {
+  if (!popoverOpen.value || props.mobile) return
+  const anchor = getSelectedWorldAnchor()
+  if (!anchor) return
+  const sc = worldToScreen(anchor.x, anchor.y)
+  const cardW = popoverEl.value?.offsetWidth || 268
+  const cardH = popoverEl.value?.offsetHeight || 180
+  const pad = 14
+  const gap = 18
+
+  if (recomputeSide) {
+    popoverPreferLeft = false
+    if ((selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
+      popoverPreferLeft = anchor.x < activeStar.value.x - 6
+    }
+  }
+
+  let left = popoverPreferLeft ? sc.x - cardW - gap : sc.x + gap
+  if (left + cardW + pad > viewW) left = sc.x - cardW - gap
+  if (left < pad) left = sc.x + gap
+  left = Math.max(pad, Math.min(viewW - cardW - pad, left))
+
+  let top = sc.y - cardH * 0.42
+  if ((selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
+    const dy = anchor.y - activeStar.value.y
+    if (Math.abs(dy) > 20) top += dy > 0 ? 12 : -12
+  }
+  top = Math.max(pad, Math.min(viewH - cardH - pad, top))
+
+  popoverStyle.value = { left: `${left.toFixed(1)}px`, top: `${top.toFixed(1)}px` }
+}
+
+function closePopover() {
+  popoverOpen.value = false
+  draftMessage.value = ''
+}
+
+function spawnRipple(x: number, y: number, color: string, maxR = 20) {
+  ripples.push({ x, y, r: 2.5, maxR, alpha: 0.9, color })
+}
+
+function emitImpactSparks(x: number, y: number, dirX: number, dirY: number, color: string, count = 5) {
+  const baseAngle = Math.atan2(dirY, dirX)
+  for (let i = 0; i < count; i++) {
+    const spread = (Math.random() - 0.5) * 1.45
+    const spd = 28 + Math.random() * 44
+    sparks.push({
+      kind: 'scatter',
+      x,
+      y,
+      vx: Math.cos(baseAngle + spread) * spd,
+      vy: Math.sin(baseAngle + spread) * spd,
+      life: 0.28 + Math.random() * 0.14,
+      maxLife: 0.42,
+      size: 1.15 + Math.random() * 0.65,
+      color,
+    })
+  }
+}
+
+function applyMuzzleRecoil(source: 'client' | 'core' | UniversePlanet, toPt: { x: number; y: number }, color: string) {
+  const fromPt = source === 'client'
+    ? client.value
+    : source === 'core'
+      ? core.value
+      : getPlanetPosition(stars.value, source)
+  const dx = toPt.x - fromPt.x
+  const dy = toPt.y - fromPt.y
+  const len = Math.max(1, Math.hypot(dx, dy))
+  const nx = dx / len
+  const ny = dy / len
+
+  if (source === 'client') {
+    client.value.recoilX = -nx * 1.8
+    client.value.recoilY = -ny * 1.8
+    client.value.muzzleFlash = 1
+  } else if (source === 'core') {
+    core.value.recoilX = -nx * 1.5
+    core.value.recoilY = -ny * 1.5
+    core.value.muzzleFlash = 1
+  } else {
+    source.recoilX = -nx * 1.5
+    source.recoilY = -ny * 1.5
+  }
+
+  for (let i = 0; i < 2; i++) {
+    const spread = (i === 0 ? -0.35 : 0.35)
+    const a = Math.atan2(ny, nx) + spread
+    sparks.push({
+      kind: 'muzzle',
+      x: fromPt.x + nx * 10,
+      y: fromPt.y + ny * 10,
+      vx: Math.cos(a) * 32,
+      vy: Math.sin(a) * 32,
+      life: 0.16,
+      maxLife: 0.16,
+      size: 1.3,
+      color,
+    })
+  }
+}
+
+function fireBullet(opts: {
+  kind: TracerBullet['kind']
+  fromPt: { x: number; y: number }
+  toPlanetId?: string | null
+  toClient?: boolean
+  toCore?: boolean
+  relay?: TracerBulletRelay
+  color: string
+  text?: string
+  fromName?: string
+  outbox?: boolean
+  bend?: number
+  speed?: number
+}) {
+  const defaultBend = opts.toCore
+    ? 0.16
+    : opts.kind === 'reply' ? -0.22 : opts.kind === 'cross' ? -0.28 : 0.24
+  const defaultSpeed = opts.toCore
+    ? 2.35
+    : opts.kind === 'reply' ? 1.55 : opts.kind === 'gatePing' ? 1.2 : 1.4
+  bullets.push({
+    kind: opts.kind,
+    fromPt: { x: opts.fromPt.x, y: opts.fromPt.y },
+    toPlanetId: opts.toPlanetId ?? null,
+    toClient: Boolean(opts.toClient),
+    toCore: Boolean(opts.toCore),
+    relay: opts.relay,
+    color: opts.color,
+    text: opts.text ?? '',
+    fromName: opts.fromName ?? '',
+    bend: opts.bend ?? defaultBend,
+    u: 0,
+    speed: opts.speed ?? defaultSpeed,
+    outbox: Boolean(opts.outbox),
+    stalled: false,
+    reigniteT: 0,
+    trail: [],
+  })
+}
+
+function sendMessageToPlanet(planet: UniversePlanet, text: string, boostAmount = 6, autoClose = false) {
+  const star = stars.value.find(s => s.id === planet.starId)
+  if (!star) return
+  const orb = star.agentOrbits.find(o => o.provider === planet.provider)
+
+  client.value.pulse = 1
+  planet.messages.push({ role: 'user', text })
+
+  if (orb) {
+    orb.requests += boostAmount
+    syncOrbitRanks(star)
+  }
+
+  if (isLiveMultiNode.value && planet.realSessionKey && star.online) {
+    void fleet.sendPromptToSpecificSession(planet.realSessionKey, text)
+  }
+
+  if (autoClose) closePopover()
+
+  const bColor = star.online ? (orb?.colorHex || palette.accent) : palette.warn
+  applyMuzzleRecoil('client', core.value, bColor)
+
+  if (!star.online) {
+    fireBullet({
+      kind: 'outbox',
+      fromPt: client.value,
+      toCore: true,
+      color: palette.warn,
+      text,
+      relay: {
+        kind: 'outbox',
+        toPlanetId: planet.id,
+        color: palette.warn,
+        text,
+        outbox: true,
+        bend: 0.24,
+      },
+    })
+    emit('action', `${star.name} 离线，指令已暂存 Core 队列`)
+    bumpUi()
+    return
+  }
+
+  fireBullet({
+    kind: 'prompt',
+    fromPt: client.value,
+    toCore: true,
+    color: bColor,
+    text,
+    relay: {
+      kind: 'prompt',
+      toPlanetId: planet.id,
+      color: bColor,
+      text,
+      bend: 0.22,
+    },
+  })
+  bumpUi()
+}
+
+function handleSubmitMessage() {
+  const txt = draftMessage.value.trim()
+  if (!txt || !activePlanet.value) return
+  draftMessage.value = ''
+  sendMessageToPlanet(activePlanet.value, txt, 6, true)
+}
+
+function onBulletHit(b: TracerBullet) {
+  const tail = b.trail.length >= 2 ? b.trail[b.trail.length - 2] : b.fromPt
+
+  if (b.toCore) {
+    core.value.pulse = 1
+    core.value.muzzleFlash = 0.85
+    spawnRipple(core.value.x, core.value.y, b.color, 20)
+    if (b.relay) {
+      let nextTo: { x: number; y: number } = client.value
+      if (b.relay.toPlanetId) {
+        const tp = planets.value.find(x => x.id === b.relay!.toPlanetId)
+        if (tp) nextTo = getPlanetPosition(stars.value, tp)
+      }
+      applyMuzzleRecoil('core', nextTo, b.relay.color)
+      fireBullet({
+        kind: b.relay.kind,
+        fromPt: { x: core.value.x, y: core.value.y },
+        toPlanetId: b.relay.toPlanetId,
+        toClient: b.relay.toClient,
+        color: b.relay.color,
+        text: b.relay.text,
+        fromName: b.relay.fromName,
+        outbox: b.relay.outbox,
+        bend: b.relay.bend,
+      })
+    }
+    return
+  }
+
+  if (b.toClient) {
+    client.value.pulse = 0.7
+    spawnRipple(client.value.x, client.value.y, b.color, 22)
+    emitImpactSparks(client.value.x, client.value.y, client.value.x - tail.x, client.value.y - tail.y, b.color, 4)
+    return
+  }
+  const p = planets.value.find(x => x.id === b.toPlanetId)
+  if (!p) return
+  const pp = getPlanetPosition(stars.value, p)
+  p.hitPop = 1
+  spawnRipple(pp.x, pp.y, b.color, 20)
+  emitImpactSparks(pp.x, pp.y, pp.x - tail.x, pp.y - tail.y, b.color, 5)
+
+  if (b.kind === 'prompt' || b.kind === 'outbox') {
+    p.status = 'running'
+    if (!isLiveMultiNode.value) {
+      p.messages.push({ role: 'assistant', tool: '已受理', text: `已收到「${b.text}」，正在执行…` })
+      window.setTimeout(() => fireBullet({
+        kind: 'reply',
+        fromPt: getPlanetPosition(stars.value, p),
+        toCore: true,
+        color: palette.ok,
+        relay: { kind: 'reply', toClient: true, color: palette.ok, bend: -0.18 },
+      }), 140)
+      window.setTimeout(() => fireBullet({
+        kind: 'reply',
+        fromPt: getPlanetPosition(stars.value, p),
+        toCore: true,
+        color: palette.ok,
+        relay: { kind: 'reply', toClient: true, color: palette.ok, bend: -0.18 },
+      }), 340)
+    }
+    bumpUi()
+  }
+}
+
+function recallMoon(planet: UniversePlanet, moonId: string) {
+  const moon = planet.moons.find(m => m.id === moonId)
+  if (!moon || moon.returning) return
+  moon.returning = true
+  moon.retT = 0
+  moon.retStartAngle = moon.angle
+  if (selectedType.value === 'moon' && selectedId.value === moonId) {
+    closePopover()
+  }
+  syncEqualSpacing(stars.value, planets.value)
+  bumpUi()
+  emit('action', `已召回子代理 ${moon.name}`)
+}
+
+function resolveGate(planet: UniversePlanet, approve: boolean) {
+  if (!planet.gate) return
+  planet.gate.state = approve ? 'approved' : 'denied'
+  planet.status = approve ? 'idle' : 'running'
+  planet.hitPop = 1
+  const pp = getPlanetPosition(stars.value, planet)
+  const col = approve ? palette.ok : palette.danger
+  spawnRipple(pp.x, pp.y, col, 24)
+  applyMuzzleRecoil('client', core.value, col)
+  fireBullet({
+    kind: 'reply',
+    fromPt: client.value,
+    toCore: true,
+    color: col,
+    relay: { kind: 'reply', toPlanetId: planet.id, color: col },
+  })
+  planet.messages.push({
+    role: 'assistant',
+    tool: approve ? '已批准' : '已拒绝',
+    text: approve ? '审批通过并完成交付。' : '审批已拒绝，等待修正。',
+  })
+  closePopover()
+  bumpUi()
+  emit('action', approve ? `已批准 ${planet.name}` : `已拒绝 ${planet.name}`)
+}
+
+function focusPlanetWithPopover(planet: UniversePlanet) {
+  const pp = getPlanetPosition(stars.value, planet)
+  targetCam.x = pp.x
+  targetCam.y = pp.y
+  targetCam.zoom = Math.max(1.55, targetCam.zoom)
+  activeCameraId.value = planet.starId
+  selectedType.value = 'planet'
+  selectedId.value = planet.id
+  selectedParentId.value = null
+  selectionAnim = 0
+  popoverOpen.value = true
+  spawnRipple(pp.x, pp.y, PROVIDER_COLORS[planet.provider]?.hex || palette.accent, 18)
+  bumpUi()
+  void nextTick(() => updatePopoverPosition(true))
+}
+
+function focusOrbitPlanet(starId: string, provider: UniversePlanet['provider']) {
+  const p = planets.value.find(x => x.starId === starId && x.provider === provider)
+  if (p) focusPlanetWithPopover(p)
+}
+
+function focusNextGate() {
+  const next = openGates.value[0]
+  if (!next) return
+  focusPlanetWithPopover(next)
+}
+
+function openInRealChat() {
+  const p = activePlanet.value
+  if (p?.realSessionKey) {
+    void fleet.activateSession(p.realSessionKey)
+  }
+  emit('navigate', 'Chat')
+}
+
+function countPeersOnOrbit(starId: string, provider: UniversePlanet['provider']) {
+  return planets.value.filter(x => x.starId === starId && x.provider === provider).length
+}
+
+function resizeCanvas() {
+  if (!viewportEl.value || !canvasEl.value) return
+  const rect = viewportEl.value.getBoundingClientRect()
+  viewW = Math.max(280, rect.width)
+  viewH = Math.max(260, rect.height)
+  dpr = Math.min(window.devicePixelRatio || 1, 2)
+  canvasEl.value.width = Math.round(viewW * dpr)
+  canvasEl.value.height = Math.round(viewH * dpr)
+  updatePopoverPosition()
+}
+
+function hitTest(sx: number, sy: number): { type: RenderSelection['type']; id: string; parentId?: string; x: number; y: number } | null {
+  const w = screenToWorld(sx, sy)
+  if (cam.zoom >= 0.72) {
+    for (const p of planets.value) {
+      for (const m of p.moons) {
+        const mp = getMoonPosition(stars.value, p, m)
+        if (Math.hypot(w.x - mp.x, w.y - mp.y) <= 7.5 / Math.max(0.8, cam.zoom)) {
+          return { type: 'moon', id: m.id, parentId: p.id, x: mp.x, y: mp.y }
+        }
+      }
+    }
+  }
+  for (const p of planets.value) {
+    const pp = getPlanetPosition(stars.value, p)
+    if (Math.hypot(w.x - pp.x, w.y - pp.y) <= p.radius + 6) {
+      return { type: 'planet', id: p.id, x: pp.x, y: pp.y }
+    }
+  }
+  if (Math.hypot(w.x - core.value.x, w.y - core.value.y) <= core.value.r + 6) {
+    return { type: 'core', id: core.value.id, x: core.value.x, y: core.value.y }
+  }
+  if (Math.hypot(w.x - client.value.x, w.y - client.value.y) <= client.value.r + 5) {
+    return { type: 'client', id: client.value.id, x: client.value.x, y: client.value.y }
+  }
+  for (const s of stars.value) {
+    if (Math.hypot(w.x - s.x, w.y - s.y) <= s.coreR + 5) {
+      return { type: 'star', id: s.id, x: s.x, y: s.y }
+    }
+  }
+  return null
+}
+
+function onPointerDown(e: PointerEvent) {
+  const canvas = canvasEl.value
+  if (!canvas) return
+  canvas.setPointerCapture(e.pointerId)
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+
+  if (activePointers.size === 2) {
+    const pts = [...activePointers.values()]
+    pinching = true
+    dragging = false
+    dragMoved = true
+    pinchStartDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+    pinchStartZoom = targetCam.zoom
+    const rect = canvas.getBoundingClientRect()
+    const midX = (pts[0].x + pts[1].x) / 2 - rect.left
+    const midY = (pts[0].y + pts[1].y) / 2 - rect.top
+    pinchWorldAnchor = screenToWorld(midX, midY)
+    return
+  }
+
+  if (activePointers.size === 1) {
+    pinching = false
+    dragging = true
+    dragMoved = false
+    dsX = e.clientX
+    dsY = e.clientY
+    csX = targetCam.x
+    csY = targetCam.y
+  }
+}
+
+function onPointerMove(e: PointerEvent) {
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  }
+
+  if (pinching && activePointers.size >= 2 && canvasEl.value) {
+    const pts = [...activePointers.values()]
+    const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+    const rect = canvasEl.value.getBoundingClientRect()
+    const midX = (pts[0].x + pts[1].x) / 2 - rect.left
+    const midY = (pts[0].y + pts[1].y) / 2 - rect.top
+    const minZ = props.mobile ? 0.4 : 0.52
+    const nextZ = Math.max(minZ, Math.min(3.5, pinchStartZoom * (dist / pinchStartDist)))
+    targetCam.zoom = nextZ
+    targetCam.x = pinchWorldAnchor.x - (midX - viewW / 2) / nextZ
+    targetCam.y = pinchWorldAnchor.y - (midY - viewH / 2) / nextZ
+    return
+  }
+
+  if (canvasEl.value) {
+    const rect = canvasEl.value.getBoundingClientRect()
+    rawPointerX = e.clientX - rect.left
+    rawPointerY = e.clientY - rect.top
+    if (!pointerInside && e.pointerType === 'mouse') {
+      pointerField.x = rawPointerX
+      pointerField.y = rawPointerY
+      pointerInside = true
+    }
+    if (!dragging && e.pointerType === 'mouse') {
+      const hit = hitTest(rawPointerX, rawPointerY)
+      hoveredRef = hit ? { type: hit.type, id: hit.id } : null
+      hoveringEntity.value = Boolean(hit)
+    }
+  }
+  if (!dragging) return
+  const dx = e.clientX - dsX
+  const dy = e.clientY - dsY
+  if (Math.hypot(dx, dy) > 4) dragMoved = true
+  targetCam.x = csX - dx / cam.zoom
+  targetCam.y = csY - dy / cam.zoom
+}
+
+function onPointerLeave() {
+  pointerInside = false
+  hoveredRef = null
+  hoveringEntity.value = false
+}
+
+function onPointerCancel(e: PointerEvent) {
+  activePointers.delete(e.pointerId)
+  if (activePointers.size < 2) pinching = false
+  if (activePointers.size === 0) dragging = false
+}
+
+function onPointerUp(e: PointerEvent) {
+  activePointers.delete(e.pointerId)
+  if (pinching) {
+    if (activePointers.size === 1) {
+      const [rem] = activePointers.values()
+      pinching = false
+      dragging = true
+      dsX = rem.x
+      dsY = rem.y
+      csX = targetCam.x
+      csY = targetCam.y
+    } else if (activePointers.size === 0) {
+      pinching = false
+      dragging = false
+    }
+    return
+  }
+
+  dragging = false
+  if (dragMoved || !canvasEl.value) return
+  const rect = canvasEl.value.getBoundingClientRect()
+  const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top)
+  if (!hit) {
+    closePopover()
+    return
+  }
+  selectedType.value = hit.type
+  selectedId.value = hit.id
+  selectedParentId.value = hit.parentId ?? null
+  selectionAnim = 0
+  popoverOpen.value = true
+
+  let selColor = palette.accent
+  if (hit.type === 'planet') {
+    const p = planets.value.find(item => item.id === hit.id)
+    if (p) selColor = p.status === 'gate' ? palette.warn : (PROVIDER_COLORS[p.provider]?.hex || palette.accent)
+  } else if (hit.type === 'moon') {
+    const parent = planets.value.find(item => item.id === hit.parentId)
+    const m = parent?.moons.find(item => item.id === hit.id)
+    selColor = m ? (PROVIDER_COLORS[m.provider]?.hex || palette.moonBlue) : palette.moonBlue
+  } else if (hit.type === 'star') {
+    const st = stars.value.find(item => item.id === hit.id)
+    selColor = st?.online ? palette.text : palette.danger
+  } else if (hit.type === 'core') {
+    selColor = core.value.online ? palette.text : palette.danger
+  }
+  spawnRipple(hit.x, hit.y, selColor, hit.type === 'star' || hit.type === 'core' ? 28 : hit.type === 'moon' ? 12 : 18)
+
+  bumpUi()
+  void nextTick(() => {
+    updatePopoverPosition(true)
+    if (hit.type === 'planet' && !props.mobile) {
+      msgInputEl.value?.focus()
+    }
+  })
+}
+
+function onDoubleClick(e: MouseEvent) {
+  if (!canvasEl.value) return
+  const rect = canvasEl.value.getBoundingClientRect()
+  const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top)
+  if (!hit) {
+    focusCamera('overview')
+    return
+  }
+  targetCam.x = hit.x
+  targetCam.y = hit.y
+  targetCam.zoom = hit.type === 'star' ? 1.68 : 2.15
+  if (hit.type === 'star') activeCameraId.value = hit.id
+}
+
+function onWheel(e: WheelEvent) {
+  if (!canvasEl.value) return
+  const rect = canvasEl.value.getBoundingClientRect()
+  const sx = e.clientX - rect.left
+  const sy = e.clientY - rect.top
+  const before = screenToWorld(sx, sy)
+  const nextZ = Math.max(0.52, Math.min(3.5, targetCam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)))
+  targetCam.zoom = nextZ
+  targetCam.x = before.x - (sx - viewW / 2) / nextZ
+  targetCam.y = before.y - (sy - viewH / 2) / nextZ
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && popoverOpen.value) {
+    closePopover()
+  }
+}
+
+function tick(now: number) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000)
+  lastTs = now
+  const anim = !motionPaused.value
+  if (anim) {
+    clock += dt
+    gatePingTimer += dt
+  }
+
+  cam.x += (targetCam.x - cam.x) * Math.min(1, dt * 8.5)
+  cam.y += (targetCam.y - cam.y) * Math.min(1, dt * 8.5)
+  cam.zoom += (targetCam.zoom - cam.zoom) * Math.min(1, dt * 8.5)
+
+  const lockedPlanet = popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon')
+    ? activePlanet.value
+    : undefined
+
+  // 1. 恒星冷启动波、悬停缩放、以及 Agent 轨道弹簧换轨与极慢速选中公转
+  for (const s of stars.value) {
+    if (s.bootWave > 0) {
+      s.bootWave += dt * 1.45
+      if (s.bootWave >= 1) s.bootWave = 0
+    }
+    const sHoverTarget = hoveredRef?.type === 'star' && hoveredRef.id === s.id ? 1.1 : 1
+    s.hoverScale += (sHoverTarget - s.hoverScale) * Math.min(1, dt * 12)
+
+    for (const orb of s.agentOrbits) {
+      const acc = (orb.targetR - orb.r) * 78 - orb.rVel * 12.5
+      orb.rVel += acc * dt
+      orb.r += orb.rVel * dt
+      if (Math.abs(orb.targetR - orb.r) < 0.05 && Math.abs(orb.rVel) < 0.05) {
+        orb.r = orb.targetR
+        orb.rVel = 0
+      }
+
+      if (orb.sweep > 0) {
+        orb.sweep += dt * 1.35
+        if (orb.sweep >= 1) orb.sweep = 0
+      }
+
+      const isLockedOrbit = lockedPlanet && lockedPlanet.starId === s.id && lockedPlanet.provider === orb.provider
+      if (anim && s.online) {
+        const speedMul = isLockedOrbit ? 0.08 : 1
+        orb.phase += orb.speed * speedMul * dt
+      }
+    }
+  }
+
+  // 2. 同轨星体弹簧平分、命中回弹与卫星运动
+  syncEqualSpacing(stars.value, planets.value)
+  for (const p of planets.value) {
+    const star = stars.value.find(s => s.id === p.starId)
+    const angDiff = shortestAngleDelta(p.angle, p.targetAngle)
+    p.angleVel += (angDiff * 72 - p.angleVel * 13) * dt
+    p.angle += p.angleVel * dt
+
+    if (p.birth < 1) p.birth = Math.min(1, p.birth + dt * (anim ? 3.2 : 10))
+    if (p.hitPop > 0) p.hitPop = Math.max(0, p.hitPop - dt * 3.2)
+    p.recoilX *= Math.pow(0.001, dt)
+    p.recoilY *= Math.pow(0.001, dt)
+
+    const pHoverTarget = hoveredRef?.type === 'planet' && hoveredRef.id === p.id ? 1.18 : 1
+    p.hoverScale += (pHoverTarget - p.hoverScale) * Math.min(1, dt * 14)
+
+    const isLockedMoonOwner = popoverOpen.value && selectedType.value === 'moon' && selectedParentId.value === p.id
+    if (anim && star?.online) {
+      const moonRunMul = isLockedMoonOwner ? 0.06 : 1
+      const moonIdleMul = isLockedMoonOwner ? 0.1 : 1
+      p.moonPhaseRun += 1.45 * moonRunMul * dt
+      p.moonPhaseIdle += 0.3 * moonIdleMul * dt
+    }
+
+    for (let i = p.moons.length - 1; i >= 0; i--) {
+      const m = p.moons[i]
+      if (m.birth < 1) m.birth = Math.min(1, m.birth + dt * (anim ? 2.5 : 10))
+      if (m.orbitDraw < 1) m.orbitDraw = Math.min(1, m.orbitDraw + dt * (anim ? 2.2 : 10))
+      m.r += (m.targetR - m.r) * Math.min(1, dt * 6.5)
+
+      const mDiff = shortestAngleDelta(m.angle, m.targetAngle)
+      m.angleVel += (mDiff * 80 - m.angleVel * 14) * dt
+      m.angle += m.angleVel * dt
+
+      if (anim && star?.online && m.status === 'running') {
+        m.pingPhase += dt * 0.85
+      }
+      const mHoverTarget = hoveredRef?.type === 'moon' && hoveredRef.id === m.id ? 1.25 : 1
+      m.hoverScale += (mHoverTarget - m.hoverScale) * Math.min(1, dt * 14)
+
+      if (m.returning) {
+        m.retT += dt * 1.75
+        if (m.retT >= 1) {
+          const pp = getPlanetPosition(stars.value, p)
+          p.hitPop = 0.75
+          spawnRipple(pp.x, pp.y, palette.moonBlue, 18)
+          emitImpactSparks(pp.x, pp.y, Math.cos(m.retStartAngle), Math.sin(m.retStartAngle), palette.moonBlue, 4)
+          p.moons.splice(i, 1)
+          syncEqualSpacing(stars.value, planets.value)
+          bumpUi()
+        }
+      }
+    }
+  }
+
+  // Client & Core 回弹与悬停缩放
+  client.value.recoilX *= Math.pow(0.001, dt)
+  client.value.recoilY *= Math.pow(0.001, dt)
+  if (client.value.pulse > 0) client.value.pulse = Math.max(0, client.value.pulse - dt * 2.5)
+  if (client.value.muzzleFlash > 0) client.value.muzzleFlash = Math.max(0, client.value.muzzleFlash - dt * 5.6)
+  const cHoverTarget = hoveredRef?.type === 'client' ? 1.12 : 1
+  client.value.hoverScale += (cHoverTarget - client.value.hoverScale) * Math.min(1, dt * 14)
+
+  core.value.recoilX *= Math.pow(0.001, dt)
+  core.value.recoilY *= Math.pow(0.001, dt)
+  if (core.value.pulse > 0) core.value.pulse = Math.max(0, core.value.pulse - dt * 2.4)
+  if (core.value.muzzleFlash > 0) core.value.muzzleFlash = Math.max(0, core.value.muzzleFlash - dt * 5.4)
+  const kHoverTarget = hoveredRef?.type === 'core' ? 1.12 : 1
+  core.value.hoverScale += (kHoverTarget - core.value.hoverScale) * Math.min(1, dt * 14)
+
+  // 待批 Gate 定时脉冲弹（经 Core 中继至 Client）
+  if (anim && gatePingTimer >= 3.4) {
+    gatePingTimer = 0
+    const openG = planets.value.filter(p => p.status === 'gate' && p.gate?.state === 'open')
+    openG.forEach((gp, idx) => {
+      window.setTimeout(() => {
+        if (gp.status === 'gate' && gp.gate?.state === 'open') {
+          fireBullet({
+            kind: 'gatePing',
+            fromPt: getPlanetPosition(stars.value, gp),
+            toCore: true,
+            color: palette.warn,
+            bend: 0.22,
+            speed: 1.5,
+            relay: { kind: 'gatePing', toClient: true, color: palette.warn, bend: 0.16 },
+          })
+        }
+      }, idx * 450)
+    })
+  }
+
+  // 3. 抛物线变速子弹推进
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i]
+    let toPt: { x: number; y: number }
+    if (b.toCore) {
+      toPt = core.value
+    } else if (b.toClient) {
+      toPt = client.value
+    } else {
+      const tp = planets.value.find(p => p.id === b.toPlanetId)
+      if (!tp) {
+        bullets.splice(i, 1)
+        continue
+      }
+      toPt = getPlanetPosition(stars.value, tp)
+    }
+
+    if (b.outbox) {
+      const tp = planets.value.find(p => p.id === b.toPlanetId)
+      const st = tp ? stars.value.find(s => s.id === tp.starId) : undefined
+      if (st && !st.online && b.u >= 0.72) {
+        if (!b.stalled) {
+          b.stalled = true
+          b.stalledBasePt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
+        }
+        if (b.stalledBasePt) {
+          const drift = Math.sin(clock * 3.2) * 1.6
+          b.trail = [{ x: b.stalledBasePt.x + drift, y: b.stalledBasePt.y + drift * 0.5 }]
+        }
+        continue
+      }
+      if (b.stalled) {
+        b.stalled = false
+        b.reigniteT = 0.12
+        b.speed = 2.05
+      }
+    }
+
+    if (b.reigniteT > 0) {
+      b.reigniteT = Math.max(0, b.reigniteT - dt)
+      continue
+    }
+
+    b.u += b.speed * dt
+    const pt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
+    b.trail.push(pt)
+    const maxTrail = b.kind === 'reply' ? 11 : b.outbox ? 22 : 18
+    if (b.trail.length > maxTrail) b.trail.shift()
+
+    if (b.u >= 1) {
+      onBulletHit(b)
+      bullets.splice(i, 1)
+    }
+  }
+
+  // 4. 更新微粒与冲击环
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const sp = sparks[i]
+    sp.life -= dt
+    if (sp.life <= 0) {
+      sparks.splice(i, 1)
+      continue
+    }
+    if (sp.kind === 'accrete' && sp.targetX !== undefined && sp.targetY !== undefined) {
+      sp.x += (sp.targetX - sp.x) * Math.min(1, dt * 10)
+      sp.y += (sp.targetY - sp.y) * Math.min(1, dt * 10)
+    } else {
+      sp.x += sp.vx * dt
+      sp.y += sp.vy * dt
+      sp.vx *= Math.pow(0.06, dt)
+      sp.vy *= Math.pow(0.06, dt)
+    }
+  }
+
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const rp = ripples[i]
+    rp.r += (rp.maxR - rp.r) * Math.min(1, dt * 6.5)
+    rp.alpha -= dt * 1.7
+    if (rp.alpha <= 0) ripples.splice(i, 1)
+  }
+
+  // 5. 鼠标点阵扭曲场 & 选中锁焦推进
+  if (selectionAnim < 1) {
+    selectionAnim = Math.min(1, selectionAnim + dt * (anim ? 4.2 : 12))
+  }
+  const targetStrength = anim && pointerInside ? 1 : 0
+  pointerField.strength += (targetStrength - pointerField.strength) * Math.min(1, dt * 6.5)
+  pointerField.x += (rawPointerX - pointerField.x) * Math.min(1, dt * 11)
+  pointerField.y += (rawPointerY - pointerField.y) * Math.min(1, dt * 11)
+
+  const ctx = canvasEl.value?.getContext('2d')
+  if (ctx) {
+    renderUniverseFrame(
+      ctx,
+      viewW,
+      viewH,
+      dpr,
+      cam,
+      clock,
+      palette,
+      stars.value,
+      planets.value,
+      client.value,
+      core.value,
+      bullets,
+      ripples,
+      sparks,
+      popoverOpen.value ? { type: selectedType.value, id: selectedId.value } : { type: 'client', id: '' },
+      hoveredRef,
+      pointerField,
+      selectionAnim,
+    )
+  }
+
+  if (popoverOpen.value) {
+    updatePopoverPosition()
+  }
+
+  rafId = requestAnimationFrame(tick)
+}
+
+onMounted(() => {
+  palette = readStudioloPalette()
+  resizeCanvas()
+  loadUniverseData(true)
+
+  if (viewportEl.value) {
+    resizeObserver = new ResizeObserver(resizeCanvas)
+    resizeObserver.observe(viewportEl.value)
+  }
+  themeObserver = new MutationObserver(() => {
+    palette = readStudioloPalette()
+  })
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-mode', 'class', 'style'],
+  })
+  window.addEventListener('keydown', onKeyDown)
+
+  lastTs = performance.now()
+  rafId = requestAnimationFrame(tick)
+})
+
+function handleMobileBack(): boolean {
+  if (!popoverOpen.value) return false
+  closePopover()
+  return true
+}
+
+defineExpose({ handleMobileBack })
+
+onUnmounted(() => {
+  cancelAnimationFrame(rafId)
+  resizeObserver?.disconnect()
+  themeObserver?.disconnect()
+  window.removeEventListener('keydown', onKeyDown)
+})
+</script>
+
+<template>
+  <div ref="viewportEl" class="universe-stage" :class="{ 'is-mobile': mobile }">
+    <canvas
+      ref="canvasEl"
+      class="universe-canvas"
+      :class="{ 'is-pointer': hoveringEntity }"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerCancel"
+      @pointerleave="onPointerLeave"
+      @dblclick="onDoubleClick"
+      @wheel.prevent="onWheel"
+    />
+
+    <!-- 左上角极简视角浮片 -->
+    <div v-if="stars.length" class="hud-tl">
+      <div class="hud-pill hud-pill--cams" role="group" aria-label="视角聚焦">
+        <button type="button" :class="{ active: activeCameraId === 'overview' }" @click="focusCamera('overview')">全景</button>
+        <button
+          v-for="s in stars"
+          :key="s.id"
+          type="button"
+          :class="{ active: activeCameraId === s.id }"
+          @click="focusCamera(s.id)"
+        >
+          {{ s.name }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 左下角极简缩放与动效开关（手机端打开底卡时避让） -->
+    <div v-if="!(mobile && popoverOpen)" class="hud-bl">
+      <div class="hud-pill">
+        <button type="button" aria-label="缩小" @click="targetCam.zoom = Math.max(mobile ? 0.4 : 0.52, targetCam.zoom * 0.82)">−</button>
+        <button type="button" aria-label="全景居中" @click="focusCamera('overview')">◎</button>
+        <button type="button" aria-label="放大" @click="targetCam.zoom = Math.min(3.5, targetCam.zoom * 1.22)">+</button>
+        <span class="hud-pill__sep" aria-hidden="true" />
+        <button type="button" class="hud-pill__motion" @click="motionPaused = !motionPaused">
+          {{ motionPaused ? '恢复动效' : '暂停动效' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 右下角待批 Gate 定位点（仅存在待批项且未遮挡手机底卡时出现） -->
+    <button
+      v-if="openGates.length > 0 && !(mobile && popoverOpen)"
+      type="button"
+      class="hud-br-gate is-warn"
+      :title="`定位待批 Gate (${openGates.length})`"
+      :aria-label="`定位待批 Gate (${openGates.length})`"
+      @click="focusNextGate"
+    >
+      <span class="hud-br-gate__dot" />
+    </button>
+
+    <!-- 点选星体就地轻卡片（桌面端沿径向外侧弹性浮现；手机端贴底部 TabBar 上方滑出） -->
+    <Transition :name="mobile ? 'sp-sheet' : 'sp-pop'">
+      <section
+        v-if="popoverOpen"
+        ref="popoverEl"
+        class="star-popover"
+        :class="{ 'is-mobile': mobile }"
+        :style="mobile ? undefined : popoverStyle"
+        role="dialog"
+        aria-label="星体详情"
+        @pointerdown.stop
+      >
+        <template v-if="selectedType === 'planet' && activePlanet && activeStar">
+          <header class="sp-head">
+            <span class="sp-dot" :style="{ background: activeOrbit?.colorHex || 'var(--accent)' }" />
+            <div class="sp-head__copy">
+              <div class="sp-title">{{ activePlanet.name }}</div>
+              <div class="sp-sub">{{ activeStar.name }} · {{ activeOrbit?.requests ?? 0 }} req</div>
+            </div>
+            <button type="button" class="sp-icon-btn" title="进入 Agent 对话页" aria-label="进入 Agent 对话页" @click="openInRealChat">
+              <OpusIcon name="external" />
+            </button>
+            <button type="button" class="sp-icon-btn" title="关闭" aria-label="关闭" @click="closePopover">
+              <OpusIcon name="x" />
+            </button>
+          </header>
+
+          <div v-if="activePlanet.status === 'gate' && activePlanet.gate?.state === 'open'" class="sp-gate">
+            <div class="sp-gate__title">⚠ {{ activePlanet.gate.label }}</div>
+            <div class="sp-gate__cmd">{{ activePlanet.gate.command }}</div>
+            <div class="sp-gate__btns">
+              <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(activePlanet, true)">批准放行</button>
+              <button type="button" class="sp-btn" @click="resolveGate(activePlanet, false)">拒绝</button>
+            </div>
+          </div>
+
+          <div v-else class="sp-summary">
+            <div v-for="(msg, i) in latestMessages" :key="i" class="sp-summary__line">
+              <span class="sp-summary__role">{{ msg.role === 'user' ? '你' : (msg.tool || 'Agent') }}</span>
+              <span class="sp-summary__text">{{ msg.text }}</span>
+            </div>
+          </div>
+
+          <form class="sp-composer" @submit.prevent="handleSubmitMessage">
+            <input ref="msgInputEl" v-model="draftMessage" type="text" placeholder="发送指令…" />
+            <button type="submit" class="sp-btn sp-btn--primary" aria-label="发送">↑</button>
+          </form>
+        </template>
+
+        <template v-else-if="selectedType === 'moon' && activePlanet && activeMoon">
+          <header class="sp-head">
+            <span class="sp-dot" :style="{ background: PROVIDER_COLORS[activeMoon.provider]?.hex || '#3b82f6' }" />
+            <div class="sp-head__copy">
+              <div class="sp-title">{{ activeMoon.name }} · {{ activeMoon.role }}</div>
+              <div class="sp-sub">隶属 {{ activePlanet.name }} · {{ activeMoon.status === 'running' ? '运行中' : '待命' }}</div>
+            </div>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+          </header>
+          <div class="sp-row-btns">
+            <button type="button" class="sp-btn sp-btn--primary" @click="recallMoon(activePlanet, activeMoon.id)">召回子代理</button>
+          </div>
+        </template>
+
+        <template v-else-if="selectedType === 'star' && activeStar">
+          <header class="sp-head">
+            <span class="sp-dot" :style="{ background: activeStar.online ? 'var(--ok, #16803c)' : 'var(--danger, #dc2626)' }" />
+            <div class="sp-head__copy">
+              <div class="sp-title">{{ activeStar.fullName }}</div>
+              <div class="sp-sub">{{ activeStar.online ? '节点在线' : '节点离线' }}</div>
+            </div>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+          </header>
+          <div class="sp-orbits">
+            <button
+              v-for="(orb, idx) in sortedActiveOrbits"
+              :key="orb.provider"
+              type="button"
+              class="sp-orbit-row sp-orbit-row--btn"
+              @click="focusOrbitPlanet(activeStar.id, orb.provider)"
+            >
+              <span class="sp-dot" :style="{ background: orb.colorHex }" />
+              <span class="sp-orbit-name">{{ idx + 1 }}. {{ orb.label }}</span>
+              <span class="sp-orbit-stat">{{ orb.requests }} req · {{ countPeersOnOrbit(activeStar.id, orb.provider) }} 会话</span>
+            </button>
+          </div>
+          <footer class="sp-foot">
+            <button type="button" class="sp-link" @click="focusCamera(activeStar.id)">聚焦星系</button>
+            <button type="button" class="sp-link" @click="focusCamera('overview'); closePopover()">返回全景</button>
+          </footer>
+        </template>
+
+        <template v-else-if="selectedType === 'core'">
+          <header class="sp-head">
+            <span class="sp-dot" :style="{ background: core.online ? 'var(--ok, #16803c)' : 'var(--danger, #dc2626)' }" />
+            <div class="sp-head__copy">
+              <div class="sp-title">Studiolo Core</div>
+              <div class="sp-sub">在线 {{ stars.filter(s => s.online).length }}/{{ stars.length }} 节点{{ openGates.length ? ` · ${openGates.length} 待批` : '' }}</div>
+            </div>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+          </header>
+          <div class="sp-orbits">
+            <button
+              v-for="s in stars"
+              :key="s.id"
+              type="button"
+              class="sp-orbit-row sp-orbit-row--btn"
+              @click="focusCamera(s.id); closePopover()"
+            >
+              <span class="sp-dot" :style="{ background: s.online ? 'var(--ok, #16803c)' : 'var(--danger, #dc2626)' }" />
+              <span class="sp-orbit-name">{{ s.fullName }}</span>
+              <span class="sp-orbit-stat">{{ s.online ? '在线' : '离线' }}</span>
+            </button>
+          </div>
+          <footer v-if="openGates.length" class="sp-foot">
+            <button type="button" class="sp-link" @click="focusNextGate()">处理待批 ({{ openGates.length }})</button>
+          </footer>
+        </template>
+
+        <template v-else>
+          <header class="sp-head">
+            <span class="sp-dot" style="background:var(--accent)" />
+            <div class="sp-head__copy">
+              <div class="sp-title">Client</div>
+              <div class="sp-sub">已连 {{ stars.filter(s => s.online).length }}/{{ stars.length }} 节点</div>
+            </div>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+          </header>
+          <div class="sp-row-btns">
+            <button type="button" class="sp-btn" @click="focusCamera('overview'); closePopover()">全景视野</button>
+            <button v-if="openGates.length" type="button" class="sp-btn sp-btn--primary" @click="focusNextGate()">处理待批 ({{ openGates.length }})</button>
+          </div>
+        </template>
+      </section>
+    </Transition>
+  </div>
+</template>
+
+<style scoped>
+.universe-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.universe-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+.universe-canvas.is-pointer {
+  cursor: pointer;
+}
+
+.universe-canvas:active {
+  cursor: grabbing;
+}
+
+.hud-tl {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  display: flex;
+  align-items: center;
+  z-index: 10;
+}
+
+.hud-bl {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  z-index: 10;
+}
+
+.hud-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+}
+
+.hud-pill button {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--fs, 1));
+  min-width: 28px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.hud-pill button:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.hud-pill button.active {
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.hud-pill__sep {
+  width: 1px;
+  height: 14px;
+  background: var(--line-strong);
+  margin: 0 2px;
+}
+
+.hud-pill__motion {
+  font-size: calc(11.5px * var(--fs, 1));
+  padding: 0 9px;
+}
+
+.hud-br-gate {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--warn, #d97706);
+  background: var(--warn-soft, rgba(217, 119, 6, 0.12));
+  backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  z-index: 10;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+
+.hud-br-gate__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--warn, #d97706);
+}
+
+/* 轻卡片弹性浮现过渡（遵循 compositor-only opacity + transform） */
+.sp-pop-enter-active,
+.sp-pop-leave-active {
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sp-pop-enter-from,
+.sp-pop-leave-to {
+  opacity: 0;
+  transform: scale(0.94);
+}
+
+/* 手机端底部轻弹卡过渡（仅合成层 opacity + transform） */
+.sp-sheet-enter-active,
+.sp-sheet-leave-active {
+  transition: opacity 0.18s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sp-sheet-enter-from,
+.sp-sheet-leave-to {
+  opacity: 0;
+  transform: translateY(18px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-pop-enter-active,
+  .sp-pop-leave-active,
+  .sp-sheet-enter-active,
+  .sp-sheet-leave-active {
+    transition: opacity 0.12s ease;
+  }
+  .sp-pop-enter-from,
+  .sp-pop-leave-to,
+  .sp-sheet-enter-from,
+  .sp-sheet-leave-to {
+    transform: none;
+  }
+}
+
+.universe-stage.is-mobile .hud-tl {
+  top: 12px;
+  left: 12px;
+  max-width: calc(100% - 24px);
+}
+
+.universe-stage.is-mobile .hud-pill--cams {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.universe-stage.is-mobile .hud-pill--cams::-webkit-scrollbar {
+  display: none;
+}
+
+.universe-stage.is-mobile .hud-pill--cams button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.universe-stage.is-mobile .hud-bl {
+  left: 12px;
+  bottom: calc(88px + env(safe-area-inset-bottom));
+}
+
+.universe-stage.is-mobile .hud-br-gate {
+  right: 12px;
+  bottom: calc(88px + env(safe-area-inset-bottom));
+}
+
+.star-popover {
+  position: absolute;
+  z-index: 25;
+  width: 268px;
+  max-width: calc(100vw - 28px);
+  padding: 11px 12px;
+  border-radius: var(--r-lg, 14px);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.12);
+  display: grid;
+  gap: 9px;
+  font-size: calc(12px * var(--fs, 1));
+}
+
+.sp-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.sp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.sp-head__copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.sp-title {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-sub {
+  font-size: calc(11px * var(--fs, 1));
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-icon-btn {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sp-icon-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.sp-summary {
+  display: grid;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.sp-summary__line {
+  display: grid;
+  gap: 2px;
+  line-height: 1.4;
+}
+
+.sp-summary__role {
+  font-size: calc(10.5px * var(--fs, 1));
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.sp-summary__text {
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sp-gate {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--warn, #d97706);
+  background: var(--warn-soft, rgba(217, 119, 6, 0.08));
+  display: grid;
+  gap: 6px;
+}
+
+.sp-gate__title {
+  font-weight: 600;
+  color: var(--warn, #b45309);
+}
+
+.sp-gate__cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: calc(11px * var(--fs, 1));
+  word-break: break-all;
+  color: var(--text);
+}
+
+.sp-gate__btns,
+.sp-row-btns {
+  display: flex;
+  gap: 6px;
+}
+
+.sp-composer {
+  display: flex;
+  gap: 6px;
+}
+
+.sp-composer input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 5px 8px;
+  font-size: calc(12px * var(--fs, 1));
+  outline: none;
+}
+
+.sp-composer input:focus {
+  border-color: var(--text);
+}
+
+.sp-btn {
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: calc(11.5px * var(--fs, 1));
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sp-btn:hover {
+  background: var(--surface-2);
+}
+
+.sp-btn--primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+  font-weight: 500;
+}
+
+.sp-btn--primary:hover {
+  opacity: 0.9;
+  background: var(--accent);
+}
+
+.sp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.sp-link {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: calc(11px * var(--fs, 1));
+  padding: 2px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.sp-link:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.sp-orbits {
+  display: grid;
+  gap: 5px;
+}
+
+.sp-orbit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.sp-orbit-row--btn {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.sp-orbit-row--btn:hover {
+  background: var(--surface-3);
+}
+
+.sp-orbit-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.sp-orbit-stat {
+  margin-left: auto;
+  font-size: calc(11px * var(--fs, 1));
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-3);
+}
+
+.star-popover.is-mobile {
+  left: 12px;
+  right: 12px;
+  bottom: calc(84px + env(safe-area-inset-bottom));
+  top: auto;
+  width: auto;
+  max-width: none;
+}
+</style>

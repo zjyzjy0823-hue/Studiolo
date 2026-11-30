@@ -460,7 +460,7 @@ onUnmounted(() => {
             <div v-if="tab.page === '+'" class="tab-add"><button type="button" aria-label="快速新增" :aria-expanded="!!add" @click="add = add ? '' : 'tx'"><OpusIcon name="plus" /></button></div>
             <button v-else class="tab" type="button" :aria-current="mobileActive === tab.page ? 'page' : undefined" @click="go(tab.page === 'Ledger' ? savedLibrary : tab.page, true)">
               <span class="ico"><OpusIcon :name="tab.icon" /></span>{{ tab.label }}
-              <span v-if="tab.page === 'Home' && syncStatus?.conflicts" class="badge">{{ syncStatus.conflicts }}</span><span v-if="tab.page === 'Chat' && fleet.pendingApprovalsList.length" class="badge">{{ fleet.pendingApprovalsList.length }}</span><span v-if="tab.page === 'Automation' && attentionTasks" class="badge">{{ attentionTasks }}</span>
+              <span v-if="tab.page === 'Home' && syncStatus?.conflicts" class="badge">{{ syncStatus.conflicts }}</span><span v-if="tab.page === 'Chat' && fleet.pendingApprovalsList.length" class="badge">{{ fleet.pendingApprovalsList.length }}</span>
             </button>
           </template>
         </nav>

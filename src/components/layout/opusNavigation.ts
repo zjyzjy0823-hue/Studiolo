@@ -1,5 +1,8 @@
 export const navigation = [
-  { section: '', items: [{ page: 'Home', label: '今天', icon: 'today' }] },
+  { section: '', items: [
+    { page: 'Home', label: '今天', icon: 'today' },
+    { page: 'Universe', label: '空间', icon: 'orbit' },
+  ] },
   { section: '资料', items: [
     { page: 'Ledger', label: '账本', icon: 'ledger' },
     { page: 'Websites', label: '网站', icon: 'globe' },
@@ -23,7 +26,7 @@ export const mobileTabs = [
   { page: 'Chat', label: '对话', icon: 'chat' },
   { page: '+', label: '快速新增', icon: 'plus' },
   { page: 'Ledger', label: '资料', icon: 'layers' },
-  { page: 'Automation', label: '任务', icon: 'tasks' },
+  { page: 'Universe', label: '空间', icon: 'orbit' },
 ] as const
 
 export const libraryItems = navigation[1].items
