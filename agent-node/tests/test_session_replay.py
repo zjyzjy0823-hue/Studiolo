@@ -117,18 +117,17 @@ def test_node_snapshot_and_event_pages(make_node, provider):
     asyncio.run(run())
 
 
-def test_node_snapshot_and_event_replay_after_restart(make_node, monkeypatch):
-    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-a")
+def test_node_snapshot_and_event_replay_after_restart(make_node):
     original = make_node()._session_event_log
     session, provider = "restarted-session", "codex"
     frame = {"sessionId": session, "provider": provider, "runId": "turn-1"}
     with original.store:
+        original.store.set_epoch("epoch-a")
         original.record({**frame, "type": "Accepted"})
         original.record({**frame, "type": "TextDelta", "text": "Persisted "})
         original.record({**frame, "type": "TextDelta", "text": "reply"})
         original.record({**frame, "type": "Completed"})
 
-    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-b")
     node = make_node()
 
     async def run():
@@ -150,6 +149,7 @@ def test_node_snapshot_and_event_replay_after_restart(make_node, monkeypatch):
                            "events": [], "hasMore": False, "snapshotRequired": True}
 
     with node._session_event_log.store:
+        node._session_event_log.store.set_epoch("epoch-b")
         asyncio.run(run())
 
 
@@ -343,8 +343,7 @@ def test_queued_external_events_are_recorded_when_core_disconnects(make_node, mo
         asyncio.run(run())
 
 
-def test_session_older_uses_recorded_epoch_after_restart(make_node, monkeypatch):
-    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-a")
+def test_session_older_uses_recorded_epoch_after_restart(make_node):
     original_node = make_node()
     original = original_node._session_event_log
     session, provider = "restarted-session", "codex"
@@ -358,11 +357,11 @@ def test_session_older_uses_recorded_epoch_after_restart(make_node, monkeypatch)
         return await rpc(original_node, "session.snapshot", sessionId=session)
 
     with original.store:
+        original.store.set_epoch("epoch-a")
         latest = asyncio.run(latest_page())
     assert latest["epoch"] == "epoch-a"
     assert latest["hasMoreBefore"] is True
 
-    monkeypatch.setattr("agent_node.session_events._NODE_EPOCH", "epoch-b")
     node = make_node()
 
     async def run():
@@ -379,6 +378,7 @@ def test_session_older_uses_recorded_epoch_after_restart(make_node, monkeypatch)
         assert first["beforeCursor"] is None
 
     with node._session_event_log.store:
+        node._session_event_log.store.set_epoch("epoch-b")
         asyncio.run(run())
 
 

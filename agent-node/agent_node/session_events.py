@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import groupby
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -44,6 +45,8 @@ _EVENT_TYPES = frozenset({
 })
 _TURN_TYPES = _EVENT_TYPES - {"session.created", "session.running", "notice", "snapshot.ready", "context.compacted"}
 _NODE_EPOCH = str(uuid4())
+_LOG = logging.getLogger(__name__)
+_SQLITE_TIMEOUT = 5.0
 MAX_SESSION_SEQ = (1 << 63) - 1
 DEFAULT_WINDOW_TURNS = 40
 DEFAULT_WINDOW_MESSAGES = 120
@@ -81,6 +84,9 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE TABLE IF NOT EXISTS session_event_heads (
     session_id TEXT, epoch TEXT, seq INTEGER NOT NULL, PRIMARY KEY(session_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS node_meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
 );
 """
 _INSERT_EVENT = """
@@ -121,9 +127,18 @@ class EventStore:
                     pass
                 else:
                     os.close(fd)
-                db = sqlite3.connect(self.path, check_same_thread=False)
+                db = sqlite3.connect(self.path, timeout=_SQLITE_TIMEOUT, check_same_thread=False)
                 try:
-                    db.execute("PRAGMA journal_mode = WAL")
+                    deadline = time.monotonic() + _SQLITE_TIMEOUT
+                    while True:
+                        try:
+                            db.execute("PRAGMA journal_mode = WAL").fetchone()
+                            break
+                        except sqlite3.OperationalError as exc:
+                            # Switching journal mode can bypass SQLite's busy timeout.
+                            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
                     db.execute("PRAGMA synchronous = FULL")
                     db.executescript(_SCHEMA)
                 except BaseException:
@@ -144,6 +159,42 @@ class EventStore:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+    def epoch(self) -> str:
+        """Return the event log's persisted epoch, creating it on first use."""
+        with self._connection() as db:
+            row = db.execute("SELECT value FROM node_meta WHERE key = 'session_epoch'").fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT OR IGNORE INTO node_meta VALUES ('session_epoch', ?, unixepoch())",
+                    (uuid4().hex,),
+                )
+                row = db.execute("SELECT value FROM node_meta WHERE key = 'session_epoch'").fetchone()
+        return row[0]
+
+    def bump_epoch(self, reason: str) -> str:
+        """Start a new generation after log damage or a hard truncation."""
+        epoch = uuid4().hex
+        with self._connection() as db:
+            db.execute(
+                """INSERT INTO node_meta VALUES ('session_epoch', ?, unixepoch())
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+                (epoch,),
+            )
+        _LOG.warning("Session event log epoch changed: %s", reason)
+        return epoch
+
+    def set_epoch(self, value: str) -> str:
+        """Force the persisted epoch (tests, admin recovery). Production code uses bump_epoch()."""
+        if not isinstance(value, str) or not value:
+            raise ValueError("epoch must be a non-empty string")
+        with self._connection() as db:
+            db.execute(
+                """INSERT INTO node_meta VALUES ('session_epoch', ?, unixepoch())
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+                (value,),
+            )
+        return value
 
     def append(self, event: SessionEvent) -> bool:
         row = _event_row(event)
@@ -260,11 +311,33 @@ class EventStore:
             ).fetchall()
         return [json.loads(payload) for (payload,) in rows]
 
+    @staticmethod
+    def _stream_head_key(session_id: str, epoch: str) -> str:
+        return "session_stream_head:" + json.dumps([epoch, session_id], ensure_ascii=False)
+
     def max_seq(self, session_id: str, epoch: str) -> int:
+        # A compatibility frame can normalize to zero or several stored events.
+        # Once the stream has a persisted cursor, resume from its own sequence.
         with self._connection() as db:
             return db.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = ? AND epoch = ?",
-                (session_id, epoch),
+                """SELECT COALESCE(
+                       (SELECT CAST(value AS INTEGER) FROM node_meta WHERE key = ?),
+                       (SELECT MAX(seq) FROM session_events WHERE session_id = ? AND epoch = ?),
+                       0
+                   )""",
+                (self._stream_head_key(session_id, epoch), session_id, epoch),
+            ).fetchone()[0]
+
+    def next_stream_seq(self, session_id: str, epoch: str, previous_seq: int) -> int:
+        """Reserve the next compatibility sequence before it is sent on the wire."""
+        with self._connection() as db:
+            return db.execute(
+                """INSERT INTO node_meta VALUES (?, ?, unixepoch())
+                   ON CONFLICT(key) DO UPDATE SET
+                       value = MAX(CAST(value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)),
+                       updated_at = excluded.updated_at
+                   RETURNING CAST(value AS INTEGER)""",
+                (self._stream_head_key(session_id, epoch), previous_seq + 1),
             ).fetchone()[0]
 
     def prune(self, before_ts: int) -> int:
@@ -687,7 +760,10 @@ class SessionEventLog:
 
     def __init__(self, store: EventStore) -> None:
         self.store = store
-        self.epoch = _NODE_EPOCH
+
+    @property
+    def epoch(self) -> str:
+        return self.store.epoch()
 
     def record(
         self, frame: dict[str, Any], prompt: PromptEvents | None = None,
