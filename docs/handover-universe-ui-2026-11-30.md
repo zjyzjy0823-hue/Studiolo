@@ -16,7 +16,6 @@
 | 双端导航入口 | ✅ 桌面端位于左侧栏「今天」下方；手机端占底部 TabBar 第 5 位（替换原「任务」，原「任务」仍可从「今天」任务卡进入） |
 | 真实 Fleet 联调 | 🟡 仅具备基础快照投影（`fleet.nodes.length >= 2` 自动切换），**尚未接入主动拉取、增量 reconcile、真实审批/子代理/Outbox 联动** |
 | 主线阶段 0 安全止血 | ❌ 仍未修（`/inbox/preview` 白名单信任节点自报、`/_debug/client-log` 上限轮转） |
-| 本地预览进程 | ⏹ 此前拉起的 Vite `5179` / FastAPI `8000` / Mock `agent-node` 已随服务重启停止，需按第 6 节按需重启 |
 
 **一句话**：完成了 Studiolo 零文字全屏「空间（`/universe`）」多星系 Canvas 视图的完整视觉、微动效与桌面/手机双端适配并推送分支；下一步即可直接把 `useFleetStore()` 真实实时事件接进来，或先处理阶段 0 安全止血。
 
@@ -28,7 +27,7 @@
 
 | 文件 | 改动 | 职责说明 |
 |---|---|---|
-| `src/pages/UniversePage.vue` | 新增（~850 行） | 「空间」主页面：全屏 Canvas、物理帧循环（轨道欠阻尼弹簧、同轨角度弹簧平分、后坐力/火花/冲击环、Core 两跳中继）、点阵鼠标引力跟随、桌面径向外展轻卡 + 手机贴底 Bottom Sheet、双指捏合缩放、返回键关闭底卡（`handleMobileBack`） |
+| `src/pages/UniversePage.vue` | 新增（1755 行：script 1129 / template 190 / style 430） | 「空间」主页面：全屏 Canvas、物理帧循环（轨道欠阻尼弹簧、同轨角度弹簧平分、后坐力/火花/冲击环、Core 两跳中继）、点阵鼠标引力跟随、桌面径向外展轻卡 + 手机贴底 Bottom Sheet、双指捏合缩放、返回键关闭底卡（`handleMobileBack`） |
 | `src/components/universe/universeCanvasRenderer.ts` | 新增（~990 行） | 零文字纯净 Canvas 绘制引擎：高密时空点阵多井引力扭曲（鼠标 + Core + 在线恒星 + 飞行子弹尾波）、Client 观测站、Studiolo Core 官方 `S` 双环中枢、宿主机恒星（Apple/Ubuntu/Windows）、Agent 专属轨道 + 晋升扫光、行星本体（含 Hermes 无描边圆形头像 + 呼吸柔晕 + 恒星供能脉冲 + 闲置降饱和）、Agent 头像子代理卫星（圆规描轨 + 数据回传微粒）、精密光学四段旋转选中准星 + 柔光晕、悬停/点选 Core/Client 时显影星型虚线拓扑 |
 | `src/components/universe/universeModel.ts` | 新增（~600 行） | 空间数据模型与算法：`UniverseStar` / `AgentOrbit` / `UniversePlanet` / `UniverseMoon` / `CoreHub` / `ClientBeacon` / `TracerBullet`（含 `relay` 两跳）/ `UniverseSpark`、轨道间距 `ORBIT_SLOTS = [48, 84, 120, 156]`、`MOON_RADIUS = { running: 14.5, idle: 21.5 }`、同轨平分与请求量排位算法、演示宇宙与 `buildLiveFleetUniverse()` 实时投影构造器 |
 | `src/styles/opus-icons.ts` | 修改 | 新增并重绘 `orbit`（24×24 同心断轨星盘图标：中心恒星 + 对角双行星 + 留白断口轨道，与 `today`/`globe`/`tasks` 视觉重心一致） |
@@ -114,11 +113,7 @@ npx vite --host 127.0.0.1 --port 5179 --strictPort
 # 3. 启动本地 FastAPI 后端（另一个终端）
 Set-Location d:\xiangmu\LumaDock\backend
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-
-# 4. 如需启动本地 Mock agent-node（配置在会话 scratch 目录）
-Set-Location d:\xiangmu\LumaDock\agent-node
-python -m agent_node --config "C:\Users\yuans\.gemini\antigravity\brain\4d2259a1-c72d-4968-b656-0ba59e4a768d\scratch\mock_node_config.json"
 ```
 
-- 本地演示账号：`demo` / `demo123456`（访问 `http://127.0.0.1:5179/universe`）。
-- PR 入口：https://github.com/zjyzjy0823-hue/Studiolo/pull/new/feat/universe-orchestration-ui
+> 本地联调账号、Mock 节点配置等一次性环境数据不入库，按各自本地环境自行准备。
+> PR 入口：https://github.com/zjyzjy0823-hue/Studiolo/pull/new/feat/universe-orchestration-ui
