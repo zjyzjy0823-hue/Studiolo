@@ -2,6 +2,7 @@
 export default {
     home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
     today: '<rect x="3" y="4" width="18" height="17" rx="3"/><path d="M3 9h18M8 2v4M16 2v4"/><circle cx="12" cy="15" r="2"/>',
+    orbit: '<circle cx="12" cy="12" r="2.8"/><circle cx="18.5" cy="6.5" r="2"/><circle cx="5.5" cy="17.5" r="1.75"/><path d="M3.6 13.2A8.5 8.5 0 0 1 14.3 3.8M20.4 11.1A8.5 8.5 0 0 1 9.4 20.1"/>',
     ledger: '<path d="M4 7a2 2 0 0 1 2-2h12v3"/><path d="M4 7v11a2 2 0 0 0 2 2h14V8H6a2 2 0 0 1-2-1z"/><path d="M16 14h1"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.8 5.5 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.5-3.8-9S9.5 5.5 12 3z"/>',
     globeSearch: '<path d="M12 20a8 8 0 1 1 8-8M4 11h10M12 4a13 13 0 0 0 0 16m0-16c1.5 1.5 2.4 3.5 2.7 5.5"/><circle cx="17" cy="16" r="3.5"/><path d="m19.5 18.5 2 2"/>',
