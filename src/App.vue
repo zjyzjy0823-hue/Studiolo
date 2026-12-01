@@ -22,7 +22,6 @@ import AgentsPage from './pages/AgentsPage.vue'
 import DataPage from './pages/DataPage.vue'
 import LedgerPage from './pages/LedgerPage.vue'
 import AutomationPage from './pages/AutomationPage.vue'
-import OrchPage from './pages/OrchPage.vue'
 import ApiPage from './pages/ApiPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import DownloadsPage from './pages/DownloadsPage.vue'
@@ -42,12 +41,12 @@ import { nextWorkbenchTheme, useWorkbenchTheme, workbenchThemeLabel } from './co
 import type { WorkbenchTheme } from './composables/useWorkbenchTheme'
 import { applyThemeToRoot, resolveThemeState } from './theme/registry'
 
-type Page = 'Home' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'Orch' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads'
+type Page = 'Home' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads'
 type SettingsDestination = 'sync' | 'downloads'
 const pagePaths: Record<Page, string> = {
   Home: '/', Dashboard: '/dashboard', Websites: '/websites', Devices: '/devices', Agents: '/agents',
   Data: '/data', Ledger: '/ledger', Automation: '/automation', API: '/api', Settings: '/settings', Space: '/space', Chat: '/chat',
-  Downloads: '/downloads', Orch: '/orch',
+  Downloads: '/downloads',
 }
 const pageByPath = Object.fromEntries(Object.entries(pagePaths).map(([key, value]) => [value, key])) as Record<string, Page>
 function pageFromLocation(): Page {
@@ -109,7 +108,7 @@ let restoringSession = false
 const currentComponent = computed(() => ({
   Home: TodayPage, Dashboard: DashboardPage,
   Websites: WebsitesPage, Devices: DevicesPage, Agents: AgentsPage,
-  Data: DataPage, Ledger: LedgerPage, Automation: AutomationPage, Orch: OrchPage,
+  Data: DataPage, Ledger: LedgerPage, Automation: AutomationPage,
   API: ApiPage, Settings: SettingsPage, Space: OpusModulePage, Chat: OpusModulePage,
   Downloads: DownloadsPage,
 })[currentPage.value])
@@ -385,7 +384,7 @@ onUnmounted(() => {
       <div v-else-if="inLibrary" :class="libraryDetailOpen ? 'opus-subpage-host' : 'mpage'">
         <template v-if="!libraryDetailOpen">
           <div class="mhead"><h1>资料</h1><span class="spacer"></span><button class="mpill" type="button" @click="openSync"><OpusSyncBadge :kind="syncKind" :label="syncLabel" /></button></div>
-          <div v-if="currentPage !== 'Orch'" class="msearch"><OpusIcon name="search" /><input v-model="libraryQuery" placeholder="搜索账本、网站、记录…" aria-label="搜索"></div>
+          <div class="msearch"><OpusIcon name="search" /><input v-model="libraryQuery" placeholder="搜索账本、网站、记录…" aria-label="搜索"></div>
           <button class="vault-entry mat" type="button" @click="navigate('Space')">
             <span class="lk"><OpusIcon name="lock" /></span>
             <span style="flex:1;min-width:0"><div style="font-weight:650;font-size:calc(15px * var(--fs))">共享空间</div><div class="faint" style="font-size:calc(12.5px * var(--fs))">普通随时看 · 机密按次输密 · 极密 E2EE</div></span><OpusIcon name="chevR" />
