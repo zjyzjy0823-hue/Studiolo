@@ -30,7 +30,7 @@ from ..security import authenticate_node_token, authenticate_user_jwt, bearer, c
 from ..tenancy import workspace_scope
 from ..utils.time import iso_utc
 from ..workspaces import get_personal_workspace
-from . import blobs, media, usage
+from . import blobs, chat_history, media, usage
 from .chat_ingest import ChatBatchInput, ChatBatchOut, ingest_batch
 from .hub import ALLOWED_NODE_EVENTS, SESSION_EVENTS_V1, ConnectedNode, fleet_hub, supports_session_events
 from .media_policy import (
@@ -300,6 +300,16 @@ async def _session_replay_rpc(
     workspace = get_personal_workspace(db, user)
     node = _owned_node(db, workspace.id, node_id)
     response.headers["Cache-Control"] = "no-store"
+    if isinstance(payload, (SessionSnapshotInput, SessionOlderInput)) and (
+        payload.source == "core" or await fleet_hub.get_online_node(workspace.id, node.id) is None
+    ):
+        session = chat_history.find_session(db, node, payload.sessionId, payload.provider)
+        if isinstance(payload, SessionSnapshotInput):
+            return chat_history.build_snapshot(db, session)
+        return chat_history.page_history(
+            db, session, before_cursor=payload.beforeCursor,
+            limit=payload.limit if "limit" in payload.model_fields_set else None,
+        )
     if node.revoked_at is not None:
         return {"ok": False, "code": "node_offline", "error": "Target device node is offline"}
     # Session RPC results are opaque to Core, including the owner-generated epoch and seq.
@@ -635,6 +645,45 @@ def _open_ws_db(websocket: WebSocket):
         gen.close()
 
 
+def _read_ws_history(
+    websocket: WebSocket, workspace_id: str, node_id: str, frame: dict[str, Any],
+) -> dict[str, Any] | None:
+    with _open_ws_db(websocket) as db:
+        node = db.scalar(select(AgentNode).where(AgentNode.id == node_id, AgentNode.workspace_id == workspace_id))
+        if node is None:
+            return None
+
+        provider = str(frame["provider"]) if frame.get("provider") else None
+        reply = {"nodeId": node_id, "historySource": "core"}
+        if frame.get("requestId"):
+            reply["requestId"] = frame["requestId"]
+
+        if frame["type"] == "sessions.list":
+            page = max(1, int(frame.get("page") or 1))
+            limit = max(1, int(frame.get("limit") or 30))
+            sessions = chat_history.list_sessions(db, node)
+            if provider is not None:
+                sessions = [session for session in sessions if session["provider"] == provider]
+            return {**reply, "type": "SessionsSnapshot", "provider": provider or "mock",
+                    "sessions": sessions[(page - 1) * limit:page * limit]}
+
+        session_id = str(frame.get("sessionId") or "")
+        session = chat_history.find_session(db, node, session_id, provider)
+        raw_limit = frame.get("limit")
+        before = frame.get("beforeCursor")
+        history = chat_history.page_history(
+            db, session, limit=int(raw_limit) if raw_limit is not None else None,
+            before_cursor=str(before) if before is not None else None,
+        )
+        if frame.get("pagination"):
+            # Legacy WS uses beforeCursor for the requested window and historyCursor for the next page.
+            history["historyCursor"] = history["beforeCursor"]
+            if not history.get("cursorExpired"):
+                history["beforeCursor"] = before
+        return {**reply, "type": "SessionHistory", "provider": session.provider if session else provider or "mock",
+                "sessionId": session_id, **history}
+
+
 def _persist_node_usage(websocket: WebSocket, workspace_id: str, node_id: str, frame: dict) -> None:
     try:
         with _open_ws_db(websocket) as db:
@@ -824,15 +873,24 @@ async def fleet_client_ws(websocket: WebSocket):
             return
         workspace_id = get_personal_workspace(db, user).id
 
+    async def read_history(node_id: str, frame: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            return await run_in_threadpool(_read_ws_history, websocket, workspace_id, node_id, frame)
+        except (TypeError, ValueError, OverflowError):
+            return {"type": "Error", "code": "invalid_params", "nodeId": node_id, "requestId": frame.get("requestId")}
+        except SQLAlchemyError:
+            logger.warning("Could not read Fleet history for node %s", node_id)
+            return {"type": "Error", "code": "history_unavailable", "nodeId": node_id, "requestId": frame.get("requestId")}
+
     conn_id = await fleet_hub.register_client(workspace_id, websocket, session_events_v1=session_events_v1)
     try:
         while True:
             frame = await websocket.receive_json()
             if not isinstance(frame, dict):
                 continue
-            error_reply = await fleet_hub.forward_client_command(workspace_id, conn_id, frame)
-            if error_reply is not None:
-                await fleet_hub.broadcast_workspace(workspace_id, error_reply, target_client_id=conn_id)
+            reply = await fleet_hub.forward_client_command(workspace_id, conn_id, frame, read_history=read_history)
+            if reply is not None:
+                await fleet_hub.broadcast_workspace(workspace_id, reply, target_client_id=conn_id)
     except WebSocketDisconnect:
         pass
     finally:

@@ -71,7 +71,7 @@ def test_core_negotiates_and_suppresses_legacy_replay_per_connection(client, use
     owner, _ = users
     _, node_auth = replay_node
     capabilities = ["session.events.v1"]
-    ready = {"type": "Ready", "serverCapabilities": capabilities}
+    ready = {"type": "Ready", "serverCapabilities": [*capabilities, "core.history.v1"]}
 
     with (
         client.websocket_connect("/ws/fleet/node", headers=node_auth) as node,

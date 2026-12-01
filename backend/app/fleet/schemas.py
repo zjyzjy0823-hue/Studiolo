@@ -20,19 +20,28 @@ DEFAULT_ARTIFACT_TTL_SECONDS = 7 * 24 * 3600
 MAX_SESSION_SEQ = (1 << 63) - 1
 
 
-class SessionSnapshotInput(BaseModel):
+class _SessionHistoryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sessionId: str = Field(min_length=1)
     provider: AdapterProvider | None = None
+    source: Literal["core"] | None = Field(default=None, exclude=True)
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value: Literal["core"] | None) -> Literal["core"]:
+        if value is None:
+            raise ValueError("source must be 'core' when supplied")
+        return value
 
 
-class SessionOlderInput(BaseModel):
+class SessionSnapshotInput(_SessionHistoryInput):
+    pass
+
+
+class SessionOlderInput(_SessionHistoryInput):
     """P10：窗口化后的向上分页（beforeCursor 来自上一次窗口的返回值）。"""
-    model_config = ConfigDict(extra="forbid")
 
-    sessionId: str = Field(min_length=1)
-    provider: AdapterProvider | None = None
     beforeCursor: str = Field(min_length=1)
     limit: int = Field(default=120, ge=1, le=500)
 

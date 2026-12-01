@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
@@ -167,7 +168,7 @@ def supports_session_events(capabilities: Any) -> bool:
 
 
 def client_ready() -> dict[str, Any]:
-    return {"type": "Ready", "serverCapabilities": [SESSION_EVENTS_V1]}
+    return {"type": "Ready", "serverCapabilities": [SESSION_EVENTS_V1, "core.history.v1"]}
 
 
 class FleetRelayHub:
@@ -465,8 +466,10 @@ class FleetRelayHub:
         workspace_id: str,
         client_conn_id: str,
         frame: dict[str, Any],
+        *,
+        read_history: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> dict[str, Any] | None:
-        """将前端指令校验并路由至工作区内的目标在线 AgentNode，返回即时错误帧或 None。"""
+        """校验并路由前端指令，返回即时历史响应、错误帧或 None。"""
         cmd_type = str(frame.get("type") or "")
         session_events_v1 = supports_session_events(frame.get("capabilities"))
         if cmd_type == "hello" or session_events_v1:
@@ -492,6 +495,14 @@ class FleetRelayHub:
         node = await self.get_online_node(workspace_id, target_node_id)
         command_id = str(frame.get("commandId") or frame.get("requestId") or "").strip()
         request_id = str(frame.get("requestId") or command_id).strip()
+        if (
+            read_history is not None and cmd_type in ("session.history", "sessions.list")
+            and (node is None or frame.get("source") == "core")
+        ):
+            reply = await read_history(target_node_id, frame)
+            if reply is not None:
+                return reply
+            node = None
         if node is None:
             return {
                 "type": "NodeUnavailable",
