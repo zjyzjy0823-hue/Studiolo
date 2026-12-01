@@ -24,7 +24,7 @@ _LOG = logging.getLogger(__name__)
 _PROVIDERS = frozenset({"codex", "opencode", "hermes", "antigravity", "openclaw"})
 _BUSY = {"ok": False, "code": "busy", "error": "Session is busy"}
 StartPrompt = Callable[[Any, str], Awaitable[None]]
-_PreparePrompt = Callable[[str, str | None, str, str | None], Awaitable[tuple[str, StartPrompt]]]
+_PreparePrompt = Callable[[str, str | None, str, str | None, dict[str, str]], Awaitable[tuple[str, StartPrompt]]]
 
 
 @dataclass
@@ -106,10 +106,19 @@ class OrchDispatcher:
                 or not all(isinstance(value, str) and value for value in (run_id, task_id))):
             return {"ok": False, "code": "rejected", "error": "Invalid dispatch fields"}
 
+        task_key = frame.get("taskKey")
+        if not isinstance(task_key, str) or not task_key.strip():
+            task_key = task_id
+        task_title = frame.get("taskTitle")
+        title = f"[orch:{run_id[:8]}/{task_key}]"
+        if isinstance(task_title, str) and task_title:
+            title = f"{title} {task_title}"
+        session_fields = {"title": title[:120], "dispatchId": dispatch_id, "runId": run_id, "taskKey": task_key}
+
         preparing = self._preparing[dispatch_id] = asyncio.get_running_loop().create_future()
         try:
             try:
-                sid, start = await self._send_prompt(provider, session_id, prompt, cwd)
+                sid, start = await self._send_prompt(provider, session_id, prompt, cwd, session_fields)
             except Exception:
                 result = {"ok": False, "code": "rejected", "error": "Could not prepare session"}
             else:

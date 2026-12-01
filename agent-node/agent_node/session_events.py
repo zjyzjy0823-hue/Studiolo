@@ -320,7 +320,9 @@ class EventStore:
             return [row[0] for row in db.execute(
                 """SELECT session_id FROM core_upload_deletions WHERE pending = 1
                    UNION ALL
-                   SELECT h.session_id FROM session_event_heads AS h WHERE h.epoch = ?
+                   SELECT h.session_id FROM session_event_heads AS h
+                   LEFT JOIN core_upload_progress AS p USING (session_id, epoch)
+                   WHERE h.epoch = ? AND (p.finished_seq IS NULL OR h.seq > p.finished_seq)
                    AND NOT EXISTS (SELECT 1 FROM core_upload_deletions AS d WHERE d.session_id = h.session_id)""",
                 (epoch,),
             )]
@@ -441,13 +443,16 @@ class EventStore:
 
     def core_upload_metadata(self, session_id: str, epoch: str) -> dict[str, str]:
         with self._connection() as db:
+            # Reopening a session can write another session.created without orchestration fields.
             row = db.execute(
-                """SELECT json_extract(payload, '$.title'), json_extract(payload, '$.cwd')
+                """SELECT json_extract(payload, '$.title'), json_extract(payload, '$.cwd'),
+                          json_extract(payload, '$.dispatchId')
                    FROM session_events WHERE session_id = ? AND type = 'session.created'
-                   ORDER BY (epoch = ?) DESC, at DESC, seq DESC LIMIT 1""",
+                   ORDER BY (json_type(payload, '$.dispatchId') IS 'text') DESC,
+                            (epoch = ?) DESC, at DESC, seq DESC LIMIT 1""",
                 (session_id, epoch),
             ).fetchone()
-        return {key: value for key, value in zip(("title", "cwd"), row or ()) if isinstance(value, str)}
+        return {key: value for key, value in zip(("title", "cwd", "dispatchId"), row or ()) if isinstance(value, str)}
 
     def queue_core_upload_deletion(self, session_id: str, provider: str) -> None:
         with self._connection() as db:
@@ -953,7 +958,9 @@ class SessionEventLog:
         events: list[tuple[str, dict[str, Any]]] = []
         if kind == "SessionOpened":
             turn_id = None
-            events.append(("session.created", {"provider": provider, **_event_fields(frame, "title", "cwd")}))
+            events.append(("session.created", {
+                "provider": provider, **_event_fields(frame, "title", "cwd", "dispatchId", "runId", "taskKey"),
+            }))
         elif kind == "SessionRunning" and type(frame.get("running")) is bool:
             events.append(("session.running", _event_fields(frame, "running", "runId")))
         elif kind == "Notice":

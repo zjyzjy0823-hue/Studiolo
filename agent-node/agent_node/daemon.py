@@ -468,7 +468,7 @@ class AgentNodeDaemon:
         return key in self._active_runs or key in self._compacting_sessions
 
     async def send_orch_prompt(
-        self, provider: str, session_id: str | None, prompt: str, cwd: str | None,
+        self, provider: str, session_id: str | None, prompt: str, cwd: str | None, session_fields: dict[str, str],
     ) -> tuple[str, StartPrompt]:
         """Prepare a session and defer prompt.send until Core has its reply."""
         if cwd is not None:
@@ -488,7 +488,11 @@ class AgentNodeDaemon:
             scope = {"provider": provider, "sessionId": session_id, "requestId": dispatch_id}
             try:
                 if meta is not None:
-                    await self._send_ws(ws, {"type": "SessionOpened", **meta, **scope})
+                    await self._send_ws(ws, {"type": "SessionOpened", **meta, **session_fields, **scope})
+                    try:
+                        await adapter.rename_session(session_id=session_id, title=session_fields["title"])
+                    except Exception:
+                        _LOG.debug("Could not rename orchestration session")
                 await self.handle_command(ws, {
                     "type": "prompt.send", **scope, "text": prompt,
                     **({"cwd": cwd} if cwd is not None else {}),
