@@ -65,3 +65,18 @@ test('6. 只有附件块、没有正文 → cleaned 为空字符串', () => {
   assert.equal(cleaned, '')
   assert.equal(files.length, 1)
 })
+
+test('普通工作区路径中的日志、HTML 和 Office 附件说明', () => {
+  const { files } = parseAttachmentNote([
+    '[附带文件]',
+    '- [已解密附件] run.log (id=log): /projects/report/run.log',
+    '- [已解密附件] page.html (text/html): /projects/report/page.html',
+    '- [已解密附件] document.docx (id=doc): /projects/report/document.docx',
+  ].join('\n'))
+  assert.deepEqual(files, [
+    { name: 'run.log', mime: 'text/plain', path: '/projects/report/run.log' },
+    { name: 'page.html', mime: 'text/html', path: '/projects/report/page.html' },
+    { name: 'document.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      path: '/projects/report/document.docx' },
+  ])
+})

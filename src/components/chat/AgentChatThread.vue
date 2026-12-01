@@ -21,6 +21,7 @@ import {
 } from '../../services/chatHelpers'
 import {
   buildThreadRenderItems,
+  type AttachmentNote,
   collectMessageInlineAttachments,
   groupThreadTurns,
   parseAttachmentNote,
@@ -34,7 +35,8 @@ import {
 } from '../../services/customPrompts'
 import { estimateTextTokens, formatTokenCount } from '../../services/tokenUsage'
 import { findProjectPermission, supportsChatPermission } from '../../services/projectPermissions'
-import { saveBlobToDevice } from '../../services/saveDownload'
+import { saveMediaDownload } from '../../services/saveDownload'
+import { shouldAutoLoadPreview, type AttachmentPreview } from '../../services/mediaPreviewPolicy'
 import { summarizeSystemNotice, type SystemNoticeSummary } from '../../services/systemNotices'
 import type {
   ApprovalDecision,
@@ -2181,10 +2183,14 @@ function shareAsHandoff(msg: ChatMessage, artifact?: ArtifactRef) {
 
 const queuedThumbUrls = ref<Map<File, string>>(new Map())
 const lightboxEl = ref<HTMLDialogElement | null>(null)
-const lightboxSrc = ref('')
-const lightboxAlt = ref('')
-const lightboxDownload = ref<(() => Promise<void>) | null>(null)
-const lightboxHandoff = ref<(() => void) | null>(null)
+const lightbox = ref<AttachmentPreview>()
+const lightboxError = ref('')
+const lightboxHtmlDoc = computed(() => {
+  if (lightbox.value?.mode !== 'html-sandbox' || lightbox.value.text === undefined) return ''
+  // srcdoc is a new document and does not inherit the attachment response headers.
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">${lightbox.value.text}`
+})
 const lightboxDownloading = ref(false)
 const copiedMsgId = ref<string | null>(null)
 let msgCopyTimer: ReturnType<typeof setTimeout> | null = null
@@ -2213,30 +2219,33 @@ function queuedFileThumb(file: File): string | undefined {
   return queuedThumbUrls.value.get(file)
 }
 
-function openImageLightbox(src: string, alt: string, download: () => Promise<void>, handoff?: () => void) {
-  lightboxSrc.value = src
-  lightboxAlt.value = alt
-  lightboxDownload.value = download
-  lightboxHandoff.value = handoff ?? null
+function openMediaLightbox(preview: AttachmentPreview) {
+  onLightboxClose()
+  lightbox.value = preview
   void nextTick(() => {
-    lightboxEl.value?.showModal()
+    const dialog = lightboxEl.value
+    if (lightbox.value && dialog && !dialog.open) dialog.showModal()
   })
 }
 
 function openQueuedImageLightbox(file: File) {
   const src = queuedFileThumb(file)
   if (!src) return
-  openImageLightbox(src, file.name, async () => {
-    const savedName = await saveBlobToDevice(file, file.name)
-    emit('action', isAndroidLocal() ? '已保存到 Download/Studiolo' : `正在下载 ${savedName}`)
+  openMediaLightbox({
+    mode: 'image', src, title: file.name,
+    download: async () => {
+      const path = await saveMediaDownload({ blob: file }, file.name)
+      emit('action', path ? `已保存 ${file.name}` : `已交给下载器 ${file.name}`)
+    },
   })
 }
 
-async function downloadLightboxImage() {
-  if (lightboxDownloading.value || !lightboxDownload.value) return
+async function downloadLightboxMedia() {
+  const preview = lightbox.value
+  if (!preview || lightboxDownloading.value) return
   lightboxDownloading.value = true
   try {
-    await lightboxDownload.value()
+    await preview.download()
   } catch (error) {
     emit('action', error instanceof Error ? error.message : '下载失败')
   } finally {
@@ -2244,17 +2253,22 @@ async function downloadLightboxImage() {
   }
 }
 
-function handoffLightboxImage() {
+function handoffLightboxMedia() {
+  lightbox.value?.handoff?.()
   lightboxEl.value?.close()
-  lightboxHandoff.value?.()
 }
 
 function onLightboxClose() {
-  lightboxSrc.value = ''
-  lightboxAlt.value = ''
-  lightboxDownload.value = null
-  lightboxHandoff.value = null
+  lightbox.value?.dispose?.()
+  lightbox.value = undefined
+  lightboxError.value = ''
 }
+
+watch(effectiveKey, () => {
+  lightboxEl.value?.close()
+  onLightboxClose()
+}, { flush: 'sync' })
+onUnmounted(onLightboxClose)
 
 function onLightboxBackdropFallback(event: MouseEvent) {
   const dialog = lightboxEl.value
@@ -2357,50 +2371,16 @@ async function copyMessageText(msg: ChatMessage) {
   }
 }
 
-// —— 附件说明块（[附带文件]）渲染：剥掉路径文本，能取到解密文件就显示缩略图 ——
-const inboxUrls = ref<Record<string, string>>({})
-const inboxFailed = ref<Record<string, boolean>>({})
-const inboxQueue: Array<{ nodeId: string; path: string }> = []
-let inboxActive = 0
-
+// 附件说明块与内联文件共用卡片，缩略图由各自卡片管理生命周期。
 function attachmentNotesFor(msg: ChatMessage) {
   return parseAttachmentNote(msg.text || '').files
 }
 function userDisplayText(msg: ChatMessage) {
   return parseAttachmentNote(msg.text || '').cleaned
 }
-function queueInboxPreview(nodeId: string, filePath: string) {
-  if (!filePath || inboxUrls.value[filePath] || inboxFailed.value[filePath]) return
-  if (inboxQueue.some(item => item.path === filePath)) return
-  inboxQueue.push({ nodeId, path: filePath })
-  void pumpInboxQueue()
+function inboxAttachment(id: string, note: AttachmentNote) {
+  return { id, fileName: note.name, mime: note.mime, filePath: note.path }
 }
-async function pumpInboxQueue() {
-  while (inboxActive < 4 && inboxQueue.length) {
-    const job = inboxQueue.shift()!
-    inboxActive += 1
-    try {
-      const url = await fleet.fetchInboxPreview(job.nodeId, job.path)
-      inboxUrls.value = { ...inboxUrls.value, [job.path]: url }
-    } catch {
-      inboxFailed.value = { ...inboxFailed.value, [job.path]: true }
-    } finally {
-      inboxActive -= 1
-    }
-  }
-}
-watch(
-  () => threadRows.value.map(row => row.msg),
-  (rows) => {
-    for (const msg of rows) {
-      const nodeId = msg.nodeId || effectiveNode.value?.id || ''
-      for (const note of attachmentNotesFor(msg)) {
-        if (note.path && note.mime.startsWith('image/')) queueInboxPreview(nodeId, note.path)
-      }
-    }
-  },
-  { immediate: true },
-)
 
 // —— 调试：长按消息 → 上报原始 JSON 到 Core 日志（排查工作步骤合并不生效用）——
 let rowDebugTimer: ReturnType<typeof setTimeout> | null = null
@@ -2741,7 +2721,9 @@ async function retryTurn(msg: ChatMessage) {
                       :compact="compact"
                       :session-key="effectiveKey || undefined"
                       :hermes-media="effectiveProvider === 'hermes'"
-                      @preview-image="openImageLightbox"
+                      :node-id="row.msg.nodeId || effectiveNode?.id"
+                      :workspace-cwd="effectiveSession?.worktreePath || effectiveSession?.cwd"
+                      @preview-media="openMediaLightbox"
                       @open-file="fp => emit('openFile', fp)"
                       @handoff="art => shareAsHandoff(row.msg, art)"
                       @status="emit('action', $event)"
@@ -2751,22 +2733,19 @@ async function retryTurn(msg: ChatMessage) {
                     v-for="(note, nIdx) in attachmentNotesFor(row.msg)"
                     :key="`${row.msg.id}-note-${nIdx}`"
                   >
-                    <img
-                      v-if="note.mime.startsWith('image/') && inboxUrls[note.path]"
-                      class="inbox-thumb"
-                      :src="inboxUrls[note.path]"
-                      :alt="note.name"
-                      @click="openImageLightbox(inboxUrls[note.path], note.name, async () => {})"
+                    <InlineAttachmentCard
+                      v-if="note.path"
+                      :attachment="inboxAttachment(`${row.msg.id}-note-${nIdx}`, note)"
+                      :session-key="effectiveKey || undefined"
+                      :node-id="row.msg.nodeId || effectiveNode?.id"
+                      :workspace-cwd="effectiveSession?.worktreePath || effectiveSession?.cwd"
+                      :compact="compact"
+                      inbox-note
+                      @preview-media="openMediaLightbox"
+                      @open-file="fp => emit('openFile', fp)"
+                      @status="emit('action', $event)"
                     />
-                    <button
-                      v-else
-                      type="button"
-                      class="inbox-chip"
-                      :title="note.path || note.name"
-                      @click="note.path && emit('openFile', note.path)"
-                    >
-                      <span class="inbox-chip-ic" aria-hidden="true">📎</span>{{ note.name }}
-                    </button>
+                    <span v-else class="inbox-chip">{{ note.name }}</span>
                   </template>
                   <div class="user-foot">
                     <div v-if="row.msg.branches && row.msg.branches.length > 1" class="branch-switcher">
@@ -2883,20 +2862,28 @@ async function retryTurn(msg: ChatMessage) {
                           :session-key="effectiveKey || undefined"
                           :hermes-media="effectiveProvider === 'hermes'"
                           :streaming="row.msg.streaming"
-                          @preview-image="openImageLightbox"
+                          :node-id="row.msg.nodeId || effectiveNode?.id"
+                          :workspace-cwd="effectiveSession?.worktreePath || effectiveSession?.cwd"
+                          @preview-media="openMediaLightbox"
                           @open-file="fp => emit('openFile', fp)"
                           @handoff="art => shareAsHandoff(row.msg, art)"
                           @status="emit('action', $event)"
                         />
-                        <button
-                          v-else-if="item.type === 'attachment-note'"
-                          type="button"
-                          class="inbox-chip"
-                          :title="item.path || item.name"
-                          @click="item.path && emit('openFile', item.path)"
-                        >
-                          <span class="inbox-chip-ic" aria-hidden="true">📎</span>{{ item.name }}
-                        </button>
+                        <template v-else-if="item.type === 'attachment-note'">
+                          <InlineAttachmentCard
+                            v-if="item.path"
+                            :attachment="inboxAttachment(item.id, item)"
+                            :session-key="effectiveKey || undefined"
+                            :node-id="row.msg.nodeId || effectiveNode?.id"
+                            :workspace-cwd="effectiveSession?.worktreePath || effectiveSession?.cwd"
+                            :compact="compact"
+                            inbox-note
+                            @preview-media="openMediaLightbox"
+                            @open-file="fp => emit('openFile', fp)"
+                            @status="emit('action', $event)"
+                          />
+                          <span v-else class="inbox-chip">{{ item.name }}</span>
+                        </template>
                       </template>
                     </div>
                   </template>
@@ -4212,38 +4199,68 @@ async function retryTurn(msg: ChatMessage) {
       ref="lightboxEl"
       class="img-lightbox"
       closedby="any"
-      :aria-label="lightboxAlt ? `大图预览：${lightboxAlt}` : '图片大图预览'"
+      :aria-label="lightbox?.title ? `附件预览：${lightbox.title}` : '附件预览'"
       @close="onLightboxClose"
     >
       <form method="dialog" class="lightbox-frame">
         <header class="lightbox-head">
-          <span class="lightbox-title">{{ lightboxAlt || '图片预览' }}</span>
+          <span class="lightbox-title">{{ lightbox?.title || '附件预览' }}</span>
           <div class="lightbox-actions">
             <button
-              v-if="lightboxHandoff"
+              v-if="lightbox?.handoff"
               type="button"
               class="btn btn-subtle btn-sm"
               title="将此产物交接给其他节点"
-              @click="handoffLightboxImage"
+              @click="handoffLightboxMedia"
             >@Handoff</button>
             <button
-              v-if="lightboxSrc || lightboxDownload"
+              v-if="lightbox"
               type="button"
               class="btn btn-subtle btn-sm"
-              title="下载原图"
+              title="下载原文件"
               :disabled="lightboxDownloading"
-              @click="downloadLightboxImage"
+              @click="downloadLightboxMedia"
             >
               <OpusIcon name="download" />
               <span>{{ lightboxDownloading ? '下载中' : '下载' }}</span>
             </button>
-            <button type="submit" class="icon-btn lightbox-close" aria-label="关闭大图预览" autofocus>
+            <button type="submit" class="icon-btn lightbox-close" aria-label="关闭附件预览" autofocus>
               <OpusIcon name="x" />
             </button>
           </div>
         </header>
-        <img v-if="lightboxSrc" :src="lightboxSrc" :alt="lightboxAlt" class="lightbox-img" />
-        <p v-else class="lightbox-unavailable">无法预览此图片</p>
+        <div v-if="lightbox" class="lightbox-content" :key="lightbox.title">
+          <p v-if="lightbox.notice || lightboxError" class="lightbox-note">{{ lightboxError || lightbox.notice }}</p>
+          <template v-if="!lightboxError">
+            <img
+              v-if="lightbox.src && shouldAutoLoadPreview(lightbox.mode)"
+              :src="lightbox.src" :alt="lightbox.title" class="lightbox-img"
+              @error="lightboxError = '无法显示图片，请下载查看'"
+            />
+            <iframe
+              v-else-if="lightbox.mode === 'pdf' && lightbox.src"
+              :src="lightbox.src" :title="lightbox.title" class="lightbox-document"
+            />
+            <video
+              v-else-if="lightbox.mode === 'video' && lightbox.src"
+              :src="lightbox.src" controls playsinline preload="metadata" class="lightbox-video"
+              @error="lightboxError = '当前客户端无法播放此视频，请下载后用系统播放器打开'"
+            />
+            <audio
+              v-else-if="lightbox.mode === 'audio' && lightbox.src"
+              :src="lightbox.src" controls preload="metadata" class="lightbox-audio"
+              @error="lightboxError = '当前客户端无法播放此音频，请下载后用系统播放器打开'"
+            />
+            <template v-else-if="lightbox.mode === 'html-sandbox' && lightboxHtmlDoc">
+              <p class="lightbox-note">预览已禁用脚本。如需查看交互内容，请下载后在浏览器中打开。</p>
+              <iframe
+                sandbox="" :srcdoc="lightboxHtmlDoc" referrerpolicy="no-referrer"
+                :title="lightbox.title" class="lightbox-document"
+              />
+            </template>
+            <pre v-else-if="lightbox.mode === 'text' && lightbox.text !== undefined" class="lightbox-code">{{ lightbox.text }}</pre>
+          </template>
+        </div>
       </form>
     </dialog>
   </div>
@@ -4583,15 +4600,6 @@ async function retryTurn(msg: ChatMessage) {
   border-radius: 999px;
 }
 /* [附带文件] 说明块的渲染：图片缩略图 / 文件名芯片 */
-.inbox-thumb {
-  display: block;
-  max-width: 220px;
-  max-height: 220px;
-  margin-top: 6px;
-  border-radius: 12px;
-  object-fit: cover;
-  cursor: zoom-in;
-}
 .inbox-chip {
   display: inline-flex;
   align-items: center;
@@ -4609,7 +4617,6 @@ async function retryTurn(msg: ChatMessage) {
   white-space: nowrap;
   cursor: pointer;
 }
-.inbox-chip-ic { flex: none; }
 
 .mcomposer .send.m-send-btn {
   width: 38px;
@@ -5285,6 +5292,41 @@ dialog.img-lightbox::backdrop {
   white-space: nowrap;
   font-size: calc(12.5px * var(--fs));
   font-weight: 550;
+}
+.lightbox-content {
+  overflow: auto;
+  min-height: 0;
+}
+.lightbox-document {
+  display: block;
+  width: min(88vw, 920px);
+  height: min(72dvh, 740px);
+  border: 0;
+  background: white;
+}
+.lightbox-video {
+  display: block;
+  max-width: min(88vw, 920px);
+  max-height: 72dvh;
+  background: black;
+}
+.lightbox-audio {
+  width: min(84vw, 440px);
+  margin: 12px;
+}
+.lightbox-code {
+  width: min(88vw, 920px);
+  box-sizing: border-box;
+  padding: 12px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono, monospace);
+}
+.lightbox-note {
+  margin: 0;
+  padding: 12px;
+  color: var(--text-2);
 }
 .lightbox-img {
   display: block;

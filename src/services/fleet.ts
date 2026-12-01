@@ -4,7 +4,8 @@
 
 import { apiRequest, apiResponse, ApiError } from '../api/client'
 import { blobResult, externalResultFromPayload, isJsonContentType, type HermesMediaResult } from './hermesMedia'
-import { shouldReport } from './downloadProgress'
+import { readMediaBlob, type MediaProgress } from './mediaPreviewBytes'
+import { classifyAttachmentRenderMode, HTML_SANDBOX_MAX_BYTES, HTML_TOO_LARGE_MESSAGE } from './mediaPreviewPolicy'
 import { mapSessionProcesses, mapSessionSubagents, type SessionActivityResult } from './sessionActivity'
 import type { AdapterProvider, AgentNode, NodePlatform, NodeTokenOut } from '../types/fleet'
 
@@ -73,51 +74,7 @@ export const fetchSessionSubagents = (nodeId: string, sessionKey: string, option
 
 export type { HermesMediaResult }
 
-export interface MediaProgress {
-  loaded: number
-  total: number | null
-}
-
-async function readWithProgress(
-  response: Response,
-  onProgress?: (p: MediaProgress) => void,
-): Promise<Blob> {
-  const lengthHeader = response.headers.get('Content-Length')
-  const total = lengthHeader && !isNaN(Number(lengthHeader)) && Number(lengthHeader) > 0
-    ? Number(lengthHeader)
-    : null
-
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    const blob = await response.blob()
-    const size = blob.size
-    onProgress?.({ loaded: size, total: total ?? size })
-    return blob
-  }
-
-  const reader = response.body.getReader()
-  const chunks: BlobPart[] = []
-  let loaded = 0
-  let lastReportAt = 0
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value as unknown as BlobPart)
-      loaded += value.length
-      const now = Date.now()
-      if (shouldReport(now, lastReportAt)) {
-        lastReportAt = now
-        onProgress?.({ loaded, total })
-      }
-    }
-  }
-
-  onProgress?.({ loaded, total: total ?? loaded })
-
-  const contentType = response.headers.get('Content-Type') || ''
-  return new Blob(chunks, { type: contentType })
-}
+export type { MediaProgress }
 
 export async function fetchHermesMedia(
   token: string,
@@ -132,17 +89,23 @@ export async function fetchHermesMedia(
     const { ticket, sizeBytes } = await apiRequest<{ ticket: string; sizeBytes: number }>(
       `${base}/resolve`, post({ ...scope, provider: 'hermes' }), token, origin,
     )
+    const htmlPreview = scope.purpose === 'preview'
+      && classifyAttachmentRenderMode(scope.reference) === 'html-sandbox'
+    if (htmlPreview && sizeBytes > HTML_SANDBOX_MAX_BYTES) throw new Error(HTML_TOO_LARGE_MESSAGE)
     // 显式申请 JSON 模式：浏览器里 fetch(redirect:'manual') 只会得到 opaque-redirect，
     // 读不到 Location，所以大文件由服务端直接给出链接。
     const response = await apiResponse(`${base}/redeem`, {
       ...post({ ticket }),
       headers: { 'X-Studiolo-Media-Link': '1' },
     }, token, origin)
-    if (isJsonContentType(response.headers.get('Content-Type'))) {
+    if (isJsonContentType(response.headers.get('Content-Type')) && !response.headers.has('Content-Disposition')) {
       return externalResultFromPayload(await response.json(), sizeBytes)
     }
-    const blob = await readWithProgress(response, onProgress)
-    return blobResult(blob, sizeBytes)
+    const media = await readMediaBlob(response, {
+      onProgress,
+      ...(htmlPreview ? { maxBytes: HTML_SANDBOX_MAX_BYTES, tooLargeMessage: HTML_TOO_LARGE_MESSAGE } : {}),
+    })
+    return blobResult(media.blob, sizeBytes, media.dispose)
   }
   try {
     return await redeem()

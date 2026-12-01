@@ -9,6 +9,9 @@
 
 import type { ArtifactRef, ChatMessage, MessageMediaItem, ToolCallBadge } from '../types/fleet'
 import { groupMessageParts, type GroupedMessagePart } from './chatHelpers.ts'
+import { inferMimeFromPath } from './mediaPreviewPolicy.ts'
+
+export { inferMimeFromPath } from './mediaPreviewPolicy.ts'
 
 export interface InlineMediaAttachment {
   id: string
@@ -56,50 +59,6 @@ export interface ExtractedHostMedia {
 
 const MEDIA_TAG_RE =
   /[`"']?(?:MEDIA|@file|@image):\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`|((?:~|\/|[A-Za-z]:[/\\]|\.{1,2}[/\\])[^\s`"')]*))[`"']?/gi
-
-export function inferMimeFromPath(filePath: string): string {
-  const ext = filePath.replace(/\\/g, '/').split('.').pop()?.toLowerCase() || ''
-  switch (ext) {
-    case 'png':
-      return 'image/png'
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg'
-    case 'gif':
-      return 'image/gif'
-    case 'webp':
-      return 'image/webp'
-    case 'bmp':
-      return 'image/bmp'
-    case 'svg':
-      return 'image/svg+xml'
-    case 'mp4':
-    case 'm4v':
-      return 'video/mp4'
-    case 'webm':
-      return 'video/webm'
-    case 'mov':
-      return 'video/quicktime'
-    case 'mp3':
-      return 'audio/mpeg'
-    case 'wav':
-      return 'audio/wav'
-    case 'ogg':
-      return 'audio/ogg'
-    case 'pdf':
-      return 'application/pdf'
-    case 'zip':
-      return 'application/zip'
-    case 'json':
-      return 'application/json'
-    case 'csv':
-      return 'text/csv'
-    case 'md':
-      return 'text/markdown'
-    default:
-      return 'application/octet-stream'
-  }
-}
 
 export function cleanBaseFileName(rawPathOrName?: string): string {
   const s = (rawPathOrName || '').trim()

@@ -6,9 +6,10 @@ from datetime import date
 import hashlib
 import json
 import logging
-import mimetypes
 from pathlib import Path
 import secrets
+import stat
+from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from .. import runtime_mode
 from ..database import get_db
 from ..models import AgentNode, User, utcnow
 from ..security import authenticate_node_token, authenticate_user_jwt, bearer, current_user
@@ -29,6 +31,10 @@ from ..utils.time import iso_utc
 from ..workspaces import get_personal_workspace
 from . import blobs, media, usage
 from .hub import ALLOWED_NODE_EVENTS, SESSION_EVENTS_V1, ConnectedNode, fleet_hub, supports_session_events
+from .media_policy import (
+    EXPLICIT_MEDIA_TYPES, FORCE_ATTACHMENT_MIMES, MAX_PREVIEW_BYTES, SANDBOX_CSP, SANDBOX_CSP_MIMES,
+    is_sensitive_path,
+)
 from .schemas import (
     AdapterInfo,
     BlobCommitInput,
@@ -107,69 +113,111 @@ def _fleet_actor(
     return ("user", str(user.id), user.id, workspace.id)
 
 
-@router.post("/_debug/client-log", status_code=204)
+CLIENT_DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024
+_client_debug_log_lock = Lock()
+
+
+def _require_client_debug_log() -> None:
+    settings = runtime_mode.runtime_config
+    if settings.mode == "core" and not settings.client_debug_log:
+        raise HTTPException(404, "Not Found")
+
+
+@router.post("/_debug/client-log", status_code=204, dependencies=[Depends(_require_client_debug_log)])
 def client_debug_log(payload: dict[str, Any], user: User = Depends(current_user)) -> Response:
     """客户端调试上报：把 JSON 追加写入 ~/.hermes/logs/studiolo-client-debug.log（排查用）。"""
+    entry = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(entry) > CLIENT_DEBUG_LOG_MAX_BYTES:
+        raise HTTPException(413, "Log entry too large")
     log_path = Path.home() / ".hermes" / "logs" / "studiolo-client-debug.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    with _client_debug_log_lock:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            size = log_path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        if size + len(entry) > CLIENT_DEBUG_LOG_MAX_BYTES:
+            log_path.replace(log_path.with_suffix(".log.1"))
+        with log_path.open("ab") as handle:
+            handle.write(entry)
     return Response(status_code=204)
 
 
 INBOX_DIR_NAME = ".studiolo-inbox"
-INBOX_PREVIEW_SUFFIXES = {
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic",
-    ".pdf", ".txt", ".md", ".csv", ".json", ".zip",
-}
-INBOX_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
 
 
-@router.get("/inbox/preview")
+def _within_preview_roots(target: Path, roots: list[str]) -> bool:
+    for root in roots:
+        try:
+            candidate = Path(root).expanduser()
+            if candidate.is_absolute() and target.is_relative_to(candidate.resolve(strict=True)):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+def _require_local_inbox_preview() -> None:
+    if runtime_mode.runtime_config.mode == "core":
+        raise HTTPException(404, "Not Found")
+
+
+@router.get("/inbox/preview", response_class=FileResponse, dependencies=[Depends(_require_local_inbox_preview)])
 def inbox_preview(
     node_id: str,
     path: str,
+    request: Request,
+    download: bool = False,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
-    """把 agent-node 解密后落在 <workspace>/.studiolo-inbox 的文件回传给客户端预览。
-
-    安全边界：节点必须属于当前用户；文件必须真实存在、位于 .studiolo-inbox 内、
-    在节点上报的 allowedRoots 之内（未上报时退化为仅校验 inbox 目录），扩展名白名单。
-    """
+) -> Response:
+    """Serve an allowlisted attachment from a node's workspace on this host."""
     node = db.scalar(select(AgentNode).where(AgentNode.id == node_id, AgentNode.user_id == user.id))
-    if node is None:
+    if node is None or node.revoked_at is not None:
+        raise HTTPException(404, "Not found")
+    roots = [root for root in (node.allowed_roots_json or []) if isinstance(root, str) and root.strip()]
+    if not roots:
         raise HTTPException(404, "Not found")
     try:
-        target = Path(path).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
+        requested = Path(path).expanduser()
+        target = requested.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(404, "Not found") from None
+    if not _within_preview_roots(target, roots):
         raise HTTPException(404, "Not found")
-    if not target.is_file() or INBOX_DIR_NAME not in target.parts:
+    if request.app.state.inbox_preview_strict_inbox and INBOX_DIR_NAME not in target.parts:
         raise HTTPException(404, "Not found")
-    if target.stat().st_size > INBOX_PREVIEW_MAX_BYTES:
-        raise HTTPException(400, "File too large")
-    roots = [str(item) for item in (node.allowed_roots_json or []) if str(item).strip()]
-    if roots:
-        allowed = False
-        for root in roots:
-            try:
-                root_path = Path(root).expanduser().resolve(strict=True)
-            except (OSError, RuntimeError):
-                continue
-            if target == root_path or root_path in target.parents:
-                allowed = True
-                break
-        if not allowed:
-            raise HTTPException(404, "Not found")
-    suffix = target.suffix.lower()
-    if suffix not in INBOX_PREVIEW_SUFFIXES:
-        raise HTTPException(400, "Unsupported file type")
-    media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-    return FileResponse(
-        target,
-        media_type=media_type,
-        headers={"Cache-Control": "private, max-age=86400"},
+    if is_sensitive_path(requested) or is_sensitive_path(target):
+        raise HTTPException(404, "Not found")
+    media_type = EXPLICIT_MEDIA_TYPES.get(target.suffix.lower())
+    if media_type is None:
+        raise HTTPException(415, "Unsupported file type")
+    try:
+        info = target.stat()
+    except OSError:
+        raise HTTPException(404, "Not found") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise HTTPException(404, "Not found")
+    if info.st_size > MAX_PREVIEW_BYTES:
+        raise HTTPException(413, "File too large")
+
+    disposition = "attachment" if download or media_type in FORCE_ATTACHMENT_MIMES else "inline"
+    headers = {
+        "Cache-Control": "private, no-cache, no-transform",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if media_type in SANDBOX_CSP_MIMES:
+        headers["Content-Security-Policy"] = SANDBOX_CSP
+    response = FileResponse(
+        target, media_type=media_type, headers=headers, stat_result=info,
+        filename=target.name, content_disposition_type=disposition,
     )
+    validators = [tag.strip().removeprefix("W/") for tag in request.headers.get("if-none-match", "").split(",")]
+    if "*" in validators or response.headers["ETag"] in validators:
+        return Response(status_code=304, headers={
+            **headers, "ETag": response.headers["ETag"], "Last-Modified": response.headers["Last-Modified"],
+        })
+    return response
 
 
 @router.get("/nodes", response_model=list[NodeOut])

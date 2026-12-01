@@ -53,3 +53,16 @@ def test_core_bind_defaults_and_overrides():
     assert core_bind({**values, "STUDIOLO_HOST": "127.0.0.1", "STUDIOLO_PORT": "9000"}) == ("127.0.0.1", 9000)
     with pytest.raises(RuntimeError, match="STUDIOLO_PORT"):
         core_bind({**values, "STUDIOLO_PORT": "70000"})
+
+
+def test_hermes_media_max_bytes_default_50mib_and_rejects_above_50mib():
+    values = {"JWT_SECRET": SECRET}
+    max_bytes = 50 * 1024 * 1024
+    defaults = load_runtime_config(values)
+    assert defaults.hermes_media_max_bytes == max_bytes
+    assert defaults.hermes_media_timeout_seconds == 60
+    assert defaults.inbox_preview_strict_inbox is False
+    assert load_runtime_config({**values, "STUDIOLO_INBOX_PREVIEW_STRICT_INBOX": "true"}).inbox_preview_strict_inbox
+    assert load_runtime_config({**values, "STUDIOLO_HERMES_MEDIA_MAX_BYTES": "33554432"}).hermes_media_max_bytes == 33554432
+    with pytest.raises(RuntimeError, match="50 MiB"):
+        load_runtime_config({**values, "STUDIOLO_HERMES_MEDIA_MAX_BYTES": str(max_bytes + 1)})

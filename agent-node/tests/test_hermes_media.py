@@ -507,3 +507,80 @@ def test_daemon_hermes_media_relay_reuses_alist_cache(tmp_path, monkeypatch):
     assert first_out["sizeBytes"] == 2048
     assert first_out["fileName"] == "big.bin"
     assert second_out["url"] == first_out["url"]
+
+
+@pytest.mark.parametrize("reference", [
+    ".env", "sub/.env.prod", "priv.key", "ca.pem", ".git/config", ".ssh/id_ed25519",
+    "credentials.json", "secrets/report.txt", "keys.keychain-db",
+])
+def test_open_session_file_rejects_sensitive_credential_paths(tmp_path, reference):
+    root = tmp_path.resolve()
+    file = root / reference
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("secret")
+    with pytest.raises(MediaError, match="^media_forbidden$"):
+        with open_session_file(reference, str(root), (root,), 1024):
+            pytest.fail("Opened a credential")
+
+
+def test_hermes_media_default_config_max_bytes_is_50mib(tmp_path):
+    from agent_node.config import load_hermes_media_config
+
+    settings = load_hermes_media_config({"baseUrl": "http://localhost", "tokenFile": str(tmp_path / "token")}, {})
+    assert settings.max_bytes == 50 * 1024 * 1024
+    assert settings.timeout_seconds == 55
+
+
+@pytest.mark.parametrize("with_alist", [False, True])
+def test_hermes_media_35mib_uses_relay_without_alist_and_external_with_alist(tmp_path, with_alist):
+    root = tmp_path.resolve()
+    source = root / "clip.mp4"
+    size = 35 * 1024 * 1024
+    with source.open("wb") as handle:
+        handle.truncate(size)
+    token_file = root / "dashboard-token"
+    token_file.write_text("test-session-token")
+    alist = PublishConfig(base_url="https://dl.example", token="tok") if with_alist else None
+    node = NodeConfig("https://core.example", "sn_live_testing", (root,), alist=alist,
+                      hermes_media=HermesMediaConfig("http://127.0.0.1", token_file))
+    frame = {"nodeId": "node", "provider": "hermes", "sessionId": "chat-1", "reference": "./clip.mp4",
+             "transferId": "a" * 32, "maxBytes": 50 * 1024 * 1024}
+    message = {"role": "assistant", "content": 'MEDIA: "./clip.mp4"'}
+    transferred = 0
+    block = bytes(64 * 1024)
+
+    class FileStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(size // len(block)):
+                yield block
+
+    async def upstream(request):
+        if request.url.path == "/api/sessions/chat-1":
+            return httpx.Response(200, json={"id": "chat-1", "cwd": str(root)})
+        assert not with_alist
+        assert request.url.path == "/api/files/download"
+        return httpx.Response(200, stream=FileStream())
+
+    class Core(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            nonlocal transferred
+            assert not with_alist
+            assert request.headers["content-length"] == str(size)
+            async for chunk in request.stream:
+                assert chunk == block
+                transferred += len(chunk)
+            return httpx.Response(204)
+
+    class Publisher:
+        def publish(self, path):
+            assert with_alist
+            assert path == source
+            return PublishResult("https://dl.example/clip.mp4", "https://dl.example", "/clip.mp4", size, 1800000000, True)
+
+    result = asyncio.run(relay_hermes_attachment(
+        node, frame, "node", [message], transport=httpx.MockTransport(upstream), core_transport=Core(),
+        publisher=Publisher(), publish_cache={}, clock=lambda: 1700000000,
+    ))
+    assert result["sizeBytes"] == size
+    assert result.get("external", False) is with_alist
+    assert transferred == (0 if with_alist else size)

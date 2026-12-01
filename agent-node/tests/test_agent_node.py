@@ -678,3 +678,53 @@ def test_workspace_files_diff_checkpoints_and_session_lifecycle(tmp_path):
         assert fb_evt is not None and fb_evt["isGitRepo"] is True and len(fb_evt["lines"]) >= 1
 
     asyncio.run(_run())
+
+
+def test_file_read_supports_absolute_path_inside_allowed_roots(tmp_path):
+    from agent_node.workspace_tools import read_workspace_file
+
+    root = tmp_path.resolve()
+    cwd = root / "session"
+    cwd.mkdir()
+    file = root / "app.log"
+    file.write_text("first line\n")
+    with file.open("r+b") as handle:
+        handle.seek(50 * 1024 * 1024 - 1)
+        handle.write(b"x")
+    text_file = root / "normal.log"
+    text_file.write_text("first line\n")
+    result = read_workspace_file(cwd, (root,), str(text_file))
+    assert result["path"] == str(text_file)
+    assert result["content"] == "first line\n"
+    large = read_workspace_file(cwd, (root,), str(file))
+    assert large["sizeBytes"] == 50 * 1024 * 1024
+    assert large["truncated"]
+    assert "base64Data" not in large
+
+
+def test_file_read_omits_binary_content_over_eight_mib(tmp_path):
+    from agent_node.workspace_tools import read_workspace_file
+
+    root = tmp_path.resolve()
+    file = root / "large.pdf"
+    size = 8 * 1024 * 1024 + 1
+    with file.open("wb") as handle:
+        handle.truncate(size)
+
+    result = read_workspace_file(root, (root,), file.name)
+    assert result["sizeBytes"] == size
+    assert result["isBinary"] is True
+    assert result["truncated"] is True
+    assert "base64Data" not in result
+
+
+@pytest.mark.parametrize("name", [".env.local", "private.key", "secrets/config.json"])
+def test_file_read_rejects_sensitive_credential_file(tmp_path, name):
+    from agent_node.workspace_tools import read_workspace_file
+
+    root = tmp_path.resolve()
+    file = root / name
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("secret")
+    with pytest.raises(PermissionError, match="敏感凭据文件"):
+        read_workspace_file(root, (root,), str(file))

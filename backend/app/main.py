@@ -72,6 +72,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Studiolo API", version=APP_VERSION, lifespan=lifespan)
+app.state.inbox_preview_strict_inbox = runtime_config.inbox_preview_strict_inbox
 app.state.hermes_media = MediaRelay(
     runtime_config.hermes_media_max_bytes,
     runtime_config.hermes_media_timeout_seconds,
@@ -85,7 +86,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Chunk-Sha256", "X-Studiolo-Media-Link", "X-Transfer-Token", "Range"],
-    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Disposition"],
 )
 for router in (
     auth.router, auth.v1_router, dashboard.router, api_keys.router, websites_router,

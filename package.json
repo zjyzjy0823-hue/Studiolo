@@ -33,6 +33,7 @@
     "tauri": "tauri",
     "android:prepare": "node scripts/android-prepare.mjs",
     "test:attachment": "node --experimental-strip-types --test tests/attachment-note.test.mjs",
+    "test:media-preview": "node --experimental-strip-types --test tests/media-preview-policy.test.mjs",
     "test:downloads": "node --experimental-strip-types --test tests/download-progress.test.mjs",
     "test:downloads-view": "node --experimental-strip-types --test tests/downloads-view.test.mjs",
     "test:cors": "node --test tests/cors-headers.test.mjs",

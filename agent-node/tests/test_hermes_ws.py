@@ -486,7 +486,7 @@ def test_tool_written_attachment_relay(tmp_path, monkeypatch, wire_adapter, scen
         alternate.write_bytes(b"Another file with the same name")
     if scenario == "too-large":
         with source.open("r+b") as file:
-            file.truncate(32 * 1024 * 1024 + 1)
+            file.truncate(50 * 1024 * 1024 + 1)
     token = allowed / "token"
     token.write_text("test-token")
     config = NodeConfig("https://core.example", "sn_live_test", (allowed,),

@@ -8,6 +8,8 @@
  */
 
 import type { ArtifactRef, BlobEndpointsOut, BlobOut, EndpointKind, ResolvedEndpoint } from '../types/fleet'
+import { readMediaBlob, type MediaBlob } from './mediaPreviewBytes.ts'
+import { MEDIA_MEMORY_MAX_BYTES } from './mediaPreviewPolicy.ts'
 
 export const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024 // 2 MiB（与 agent-node 对齐）
 export const NONCE_BYTES = 12
@@ -274,11 +276,14 @@ export async function downloadAndDecryptBlob(options: {
   token: string
   apiBaseUrl?: string
   onProgress?: (downloadedChunks: number, totalChunks: number) => void
-}): Promise<{ blob: Blob; transport: EndpointKind; fileName: string }> {
-  const { artifact, token, apiBaseUrl = '', onProgress } = options
+  signal?: AbortSignal
+  maxBytes?: number
+}): Promise<MediaBlob & { transport: EndpointKind; fileName: string }> {
+  const { artifact, token, apiBaseUrl = '', onProgress, signal, maxBytes = artifact.plaintextSize } = options
+  if (artifact.plaintextSize > maxBytes) throw new Error('附件超过预览大小上限')
   const epRes = await fetch(`${apiBaseUrl}/api/v1/fleet/artifacts/${artifact.artifactId}/endpoints`, {
     headers: { Authorization: `Bearer ${token}` },
-    redirect: 'error',
+    redirect: 'error', signal,
   })
   if (!epRes.ok) {
     throw new Error(`解析文件传输端点失败 (${epRes.status})`)
@@ -296,31 +301,45 @@ export async function downloadAndDecryptBlob(options: {
     else if ((ep.kind === 'lan' || ep.kind === 'xtcp') && artifact.directToken) headers['X-Transfer-Token'] = artifact.directToken
     else continue
 
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    if (signal?.aborted) signal.throwIfAborted()
+    signal?.addEventListener('abort', abort, { once: true })
     try {
-      const plainParts: Uint8Array[] = []
-      for (let i = 0; i < chunkCount; i += 1) {
-        const controller = new AbortController()
-        // LAN/XTCP 端点设置短超时，不可达时快速无缝降级到 Edge Relay 或 Core
-        const timer = setTimeout(() => controller.abort(), ep.kind === 'lan' || ep.kind === 'xtcp' ? 2000 : 30000)
-        try {
-          const res = await fetch(`${base}/chunks/${i}`, { headers, signal: controller.signal, redirect: 'error' })
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          const encBytes = new Uint8Array(await res.arrayBuffer())
-          const plain = await decryptChunk(key, aadContext, i, encBytes)
-          plainParts.push(plain)
-          onProgress?.(i + 1, chunkCount)
-        } finally {
-          clearTimeout(timer)
-        }
+      let index = 0
+      const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+        async pull(output) {
+          if (index >= chunkCount) {
+            output.close()
+            return
+          }
+          const timer = setTimeout(abort, ep.kind === 'lan' || ep.kind === 'xtcp' ? 2000 : 30000)
+          try {
+            const res = await fetch(`${base}/chunks/${index}`, { headers, signal: controller.signal, redirect: 'error' })
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            const encrypted = await readMediaBlob(res, { maxBytes: MEDIA_MEMORY_MAX_BYTES })
+            const plain = await decryptChunk(key, aadContext, index, new Uint8Array(await encrypted.blob.arrayBuffer()))
+            index += 1
+            output.enqueue(plain)
+            onProgress?.(index, chunkCount)
+          } finally {
+            clearTimeout(timer)
+          }
+        },
+        cancel: abort,
+      }, { highWaterMark: 0 })
+      const media = await readMediaBlob(new Response(stream, {
+        headers: { 'Content-Type': artifact.mime || 'application/octet-stream', 'Content-Length': String(artifact.plaintextSize) },
+      }), { maxBytes })
+      if (media.blob.size !== artifact.plaintextSize) {
+        media.dispose?.()
+        throw new Error('附件字节不完整')
       }
-      const merged = concatChunks(plainParts)
-      return {
-        blob: new Blob([merged], { type: artifact.mime || 'application/octet-stream' }),
-        transport: ep.kind,
-        fileName: artifact.fileName,
-      }
+      return { ...media, transport: ep.kind, fileName: artifact.fileName }
     } catch {
-      continue
+      signal?.throwIfAborted()
+    } finally {
+      signal?.removeEventListener('abort', abort)
     }
   }
 

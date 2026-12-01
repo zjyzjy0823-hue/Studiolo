@@ -39,6 +39,7 @@ import { deleteCustomPrompt, loadCustomPrompts, saveCustomPrompt } from '../src/
 import { buildSessionHtmlReport } from '../src/services/htmlExport.ts'
 import {
   buildThreadRenderItems,
+  collectMessageInlineAttachments,
   buildTurnRenderItems,
   extractHostMediaDirectives,
   snapToBlockEnd,
@@ -2457,6 +2458,210 @@ test('hermes-mobile 风格正文内联媒体分段：MEDIA 指令、路径引用
   assert.equal(segments.length, 2)
   assert.equal(segments[0].type, 'text')
   assert.equal(segments[1].type, 'media')
+})
+
+test('工作区文件引用保留 PDF、HTML、日志、视频及 Office 的 MIME', () => {
+  const files = [
+    ['report.pdf', 'application/pdf'], ['page.html', 'text/html'], ['run.log', 'text/plain'],
+    ['clip.mp4', 'video/mp4'],
+    ['report.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ]
+  const text = files.map(([name]) => `MEDIA: "./${name}"`).join('\n')
+  const attachments = collectMessageInlineAttachments({
+    text,
+    toolCalls: files.map(([name], i) => ({ id: String(i), name: 'write_file', input: { path: `./${name}` } })),
+  })
+  const expected = files.map(([name, mime]) => [`./${name}`, mime])
+  assert.deepEqual(attachments.map(item => [item.filePath, item.mime]), expected)
+  assert.deepEqual(splitTextByInlineMedia(text, attachments).segments.filter(item => item.type === 'media')
+    .map(({ attachment }) => [attachment.filePath, attachment.mime]), expected)
+})
+
+test('inbox 预览和下载通过 Fleet WebSocket 读取节点文件', async t => {
+  const server = await createServer({
+    configFile: false, server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const originalSocket = globalThis.WebSocket
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  let socket
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    sent = []
+    constructor() { socket = this }
+    send(raw) { this.sent.push(JSON.parse(raw)) }
+    close() { this.readyState = 3 }
+    receive(frame) { this.onmessage({ data: JSON.stringify(frame) }) }
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: key => key === 'studiolo:access-token' ? 'test-token' : null, removeItem() {} },
+  })
+  t.after(() => {
+    globalThis.WebSocket = originalSocket
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+  const { useFleetStore, sessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const pinia = createPinia()
+  t.after(() => disposePinia(pinia))
+  const fleet = useFleetStore(pinia)
+  const nodeId = 'node id'
+  const active = { nodeId, provider: 'codex', sessionId: 'active', cwd: '/work' }
+  const side = { nodeId, provider: 'opencode', sessionId: 'side::id', worktreePath: '/work/side' }
+  const activeKey = sessionKey(nodeId, active.provider, active.sessionId)
+  const sideKey = sessionKey(nodeId, side.provider, side.sessionId)
+  fleet.sessionsByKey = { [activeKey]: active, [sideKey]: side }
+  fleet.activeSessionKey = activeKey
+  fleet.connectSocket()
+  socket.onopen()
+  assert.equal(socket.sent[0].type, 'auth')
+  assert.equal(socket.sent[0].token, 'test-token')
+  const fetchOriginBlob = globalThis.fetch
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { assert.fail('附件读取不应使用 HTTP') })
+  const request = () => socket.sent.findLast(frame => frame.type === 'file.read')
+  const snapshot = (command, fields = {}) => socket.receive({
+    ...command, type: 'FileContentSnapshot', content: '文件', mime: 'text/plain', sizeBytes: 6,
+    isBinary: false, truncated: false, ...fields,
+  })
+
+  await t.test('按 requestId 匹配附件内容，代码预览仍处理自己的快照', async () => {
+    const path = '/work/main.txt'
+    const pending = fleet.readNodeFile(nodeId, active.provider, active.sessionId, path)
+    const command = request()
+    assert.ok(command.requestId)
+    assert.deepEqual(command, {
+      type: 'file.read', nodeId, provider: active.provider, sessionId: active.sessionId, path, requestId: command.requestId,
+    })
+    snapshot({ ...command, requestId: 'code-preview', path: '/work/code.py' }, { content: 'print(1)' })
+    assert.equal(fleet.filePreviewBySession[activeKey].path, '/work/code.py')
+    snapshot(command)
+    assert.deepEqual(await pending, {
+      base64Data: undefined, content: '文件', mime: 'text/plain', sizeBytes: 6, isBinary: false, truncated: false,
+    })
+    assert.equal(fleet.filePreviewBySession[activeKey].path, '/work/code.py')
+    assert.equal(fleet.fileTextCacheBySession[activeKey][path], undefined)
+  })
+
+  await t.test('等待表有上限，30 秒超时后释放全部名额', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const start = socket.sent.length
+    const pending = Promise.allSettled(Array.from({ length: 8 }, () =>
+      fleet.readNodeFile(nodeId, active.provider, active.sessionId, '/work/main.txt')))
+    const ids = socket.sent.slice(start).map(frame => frame.requestId)
+    assert.equal(new Set(ids).size, 8)
+    await assert.rejects(fleet.readNodeFile(nodeId, active.provider, active.sessionId, '/work/main.txt'), /过多/)
+    assert.equal(socket.sent.length, start + 8)
+    t.mock.timers.tick(29_999)
+    await assert.rejects(fleet.readNodeFile(nodeId, active.provider, active.sessionId, '/work/main.txt'), /过多/)
+    t.mock.timers.tick(1)
+    for (const result of await pending) {
+      assert.equal(result.status, 'rejected')
+      assert.match(result.reason.message, /读取节点文件超时/)
+    }
+    snapshot(request())
+    assert.equal(fleet.filePreviewBySession[activeKey].path, '/work/code.py')
+    const next = fleet.readNodeFile(nodeId, active.provider, active.sessionId, '/work/main.txt')
+    snapshot(request())
+    assert.equal((await next).content, '文件')
+  })
+
+  await t.test('Failed、Error、节点离线和取消会结束等待', async () => {
+    for (const type of ['Failed', 'Error', 'NodeUnavailable']) {
+      const pending = fleet.readNodeFile(nodeId, active.provider, active.sessionId, '/work/main.txt')
+      socket.receive({ type, requestId: request().requestId, message: '读取失败' })
+      await assert.rejects(pending, { message: '读取失败' })
+    }
+    const controller = new AbortController()
+    const pending = fleet.fetchInboxPreview(nodeId, '/work/main.txt', { signal: controller.signal })
+    controller.abort()
+    await assert.rejects(pending, { name: 'AbortError' })
+    snapshot(request())
+    assert.equal(fleet.filePreviewBySession[activeKey].path, '/work/code.py')
+  })
+
+  await t.test('分屏附件使用路径对应的工作区，预览文本并下载二进制', async () => {
+    const path = '/work/side/preview.txt'
+    const pending = fleet.fetchInboxPreview(nodeId, path)
+    assert.deepEqual(request(), {
+      type: 'file.read', nodeId, provider: side.provider, sessionId: side.sessionId, path,
+      cwd: side.worktreePath, requestId: request().requestId,
+    })
+    snapshot(request())
+    const result = await pending
+    assert.equal(result.mime, 'text/plain')
+    assert.equal(result.sizeBytes, 6)
+    assert.equal(await result.blob.text(), '文件')
+    assert.match(result.url, /^blob:/)
+    result.dispose()
+    await assert.rejects(fetchOriginBlob(result.url))
+
+    const progress = []
+    const download = fleet.fetchInboxPreview(nodeId, '/work/side/demo.png', {
+      download: true, onProgress: value => progress.push(value),
+    })
+    snapshot(request(), { content: '', base64Data: 'AP+A', sizeBytes: 3, mime: 'image/png', isBinary: true })
+    const downloaded = await download
+    assert.equal(downloaded.url, '')
+    assert.equal(downloaded.blob.type, 'image/png')
+    assert.equal(downloaded.sizeBytes, 3)
+    assert.deepEqual(new Uint8Array(await downloaded.blob.arrayBuffer()), Uint8Array.of(0, 255, 128))
+    assert.deepEqual(progress, [{ loaded: 3, total: 3 }])
+    downloaded.dispose()
+  })
+
+  await t.test('预览和下载拒绝截断、空文件和缺失的数据', async () => {
+    for (const download of [false, true]) {
+      const pending = fleet.fetchInboxPreview(nodeId, '/work/main.txt', { download })
+      snapshot(request(), { truncated: true })
+      await assert.rejects(pending, { message: '文件过大，无法预览' })
+    }
+    for (const fields of [{ sizeBytes: 0 }, { content: undefined }]) {
+      const pending = fleet.fetchInboxPreview(nodeId, '/work/main.txt')
+      snapshot(request(), fields)
+      await assert.rejects(pending, { message: '节点未返回完整文件' })
+    }
+  })
+
+  await t.test('inbox 预览使用显式 sessionKey 对应的会话和工作区', async () => {
+    const path = '/work/main.txt'
+    const pending = fleet.fetchInboxPreview(nodeId, path, { sessionKey: sideKey })
+    const command = request()
+    snapshot(command)
+    const result = await pending
+    result.dispose()
+    assert.deepEqual(command, {
+      type: 'file.read', nodeId, provider: side.provider, sessionId: side.sessionId, path,
+      cwd: side.worktreePath, requestId: command.requestId,
+    })
+  })
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('Hermes 区分 JSON 附件和 JSON 下载外链', async t => {
+  const server = await createServer({
+    configFile: false, server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { fetchHermesMedia } = await server.ssrLoadModule('/src/services/fleet.ts')
+  const body = '{"url":"literal file content"}'
+  let external = false
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/resolve')) return Response.json({ ticket: 'ticket', sizeBytes: body.length })
+    if (external) return Response.json({ url: 'https://download.example/file' })
+    return new Response(body, { headers: { 'Content-Type': 'application/json', 'Content-Disposition': 'inline' } })
+  })
+  const args = ['test-token', 'https://core.example', {
+    nodeId: 'node', sessionId: 'session', reference: './data.json', purpose: 'preview',
+  }]
+  const attachment = await fetchHermesMedia(...args)
+  assert.equal(attachment.kind, 'blob')
+  assert.equal(await attachment.blob.text(), body)
+  external = true
+  const link = await fetchHermesMedia(...args)
+  assert.equal(link.kind, 'external')
+  assert.equal(link.url, 'https://download.example/file')
 })
 
 test('历史消息内容指纹匹配角色、正文与工具调用顺序', async t => {

@@ -34,8 +34,8 @@ class DirectTransferConfig:
 class HermesMediaConfig:
     base_url: str
     token_file: Path = field(repr=False)
-    max_bytes: int = 32 * 1024 * 1024
-    timeout_seconds: int = 30
+    max_bytes: int = 50 * 1024 * 1024
+    timeout_seconds: int = 55
 
 
 @dataclass(frozen=True)
@@ -135,8 +135,8 @@ def load_hermes_media_config(raw: dict[str, Any], env: dict[str, str]) -> Hermes
     token_file = env.get("STUDIOLO_HERMES_MEDIA_TOKEN_FILE") or raw.get("tokenFile")
     if not token_file:
         raise ValueError("Hermes media requires a dashboard token file")
-    max_bytes = int(env.get("STUDIOLO_HERMES_MEDIA_MAX_BYTES") or raw.get("maxBytes", 32 * 1024 * 1024))
-    timeout = int(env.get("STUDIOLO_HERMES_MEDIA_TIMEOUT_SECONDS") or raw.get("timeoutSeconds", 30))
+    max_bytes = int(env.get("STUDIOLO_HERMES_MEDIA_MAX_BYTES") or raw.get("maxBytes", HermesMediaConfig.max_bytes))
+    timeout = int(env.get("STUDIOLO_HERMES_MEDIA_TIMEOUT_SECONDS") or raw.get("timeoutSeconds", HermesMediaConfig.timeout_seconds))
     if min(max_bytes, timeout) <= 0:
         raise ValueError("Hermes media size and timeout must be positive")
     return HermesMediaConfig(base, Path(str(token_file)).expanduser(), max_bytes, timeout)

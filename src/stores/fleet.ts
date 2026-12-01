@@ -13,6 +13,8 @@ import { apiRequest, ApiError } from '../api/client'
 import { androidInvoke, isAndroidLocal } from '../desktop/androidLocal'
 import { desktopPlatform } from '../desktop/platform'
 import { decodeBase64Url, downloadAndDecryptBlob, encryptAndUploadFile } from '../services/blobTransfer'
+import type { MediaBlob } from '../services/mediaPreviewBytes'
+import { classifyAttachmentRenderMode, HTML_SANDBOX_MAX_BYTES, HTML_TOO_LARGE_MESSAGE, MEDIA_MEMORY_MAX_BYTES } from '../services/mediaPreviewPolicy'
 import { normalizeCoreOrigin } from '../services/fleetUrl'
 import { FleetLocalStore, type FleetOutboxItem } from '../services/fleetLocal'
 import { messageCache, type MessageCacheRecord } from '../services/messageCache'
@@ -119,7 +121,7 @@ import {
   type TokenUsageInput,
 } from '../services/tokenUsage'
 import { resolveSavedModelPref, saveAgentModelPref } from '../services/modelPrefs'
-import { saveBlobToDevice } from '../services/saveDownload'
+import { saveBlobToDevice, saveMediaDownload } from '../services/saveDownload'
 import { useAuthStore } from './auth'
 
 const MAX_MESSAGES_PER_SESSION = 500
@@ -130,6 +132,9 @@ const HISTORY_TIMEOUT_MS = 10000
 const SUBSCRIBE_RETRY_DELAYS_MS = [500, 1000]
 const ACTIVITY_REFRESH_INTERVAL_MS = 2000
 const ACTIVITY_REQUEST_TIMEOUT_MS = 50_000
+const NODE_FILE_READ_TIMEOUT_MS = 30_000
+const MAX_PENDING_NODE_FILE_READS = 8
+const NODE_FILE_READ_REQUEST_PREFIX = 'node-file-read-'
 const ACTIVITY_TOOLS = new Set(['terminal', 'delegate_task', 'process_manage'])
 const autoSummaryCallIds = new Set<string>()
 type ActivityRequest = {
@@ -285,15 +290,108 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
   }
 
-  /** 拉取 agent-node 解密后落在 .studiolo-inbox 的附件预览（返回 objectURL）。 */
-  async function fetchInboxPreview(nodeId: string, filePath: string): Promise<string> {
+  interface InboxPreviewResult extends MediaBlob {
+    url: string
+    mime: string
+    sizeBytes: number
+    dispose: () => void
+  }
+
+  interface NodeFileReadResult {
+    base64Data?: string
+    content?: string
+    mime: string
+    sizeBytes: number
+    isBinary: boolean
+    truncated: boolean
+  }
+
+  const pendingNodeFileReads = new Map<string, {
+    resolve: (file: NodeFileReadResult) => void
+    reject: (error: unknown) => void
+    timer: ReturnType<typeof setTimeout>
+  }>()
+
+  function takePendingNodeFileRead(requestId: string) {
+    const pending = pendingNodeFileReads.get(requestId)
+    if (pending) {
+      pendingNodeFileReads.delete(requestId)
+      clearTimeout(pending.timer)
+    }
+    return pending
+  }
+
+  async function readNodeFile(nodeId: string, provider: string, sessionId: string, path: string, cwd?: string, signal?: AbortSignal): Promise<NodeFileReadResult> {
+    signal?.throwIfAborted()
+    if (pendingNodeFileReads.size >= MAX_PENDING_NODE_FILE_READS) throw new Error('正在读取的节点文件过多，请稍后重试')
+    const requestId = `${NODE_FILE_READ_REQUEST_PREFIX}${createRequestId()}`
+    const abort = () => takePendingNodeFileRead(requestId)?.reject(signal?.reason)
+    try {
+      return await new Promise<NodeFileReadResult>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          takePendingNodeFileRead(requestId)?.reject(new Error('读取节点文件超时，请重试'))
+        }, NODE_FILE_READ_TIMEOUT_MS)
+        pendingNodeFileReads.set(requestId, { resolve, reject, timer })
+        signal?.addEventListener('abort', abort, { once: true })
+        const command = { type: 'file.read', nodeId, provider, sessionId, path, ...(cwd ? { cwd } : {}), requestId }
+        if (!sendWsCommand(command, false)) {
+          takePendingNodeFileRead(requestId)?.reject(new Error('Fleet 暂时无法发送请求'))
+        }
+      })
+    } finally {
+      takePendingNodeFileRead(requestId)
+      signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  function inboxPreviewSessionKey(nodeId: string, filePath: string): string {
+    const activeKey = activeSessionKey.value
+    let key = activeKey.startsWith(`${nodeId}::`) ? activeKey : ''
+    let bestMatch = 0
+    const path = filePath.replace(/\\/g, '/')
+    const windowsPath = /^(?:[a-z]:\/|\/\/)/i.test(path)
+    const comparablePath = windowsPath ? path.toLowerCase() : path
+    // The card supplies a node and an absolute path. Prefer the closest workspace on that node.
+    for (const [sessionKey, session] of Object.entries(sessionsByKey.value)) {
+      if (session.nodeId !== nodeId) continue
+      const cwd = (session.worktreePath || session.cwd || '').replace(/\\/g, '/').replace(/\/+$/, '')
+      const directory = windowsPath ? cwd.toLowerCase() : cwd
+      const match = directory && comparablePath.startsWith(`${directory}/`) ? directory.length : 0
+      if (!key || match > bestMatch || (match === bestMatch && sessionKey === activeKey)) {
+        key = sessionKey
+        bestMatch = match
+      }
+    }
+    return key
+  }
+
+  async function fetchInboxPreview(nodeId: string, filePath: string, options?: {
+    sessionKey?: string; signal?: AbortSignal; download?: boolean; onProgress?: (progress: MediaProgress) => void
+  }): Promise<InboxPreviewResult> {
     const route = requireFleetRoute()
-    const query = `node_id=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(filePath)}`
-    const response = await fetch(`${route.origin}/api/v1/fleet/inbox/preview?${query}`, {
-      headers: { Authorization: `Bearer ${route.token}` },
-    })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return URL.createObjectURL(await response.blob())
+    const key = options?.sessionKey ?? inboxPreviewSessionKey(nodeId, filePath)
+    const [sessionNodeId, provider, ...sessionIdParts] = key.split('::')
+    const sessionId = sessionIdParts.join('::')
+    if (sessionNodeId !== nodeId || !provider || !sessionId) throw new Error('找不到附件所属的节点会话')
+    const session = sessionsByKey.value[key]
+    const file = await readNodeFile(nodeId, provider, sessionId, filePath, session?.worktreePath || session?.cwd, options?.signal)
+    checkFleetRoute(route)
+    options?.signal?.throwIfAborted()
+    if (file.truncated) throw new Error('文件过大，无法预览')
+    if (file.sizeBytes === 0 || (!file.base64Data && (file.isBinary || !file.content))) {
+      throw new Error('节点未返回完整文件')
+    }
+    const mime = file.mime
+    const htmlPreview = !options?.download && classifyAttachmentRenderMode(filePath, mime) === 'html-sandbox'
+    const bytes = file.base64Data ? decodeBase64Url(file.base64Data) : new TextEncoder().encode(file.content)
+    if (htmlPreview && bytes.byteLength > HTML_SANDBOX_MAX_BYTES) throw new Error(HTML_TOO_LARGE_MESSAGE)
+    const blob = new Blob([bytes], { type: mime })
+    options?.onProgress?.({ loaded: blob.size, total: blob.size })
+    const url = options?.download ? '' : URL.createObjectURL(blob)
+    return {
+      url, blob, mime, sizeBytes: blob.size,
+      dispose: () => { if (url) URL.revokeObjectURL(url) },
+    }
   }
 
   function checkFleetRoute(route: FleetRoute) {
@@ -470,7 +568,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   const filePreviewBySession = ref<Record<string, FilePreviewState>>({})
   const fileTextCacheBySession = ref<Record<string, Record<string, string[]>>>({})
   const silentFileReadRequests = new Set<string>()
-  const pendingDownloadRequests = new Map<string, { fileName: string; onSaved?: () => void }>()
+  const pendingDownloadRequests = new Map<string, { fileName: string; onSaved?: (displayPath: string) => void }>()
   const pendingFormsById = ref<Record<string, MessageFormRequest>>({})
   const treeCacheByTarget = ref<Record<string, WorkspaceTreeEntry[]>>({})
   const trustPatternsByNode = ref<Record<string, string[]>>({})
@@ -1352,6 +1450,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   }
 
   function clearTransportRequests() {
+    for (const requestId of pendingNodeFileReads.keys()) {
+      takePendingNodeFileRead(requestId)?.reject(new Error('节点连接已断开'))
+    }
     for (const key of new Set([...streamStateBySession.keys(), ...historyTimers.keys(), ...Object.keys(pendingHistoryPages.value), ...Object.keys(runningBySession.value)])) {
       clearSubscribe(key)
       clearHistory(key)
@@ -1651,6 +1752,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       void invoke('fleet_send', { id, frame }).catch(() => {
         if (nativeConnectionId !== id || fleetRoute.value !== route || wsState.value !== 'online') return
         if (typeof frame.requestId === 'string') {
+          takePendingNodeFileRead(frame.requestId)?.reject(new Error('Fleet 暂时无法发送请求'))
           pendingSteers.get(frame.requestId)?.finish(false, 'send_failed')
           pendingSessionWrites.get(frame.requestId)?.finish(new Error('Fleet 暂时无法发送请求'))
           projectPermissionWrites.get(frame.requestId)?.(new Error('Fleet 暂时无法发送请求'))
@@ -2051,6 +2153,27 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       seq: typeof seq === 'number' && Number.isInteger(seq) ? seq : auditField(seq),
       call: auditField(frame.callId, 8),
     })
+
+    if (frame.requestId && ['FileContentSnapshot', 'Failed', 'NodeUnavailable', 'Error'].includes(etype)) {
+      const pending = takePendingNodeFileRead(frame.requestId)
+      if (pending) {
+        if (etype === 'FileContentSnapshot') {
+          pending.resolve({
+            base64Data: frame.base64Data,
+            content: frame.content,
+            mime: frame.mime || (frame.isBinary ? 'application/octet-stream' : 'text/plain'),
+            sizeBytes: frame.sizeBytes ?? 0,
+            isBinary: Boolean(frame.isBinary),
+            truncated: Boolean(frame.truncated),
+          })
+        } else {
+          pending.reject(new Error(frame.message || '读取节点文件失败'))
+        }
+        return
+      }
+      // Late replies to timed-out or cancelled attachment reads must not open the code preview.
+      if (frame.requestId.startsWith(NODE_FILE_READ_REQUEST_PREFIX)) return
+    }
 
     if (frame.sessionId && ['TextDelta', 'ThoughtDelta', 'ToolCall', 'ToolCallUpdate', 'PermissionRequest', 'Failed'].includes(etype)) {
       const key = frameSessionKey(frame)
@@ -2678,7 +2801,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           const blob = frame.base64Data
             ? new Blob([decodeBase64Url(frame.base64Data)], { type: frame.mime || 'application/octet-stream' })
             : new Blob([frame.content || ''], { type: `${frame.mime || 'text/plain'};charset=utf-8` })
-          void saveBlobToDevice(blob, download.fileName).then(() => download.onSaved?.()).catch(error => {
+          void saveBlobToDevice(blob, download.fileName).then(displayPath => download.onSaved?.(displayPath)).catch(error => {
             lastError.value = error instanceof Error ? error.message : '下载失败'
           })
         } catch {
@@ -4922,6 +5045,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       !artifact?.artifactId ||
       !artifact.keyB64 ||
       !artifact.mime?.startsWith('image/') ||
+      artifact.plaintextSize > MEDIA_MEMORY_MAX_BYTES ||
       imagePreviewByArtifactId.value[artifact.artifactId]
     ) {
       return
@@ -4944,16 +5068,25 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
   }
 
-  async function downloadArtifactToBrowser(artifact: ArtifactRef) {
+  async function readArtifactAttachment(artifact: ArtifactRef, signal?: AbortSignal, maxBytes?: number) {
     const route = requireFleetRoute()
-    const { blob, transport, fileName } = await downloadAndDecryptBlob({
-      artifact,
-      token: route.token,
-      apiBaseUrl: route.origin,
+    const media = await downloadAndDecryptBlob({
+      artifact, token: route.token, apiBaseUrl: route.origin, signal, maxBytes,
     })
-    checkFleetRoute(route)
-    await saveBlobToDevice(blob, fileName)
-    return transport
+    try {
+      checkFleetRoute(route)
+      return media
+    } catch (error) {
+      media.dispose?.()
+      throw error
+    }
+  }
+
+  async function downloadArtifactToBrowser(artifact: ArtifactRef, onSaved?: (displayPath: string) => void) {
+    const media = await readArtifactAttachment(artifact)
+    const displayPath = await saveMediaDownload(media, media.fileName)
+    if (displayPath) onSaved?.(displayPath)
+    return media.transport
   }
 
   async function readHermesAttachment(
@@ -4973,8 +5106,13 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     const media = await fetchHermesMedia(route.token, route.origin, {
       nodeId: session.nodeId, sessionId: session.sessionId, reference, purpose,
     }, signal, onProgress)
-    checkFleetRoute(route)
-    return media
+    try {
+      checkFleetRoute(route)
+      return media
+    } catch (error) {
+      if (media.kind === 'blob') media.dispose?.()
+      throw error
+    }
   }
 
   function requestFilesList(query = '', limit = 60, sKey?: string) {
@@ -5294,7 +5432,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     })
   }
 
-  function downloadWorkspaceFile(path: string, sKey?: string, onSaved?: () => void) {
+  function downloadWorkspaceFile(path: string, sKey?: string, onSaved?: (displayPath: string) => void) {
     const key = sKey || activeSessionKey.value
     const sess = key ? sessionsByKey.value[key] : null
     const clean = path.trim()
@@ -5963,6 +6101,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     retryOutboxPrompt,
     flushOutbox,
     postClientDebugLog,
+    readNodeFile,
     fetchInboxPreview,
     discardFailedPrompt,
     purgeStaleFailedPrompts,
@@ -6121,6 +6260,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     sendFanout,
     ensureArtifactImagePreview,
     downloadArtifactToBrowser,
+    readArtifactAttachment,
     readHermesAttachment,
   }
 })

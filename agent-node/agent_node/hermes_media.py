@@ -16,6 +16,7 @@ import httpx
 
 from .alist_publish import LinkPublisher
 from .config import NodeConfig, ensure_allowed_path
+from .media_policy import is_sensitive_path
 
 _LOG = logging.getLogger(__name__)
 CAPABILITY = "hermes-media-v1"
@@ -168,8 +169,10 @@ def open_session_file(reference: str, cwd: str, roots: tuple[Path, ...], max_byt
             raise MediaError("media_forbidden")
         ref = Path(reference).expanduser()
         is_absolute = ref.is_absolute()
-        path = ensure_allowed_path(ref if is_absolute else base / ref, roots)
-        if path == base or (not is_absolute and not path.is_relative_to(base)):
+        candidate = ref if is_absolute else base / ref
+        path = ensure_allowed_path(candidate, roots)
+        if (path == base or (not is_absolute and not path.is_relative_to(base))
+                or is_sensitive_path(candidate) or is_sensitive_path(path)):
             raise MediaError("media_forbidden")
 
         directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

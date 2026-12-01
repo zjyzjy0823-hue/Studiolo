@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
-import mimetypes
 from tempfile import TemporaryFile
 import time
 from typing import Any, BinaryIO, Literal
@@ -17,11 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from .audit import audit_media_external
+from .media_policy import INLINE_PREVIEW_MIMES, SANDBOX_CSP, SANDBOX_CSP_MIMES, resolve_media_type
 
 CAPABILITY = "hermes-media-v1"
 MAX_TRANSFERS = 8
 CHUNK_BYTES = 64 * 1024
-PREVIEW_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp"}
+PREVIEW_TYPES = INLINE_PREVIEW_MIMES
 MEDIA_ERRORS = {
     "node_offline": (503, "所属节点未连接"),
     "node_disconnected": (503, "所属节点连接已断开"),
@@ -117,16 +117,22 @@ class MediaDownload(StreamingResponse):
         self.transfer = transfer
         disposition = "inline" if transfer.purpose == "preview" else "attachment"
         super().__init__(
-            iter(lambda: transfer.file.read(CHUNK_BYTES), b""),
+            self._stream_file(),
             media_type=transfer.content_type,
             headers={
                 "Content-Length": str(transfer.size),
                 "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(transfer.filename, safe='')}",
                 "Cache-Control": "no-store, no-transform",
                 "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox",
+                "Content-Security-Policy": SANDBOX_CSP if transfer.content_type in SANDBOX_CSP_MIMES else "sandbox",
             },
         )
+
+    async def _stream_file(self):
+        file = self.transfer.file
+        assert file is not None
+        while chunk := await asyncio.to_thread(file.read, CHUNK_BYTES):
+            yield chunk
 
     async def __call__(self, scope, receive, send):
         try:
@@ -152,6 +158,8 @@ class MediaRelay:
         self.transfers: dict[str, MediaTransfer] = {}
 
     def reserve(self, scope: tuple[str, int, str], payload: MediaResolveInput) -> str:
+        if payload.purpose == "preview" and resolve_media_type(payload.reference) not in PREVIEW_TYPES:
+            raise media_error("media_preview_unsupported")
         if len(self.transfers) >= MAX_TRANSFERS:
             raise media_error("media_busy")
         transfer_id = uuid4().hex
@@ -186,7 +194,7 @@ class MediaRelay:
             or expires_at <= 0
         ):
             raise media_error("media_relay_failed")
-        resolved_type = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        resolved_type = content_type or resolve_media_type(filename)
         if purpose == "preview" and resolved_type not in PREVIEW_TYPES:
             raise media_error("media_preview_unsupported")
         ticket = uuid4().hex
@@ -276,7 +284,7 @@ class MediaRelay:
                 or expires_at <= 0
             ):
                 raise media_error("media_relay_failed")
-            content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            content_type = resolve_media_type(filename)
             if transfer.purpose == "preview" and content_type not in PREVIEW_TYPES:
                 raise media_error("media_preview_unsupported")
 
@@ -297,7 +305,7 @@ class MediaRelay:
                 or transfer.size != result.get("sizeBytes")
                 or not _valid_filename(filename)):
             raise media_error("media_relay_failed")
-        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        content_type = resolve_media_type(filename)
         if transfer.purpose == "preview" and content_type not in PREVIEW_TYPES:
             raise media_error("media_preview_unsupported")
 

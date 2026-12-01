@@ -15,8 +15,8 @@
   "hermesMedia": {
     "baseUrl": "",
     "tokenFile": "",
-    "maxBytes": 33554432,
-    "timeoutSeconds": 30
+    "maxBytes": 52428800,
+    "timeoutSeconds": 55
   },
   "providers": {
     "codex": { "enabled": true, "command": "codex" },

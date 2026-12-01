@@ -7,6 +7,7 @@ import tempfile
 from typing import Any
 
 from .config import ensure_allowed_path
+from .media_policy import is_sensitive_path
 
 
 _SKIP_DIRS = frozenset({
@@ -328,50 +329,56 @@ def read_workspace_file(
     import mimetypes
 
     safe_cwd = ensure_allowed_path(cwd, allowed_roots)
-    clean_rel = str(rel_path or "").strip().lstrip("/")
-    if not clean_rel:
+    raw_path = str(rel_path or "").strip()
+    if not raw_path:
         raise ValueError("文件路径不能为空")
-    target = ensure_allowed_path(safe_cwd / clean_rel, allowed_roots)
+    expanded = Path(raw_path).expanduser()
+    candidate = expanded if expanded.is_absolute() else safe_cwd / expanded
+    target = ensure_allowed_path(candidate, allowed_roots)
+    if is_sensitive_path(candidate) or is_sensitive_path(target):
+        raise PermissionError("敏感凭据文件禁止预览")
     if not target.is_file():
-        raise FileNotFoundError(f"未找到文件: {clean_rel}")
-    raw = target.read_bytes()
-    size = len(raw)
+        raise FileNotFoundError(f"未找到文件: {raw_path}")
+
     guessed_mime, _ = mimetypes.guess_type(target.name)
     suffix = target.suffix.lower()
-    if not guessed_mime:
-        if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"):
-            guessed_mime = f"image/{'jpeg' if suffix in ('.jpg', '.jpeg') else suffix.lstrip('.')}"
-        elif suffix == ".svg":
-            guessed_mime = "image/svg+xml"
-        else:
-            guessed_mime = "application/octet-stream" if b"\x00" in raw[:4096] else "text/plain"
-
-    is_binary_image = suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico")
-    if b"\x00" in raw[:4096] or is_binary_image:
-        b64 = base64.b64encode(raw).decode("ascii") if size <= 8 * 1024 * 1024 else None
-        return {
-            "path": clean_rel,
-            "language": "",
-            "content": "",
-            "lineCount": 0,
-            "truncated": size > 8 * 1024 * 1024,
-            "sizeBytes": size,
-            "isBinary": True,
-            "mime": guessed_mime,
-            **({"base64Data": b64} if b64 else {}),
+    binary_limit = 8 * 1024 * 1024
+    with target.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        sample = handle.read(4096)
+        is_binary = b"\x00" in sample or suffix in {
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".heic",
+            ".pdf", ".zip", ".docx", ".xlsx", ".pptx",
+            ".mp4", ".m4v", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a",
         }
-    truncated = size > max_bytes
-    text = raw[:max_bytes].decode("utf-8", errors="replace")
+        if is_binary:
+            raw = sample + handle.read(binary_limit + 1 - len(sample)) if size <= binary_limit else b""
+            b64 = base64.b64encode(raw).decode("ascii") if raw and len(raw) <= binary_limit else None
+            return {
+                "path": raw_path,
+                "language": "",
+                "content": "",
+                "lineCount": 0,
+                "truncated": size > binary_limit or len(raw) > binary_limit,
+                "sizeBytes": size,
+                "isBinary": True,
+                "mime": guessed_mime or "application/octet-stream",
+                **({"base64Data": b64} if b64 else {}),
+            }
+        limit = min(max_bytes, binary_limit)
+        raw = sample[:limit] + handle.read(max(0, limit + 1 - len(sample)))
+    truncated = size > limit or len(raw) > limit
+    text = raw[:limit].decode("utf-8", errors="replace")
     lang = _EXT_LANG_MAP.get(suffix, suffix.lstrip("."))
     return {
-        "path": clean_rel,
+        "path": raw_path,
         "language": lang,
         "content": text,
         "lineCount": text.count("\n") + (1 if text else 0),
         "truncated": truncated,
         "sizeBytes": size,
         "isBinary": False,
-        "mime": guessed_mime,
+        "mime": guessed_mime or "text/plain",
     }
 
 

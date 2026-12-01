@@ -1,7 +1,15 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import logging
 from time import sleep, time
+
+from fastapi import HTTPException, Request
+import pytest
+
+from app.fleet.hub import fleet_hub
+from app.fleet.media import CHUNK_BYTES, MediaRelay, MediaResolveInput
+from app.fleet.media_policy import MAX_PREVIEW_BYTES, SANDBOX_CSP, resolve_media_type
 
 MEDIA = "/api/v1/fleet/media"
 NODES = "/api/v1/fleet/nodes"
@@ -49,7 +57,7 @@ def test_hermes_media_resolves_through_node_and_redeems_once(client, users, monk
             command = ws.receive_json()
             assert all(command[field] == value for field, value in request.items())
             assert command["type"] == "hermes.media.relay"
-            assert command["maxBytes"] == 32 * 1024 * 1024
+            assert command["maxBytes"] == 50 * 1024 * 1024
             url = f"{MEDIA}/relay/{command['transferId']}"
             if assertions:
                 assert client.put(url, headers=owner, content=data).status_code == 403
@@ -329,3 +337,97 @@ def test_hermes_media_external_json_mode_returns_link_instead_of_redirect(client
         records = [r for r in caplog.records if "media_external" in r.getMessage()]
         assert records, "expected media_external audit record"
         assert "SECRET_SIG_TOKEN" not in records[-1].getMessage()
+
+
+@pytest.mark.parametrize("name", [
+    "report.pdf", "diagram.svg", "page.html", "run.log", "data.json",
+    "table.csv", "clip.mp4", "clip.webm", "clip.mov", "voice.mp3",
+])
+def test_hermes_media_preview_allows_expanded_inline_types(client, users, name):
+    owner, _ = users
+    node, node_auth = create_node(client, owner, "Hermes preview")
+    data = b"attachment data"
+
+    with client.websocket_connect("/ws/fleet/node") as ws, ThreadPoolExecutor() as pool:
+        ws.send_json({"type": "auth", "token": node_auth["Authorization"].split()[1], "hello": {
+            "adapters": [{"provider": "hermes", "status": "ready", "capabilities": ["hermes-media-v1"]}],
+        }})
+        assert ws.receive_json()["type"] == "NodeReady"
+        pending = pool.submit(client.post, f"{MEDIA}/resolve", headers=owner, json={
+            "nodeId": node, "provider": "hermes", "sessionId": "native-chat", "reference": f"./{name}", "purpose": "preview",
+        })
+        command = ws.receive_json()
+        assert client.put(f"{MEDIA}/relay/{command['transferId']}", headers=node_auth, content=data).status_code == 204
+        ws.send_json({"type": "HermesMediaResult", "_rpcId": command["_rpcId"], "ok": True,
+                      "sessionId": "native-chat", "fileName": name, "sizeBytes": len(data)})
+        response = pending.result(timeout=5)
+        assert response.status_code == 200
+        preview = client.post(f"{MEDIA}/redeem", headers={**owner, "X-Studiolo-Media-Link": "1"},
+                              json={"ticket": response.json()["ticket"]})
+        assert preview.status_code == 200
+        assert preview.content == data
+        assert preview.headers["Content-Type"].split(";")[0] == resolve_media_type(name)
+        assert preview.headers["Content-Disposition"].startswith("inline;")
+        if name.endswith((".html", ".svg")):
+            assert preview.headers["Content-Security-Policy"] == SANDBOX_CSP
+
+
+@pytest.mark.parametrize("name", ["archive.zip", "doc.docx", "sheet.xlsx", "slides.pptx"])
+def test_hermes_media_preview_rejects_download_only_types_415(client, users, monkeypatch, name):
+    owner, _ = users
+    node, node_auth = create_node(client, owner, "Hermes preview")
+
+    async def unexpected_relay(*args, **kwargs):
+        pytest.fail("Download-only preview invoked the node")
+
+    monkeypatch.setattr(fleet_hub, "call_node_rpc", unexpected_relay)
+    with client.websocket_connect("/ws/fleet/node") as ws:
+        ws.send_json({"type": "auth", "token": node_auth["Authorization"].split()[1], "hello": {
+            "adapters": [{"provider": "hermes", "status": "ready", "capabilities": ["hermes-media-v1"]}],
+        }})
+        assert ws.receive_json()["type"] == "NodeReady"
+        response = client.post(f"{MEDIA}/resolve", headers=owner, json={
+            "nodeId": node, "provider": "hermes", "sessionId": "native-chat", "reference": f"./{name}", "purpose": "preview",
+        })
+        assert response.status_code == 415
+        assert response.json()["detail"]["code"] == "media_preview_unsupported"
+
+
+def test_hermes_media_accepts_50mib_limit_and_rejects_over_limit():
+    async def run():
+        relay = MediaRelay(MAX_PREVIEW_BYTES, 60, 60)
+        payload = MediaResolveInput(nodeId="node", provider="hermes", sessionId="chat", reference="./clip.mp4", purpose="preview")
+        actor = ("node", "node", 1, "workspace")
+        transfer_id = relay.reserve(("workspace", 1, "node"), payload)
+        block = bytes(CHUNK_BYTES)
+        available = MAX_PREVIEW_BYTES
+
+        async def receive():
+            nonlocal available
+            available -= CHUNK_BYTES
+            return {"type": "http.request", "body": block, "more_body": available > 0}
+
+        def upload(length):
+            return Request({"type": "http", "headers": [(b"content-length", str(length).encode())]}, receive)
+
+        with pytest.raises(HTTPException) as error:
+            await relay.accept_bytes(transfer_id, actor, upload(MAX_PREVIEW_BYTES + 1))
+        assert error.value.status_code == 413
+        assert available == MAX_PREVIEW_BYTES
+        await relay.accept_bytes(transfer_id, actor, upload(MAX_PREVIEW_BYTES))
+        ticket = relay.issue(transfer_id, {"sessionId": "chat", "fileName": "clip.mp4", "sizeBytes": MAX_PREVIEW_BYTES})
+        response = relay.redeem(ticket, relay.get_ticket(ticket, "workspace", 1))
+        streamed = 0
+
+        async def send(message):
+            nonlocal streamed
+            if message["type"] == "http.response.body":
+                chunk = message.get("body", b"")
+                assert len(chunk) <= CHUNK_BYTES
+                streamed += len(chunk)
+
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        assert streamed == MAX_PREVIEW_BYTES
+        assert not relay.transfers
+
+    asyncio.run(run())

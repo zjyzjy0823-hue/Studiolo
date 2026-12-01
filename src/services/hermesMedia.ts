@@ -1,5 +1,7 @@
+import type { MediaBlob } from './mediaPreviewBytes.ts'
+
 export type HermesMediaResult =
-  | { kind: 'blob'; blob: Blob }
+  | ({ kind: 'blob' } & MediaBlob)
   | { kind: 'external'; url: string; fileName?: string; sizeBytes?: number; expiresAt?: number }
 
 /** 服务端在 JSON 模式下返回外链；二进制响应仍是中继字节流。 */
@@ -19,7 +21,10 @@ export function externalResultFromPayload(payload: unknown, fallbackSizeBytes?: 
   }
 }
 
-export function blobResult(blob: Blob, expectedSizeBytes: number): HermesMediaResult {
-  if (!blob.size || blob.size !== expectedSizeBytes) throw new Error('附件字节不完整，请重试')
-  return { kind: 'blob', blob }
+export function blobResult(blob: Blob, expectedSizeBytes: number, dispose?: () => void): HermesMediaResult {
+  if (!blob.size || blob.size !== expectedSizeBytes) {
+    dispose?.()
+    throw new Error('附件字节不完整，请重试')
+  }
+  return dispose ? { kind: 'blob', blob, dispose } : { kind: 'blob', blob }
 }

@@ -1,8 +1,9 @@
 mod fleet;
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, Mutex},
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ struct DesktopState {
     child: Mutex<Option<CommandChild>>,
     status: Mutex<String>,
     quitting: AtomicBool,
+    media_downloads: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl Default for DesktopState {
@@ -29,6 +31,7 @@ impl Default for DesktopState {
             child: Mutex::new(None),
             status: Mutex::new("starting".into()),
             quitting: AtomicBool::new(false),
+            media_downloads: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -139,26 +142,81 @@ fn write_download(app: &tauri::AppHandle, name: &str, bytes: &[u8]) -> Result<St
     std::fs::create_dir_all(&studiolo_dir)
         .map_err(|e| format!("Failed to create download folder: {e}"))?;
 
-    let (stem, ext_suffix) = match clean_name.rfind('.') {
-        Some(idx) if idx > 0 => {
-            let (s, ext) = clean_name.split_at(idx);
-            (s.to_string(), ext.to_string())
-        }
-        _ => (clean_name.clone(), String::new()),
-    };
-
-    let mut target_path = studiolo_dir.join(&clean_name);
-    let mut counter = 1;
-    while target_path.exists() {
-        let candidate_name = format!("{stem} ({counter}){ext_suffix}");
-        target_path = studiolo_dir.join(candidate_name);
-        counter += 1;
-    }
-
+    let state = app.state::<DesktopState>();
+    let pending = state.media_downloads.lock().unwrap();
+    let target_path = available_download_path(&studiolo_dir, &clean_name, |path| {
+        path.symlink_metadata().is_ok() || pending.values().any(|other| other == path)
+    });
     std::fs::write(&target_path, bytes)
         .map_err(|e| format!("Failed to save file: {e}"))?;
 
     Ok(target_path.to_string_lossy().to_string())
+}
+
+fn available_download_path(
+    dir: &Path,
+    clean_name: &str,
+    occupied: impl Fn(&Path) -> bool,
+) -> std::path::PathBuf {
+    let (stem, extension) = clean_name
+        .rfind('.')
+        .filter(|index| *index > 0)
+        .map_or((clean_name, ""), |index| clean_name.split_at(index));
+    let mut path = dir.join(clean_name);
+    let mut counter = 1;
+    while occupied(&path) {
+        path = dir.join(format!("{stem} ({counter}){extension}"));
+        counter += 1;
+    }
+    path
+}
+
+#[cfg(desktop)]
+fn setup_download_webview(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::{webview::{DownloadEvent, WebviewWindowBuilder}, Emitter};
+
+    let config = app.config().app.windows.iter()
+        .find(|window| window.label == "main")
+        .expect("main window must be configured");
+    WebviewWindowBuilder::from_config(app, config)?
+        .on_download(|webview, event| {
+            let state = webview.state::<DesktopState>();
+            let report = |url: &tauri::Url, path: Option<PathBuf>| {
+                let _ = webview.emit("fleet-media-download-finished", serde_json::json!({
+                    "url": url.as_str(),
+                    "displayPath": path,
+                }));
+            };
+            match event {
+                DownloadEvent::Requested { url, destination } if url.scheme() == "blob" => {
+                    let dir = studiolo_download_dir(webview.app_handle())
+                        .and_then(|dir| std::fs::create_dir_all(&dir)
+                            .map(|_| dir).map_err(|error| error.to_string()));
+                    let Ok(dir) = dir else {
+                        report(&url, None);
+                        return false;
+                    };
+                    let name = sanitize_download_filename(
+                        destination.file_name().and_then(|name| name.to_str()).unwrap_or("download"),
+                    );
+                    let mut pending = state.media_downloads.lock().unwrap();
+                    let path = available_download_path(&dir, &name, |path| {
+                        path.symlink_metadata().is_ok() || pending.values().any(|other| other == path)
+                    });
+                    destination.clone_from(&path);
+                    pending.insert(url.to_string(), path);
+                }
+                DownloadEvent::Finished { url, success, .. } if url.scheme() == "blob" => {
+                    // WKWebView reports success without returning the destination path.
+                    let path = state.media_downloads.lock().unwrap().remove(url.as_str());
+                    report(&url, if success { path } else { None });
+                }
+                _ => return false,
+            }
+            true
+        })
+        .build()?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -513,6 +571,15 @@ pub fn run() {
                 show_main(app);
             }
         }));
+    let context = tauri::generate_context!();
+    #[cfg(desktop)]
+    let context = {
+        let mut context = context;
+        if let Some(window) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+            window.create = false;
+        }
+        context
+    };
     let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -521,6 +588,8 @@ pub fn run() {
         .manage(DesktopState::default())
         .manage(fleet::FleetTransport::default())
         .setup(|app| {
+            #[cfg(desktop)]
+            setup_download_webview(app)?;
             #[cfg(target_os = "macos")]
             setup_macos_menu(app)?;
             #[cfg(desktop)]
@@ -539,7 +608,7 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build Studiolo Desktop");
     app.run(|app, event| {
         match event {

@@ -1,5 +1,10 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { androidInvoke, isAndroidLocal, AndroidLocalError } from '../desktop/androidLocal'
+import type { MediaBlob } from './mediaPreviewBytes'
+import { MEDIA_MEMORY_MAX_BYTES } from './mediaPreviewPolicy'
+
+const ANDROID_NATIVE_SAVE_MAX_BYTES = 32 * 1024 * 1024
 
 export async function saveBlobToDevice(blob: Blob, filename: string): Promise<string> {
   const name = filename.trim() || 'download'
@@ -33,8 +38,12 @@ export async function saveBlobToDevice(blob: Blob, filename: string): Promise<st
     return displayPath
   }
 
+  downloadBlobInBrowser(blob, name)
+  return name
+}
+
+function clickDownloadLink(url: string, name: string) {
   const link = document.createElement('a')
-  const url = URL.createObjectURL(blob)
   try {
     link.href = url
     link.download = name
@@ -42,9 +51,75 @@ export async function saveBlobToDevice(blob: Blob, filename: string): Promise<st
     link.click()
   } finally {
     link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
-  return name
+}
+
+function downloadBlobInBrowser(blob: Blob, name: string, dispose?: () => void) {
+  const url = URL.createObjectURL(blob)
+  try {
+    clickDownloadLink(url, name)
+  } finally {
+    // Give the user agent time to acquire the disk-backed file before cleanup.
+    setTimeout(() => {
+      URL.revokeObjectURL(url)
+      dispose?.()
+    }, dispose ? 60_000 : 1000)
+  }
+}
+
+async function downloadBlobInDesktop(blob: Blob, name: string): Promise<string> {
+  const url = URL.createObjectURL(blob)
+  let unlisten: UnlistenFn | undefined
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    let finish: (path?: string | null) => void
+    const completed = new Promise<string | null | undefined>(resolve => { finish = resolve })
+    unlisten = await listen<{ url: string; displayPath: string | null }>('fleet-media-download-finished', ({ payload }) => {
+      if (payload.url === url) finish(payload.displayPath)
+    })
+    timeout = setTimeout(() => finish(), 60_000)
+    clickDownloadLink(url, name)
+    const path = await completed
+    if (!path) throw new Error('无法保存此附件')
+    return path
+  } finally {
+    if (timeout) clearTimeout(timeout)
+    unlisten?.()
+    URL.revokeObjectURL(url)
+  }
+}
+
+/** Save small native attachments through the existing command and large ones through WebView download. */
+export async function saveMediaDownload(media: MediaBlob, filename: string): Promise<string | undefined> {
+  const { blob, dispose } = media
+  const android = isAndroidLocal()
+  const nativeLimit = android ? ANDROID_NATIVE_SAVE_MAX_BYTES : MEDIA_MEMORY_MAX_BYTES
+  if (blob.size <= nativeLimit && (android || isTauri())) {
+    try {
+      return await saveBlobToDevice(blob, filename)
+    } finally {
+      dispose?.()
+    }
+  }
+  const name = filename.trim() || 'download'
+  const download = blob.slice(0, blob.size, 'application/octet-stream')
+  if (android) {
+    dispose?.()
+    throw new Error('当前 Android 客户端只能直接保存 32 MiB 以内的附件，请使用桌面客户端或节点外链')
+  }
+  if (isTauri()) {
+    try {
+      return await downloadBlobInDesktop(download, name)
+    } finally {
+      dispose?.()
+    }
+  }
+  try {
+    downloadBlobInBrowser(download, name, dispose)
+  } catch (error) {
+    dispose?.()
+    throw error
+  }
 }
 
 export async function openSavedDownload(record: { name: string; displayPath?: string }): Promise<void> {
