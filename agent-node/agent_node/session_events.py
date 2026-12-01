@@ -124,15 +124,21 @@ def _event_row(event: SessionEvent) -> tuple:
 
 
 class EventStore:
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, read_only: bool = False) -> None:
         self.path = (Path(path).expanduser() if path is not None else
                      Path.home() / ".hermes" / "studiolo-node" / "session_events.db")
+        self._read_only = read_only
         self._lock = Lock()
         self._db: sqlite3.Connection | None = None
 
     @contextmanager
     def _connection(self):
         with self._lock:
+            if self._db is None and self._read_only:
+                self._db = sqlite3.connect(
+                    self.path.resolve().as_uri() + "?mode=ro", uri=True,
+                    timeout=_SQLITE_TIMEOUT, check_same_thread=False,
+                )
             if self._db is None:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 try:
@@ -318,6 +324,55 @@ class EventStore:
                    AND NOT EXISTS (SELECT 1 FROM core_upload_deletions AS d WHERE d.session_id = h.session_id)""",
                 (epoch,),
             )]
+
+    def core_upload_pairs(self) -> list[tuple[str, str, int]]:
+        """Return (session_id, epoch, last_event_at) pairs, newest first."""
+        with self._connection() as db:
+            return db.execute(
+                """SELECT e.session_id, e.epoch, MAX(e.at)
+                   FROM session_events AS e
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM core_upload_deletions AS d
+                       WHERE d.session_id = e.session_id AND d.pending = 1
+                   )
+                   GROUP BY e.session_id, e.epoch
+                   ORDER BY MAX(e.at) DESC, e.session_id, e.epoch""",
+            ).fetchall()
+
+    def current_epoch(self) -> str | None:
+        with self._connection() as db:
+            row = db.execute("SELECT value FROM node_meta WHERE key = 'session_epoch'").fetchone()
+        return row[0] if row else None
+
+    def core_upload_position(self, session_id: str, epoch: str) -> tuple[int, int, int | None]:
+        """Read the epoch-local cursor and the matching legacy Core waterline."""
+        with self._connection() as db:
+            return db.execute(
+                """SELECT COALESCE(p.finished_seq, s.acked_seq, 0),
+                          COALESCE(p.partial_rows, 0), s.acked_seq
+                   FROM (SELECT ? AS session_id, ? AS epoch) AS pair
+                   LEFT JOIN core_upload_progress AS p USING (session_id, epoch)
+                   LEFT JOIN core_upload_state AS s USING (session_id, epoch)""",
+                (session_id, epoch),
+            ).fetchone()
+
+    def core_upload_turn_ends(self, session_id: str, epoch: str) -> set[int]:
+        """Return the sequence of each turn's first completed end in this epoch."""
+        with self._connection() as db:
+            return {seq for (seq,) in db.execute(
+                """SELECT MIN(seq)
+                   FROM session_events
+                   WHERE session_id = ? AND epoch = ? AND type = 'turn.ended' AND turn_id IS NOT NULL
+                     AND json_extract(payload, '$.status') = 'completed'
+                   GROUP BY turn_id""",
+                (session_id, epoch),
+            )}
+
+    def core_upload_turn_counts(self, session_id: str, epoch: str, finished_seq: int) -> tuple[int, int]:
+        """Return the completed turn counts through and after the local cursor."""
+        ends = self.core_upload_turn_ends(session_id, epoch)
+        finished = sum(seq <= finished_seq for seq in ends)
+        return finished, len(ends) - finished
 
     def core_upload_cursor(self, session_id: str, epoch: str) -> tuple[int, int]:
         with self._connection() as db:

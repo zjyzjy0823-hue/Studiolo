@@ -1,7 +1,7 @@
 """Upload finished session turns from the node's durable event log."""
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import chain
@@ -25,6 +25,7 @@ class _Batch:
     body: bytes
     finished_seq: int
     partial_rows: int
+    finished_turns: int
 
 
 def _event_time(event: SessionEvent, field: str) -> int:
@@ -105,16 +106,31 @@ def _read_ack(response: httpx.Response) -> int:
     return acked_seq
 
 
-def _build_batches(store: EventStore, session_id: str, epoch: str) -> list[_Batch]:
-    finished_seq, partial_rows = store.core_upload_cursor(session_id, epoch)
+def _build_batches(
+    store: EventStore, session_id: str, epoch: str, *, cursor: tuple[int, int] | None = None,
+) -> list[_Batch]:
+    finished_seq, partial_rows = cursor if cursor is not None else store.core_upload_cursor(session_id, epoch)
     events = store.events_since(session_id, epoch, finished_seq, limit=MAX_SESSION_SEQ)
+    first_completions = store.core_upload_turn_ends(session_id, epoch) if cursor is not None else None
     ends: dict[str, SessionEvent] = {}
+    skipped_before: dict[str, int] = {}
+    skipped_seq = 0
     for event in events:
-        if (event["type"] == "turn.ended" and event["turnId"] is not None
+        turn_id = event["turnId"]
+        if (event["type"] == "turn.ended" and turn_id is not None
                 and event["payload"].get("status") == "completed"):
-            ends.setdefault(event["turnId"], event)
+            if first_completions is None:
+                ends.setdefault(turn_id, event)
+            elif event["seq"] in first_completions:
+                ends[turn_id] = event
+                skipped_before[turn_id] = skipped_seq
+            else:
+                skipped_seq = event["seq"]
     if not ends:
         return []
+    if skipped_before.get(next(iter(ends)), 0):
+        # A daemon cursor may have stopped inside a repeated completion.
+        partial_rows = 0
 
     # A turn may have started before another turn was acknowledged. Recover its
     # earlier events so that its text and per-role message indexes stay stable.
@@ -133,16 +149,20 @@ def _build_batches(store: EventStore, session_id: str, epoch: str) -> list[_Batc
     batches = []
     records: dict[str, list[dict[str, Any]]] = {name: [] for name in _RECORD_LISTS}
     last_turn_at = None
+    finished_turns = 0
 
     def pack(offset: int) -> None:
-        nonlocal last_turn_at
+        nonlocal last_turn_at, finished_turns
         session = {**header, "headNodeSeq": finished_seq, "lastTurnAt": last_turn_at}
-        batches.append(_Batch(_encode({"session": session, **records}), finished_seq, offset))
+        batches.append(_Batch(_encode({"session": session, **records}), finished_seq, offset, finished_turns))
         for rows in records.values():
             rows.clear()
         last_turn_at = None
+        finished_turns = 0
 
     for turn_id, end in ends.items():
+        # Keep a saved row offset associated with the next eligible turn on restart.
+        finished_seq = max(finished_seq, skipped_before.get(turn_id, 0))
         ended_at = _event_time(end, "endedAt")
         for index, (name, row) in enumerate(_turn_rows(turns[turn_id], end)):
             if index < partial_rows:
@@ -153,6 +173,7 @@ def _build_batches(store: EventStore, session_id: str, epoch: str) -> list[_Batc
             last_turn_at = ended_at if last_turn_at is None else max(last_turn_at, ended_at)
         finished_seq = end["seq"]
         partial_rows = 0
+        finished_turns += 1
 
     if any(records.values()):
         pack(0)
@@ -173,6 +194,8 @@ class CoreIngestUploader:
     def __init__(
         self, store: EventStore, core_url: str, node_token: str, *, enabled: bool = True,
         interval: float = 30, transport: httpx.AsyncBaseTransport | None = None,
+        before_batch: Callable[[], Awaitable[None]] | None = None,
+        on_batch_uploaded: Callable[[str, int], None] | None = None,
     ) -> None:
         self._store = store
         self._url = core_url.rstrip("/") + "/api/v1/fleet/ingest/batch"
@@ -180,6 +203,8 @@ class CoreIngestUploader:
         self._enabled = enabled
         self._interval = interval
         self._transport = transport
+        self._before_batch = before_batch
+        self._on_batch_uploaded = on_batch_uploaded
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._retries: dict[str, tuple[int, float]] = {}
@@ -235,11 +260,14 @@ class CoreIngestUploader:
                     self._just_deleted.discard(session_id)
                     await self.upload_session(session_id)
 
-    async def upload_session(self, session_id: str) -> None:
+    async def upload_session(self, session_id: str, epoch: str | None = None) -> None:
         if not self._enabled:
             return
+        if epoch is not None:
+            await self._upload_session(session_id, epoch)
+            return
         try:
-            await self._upload_session(session_id)
+            await self._upload_session(session_id, None)
         except Exception:
             failures = self._retries.get(session_id, (0, 0))[0] + 1
             delay = min(300, 2 ** min(failures - 1, 9))
@@ -249,14 +277,21 @@ class CoreIngestUploader:
         else:
             self._retries.pop(session_id, None)
 
-    def _session_work(self, session_id: str) -> tuple[str, tuple[str, int] | None, list[_Batch]]:
-        epoch = self._store.epoch()
+    def _session_work(self, session_id: str, epoch: str | None) -> tuple[str, tuple[str, int] | None, list[_Batch]]:
+        explicit_epoch = epoch is not None
+        if epoch is None:
+            epoch = self._store.epoch()
         deletion = self._store.core_upload_deletion(session_id)
-        batches = _build_batches(self._store, session_id, epoch) if deletion is None else []
-        return epoch, deletion, batches
+        if deletion is not None:
+            return epoch, None if explicit_epoch else deletion, []
+        if explicit_epoch:
+            finished_seq, partial_rows, _ = self._store.core_upload_position(session_id, epoch)
+            return epoch, None, _build_batches(self._store, session_id, epoch, cursor=(finished_seq, partial_rows))
+        return epoch, None, _build_batches(self._store, session_id, epoch)
 
-    async def _upload_session(self, session_id: str) -> None:
-        epoch, deletion, batches = await _run_in_thread(self._session_work, session_id)
+    async def _upload_session(self, session_id: str, epoch: str | None) -> None:
+        explicit_epoch = epoch is not None
+        epoch, deletion, batches = await _run_in_thread(self._session_work, session_id, epoch)
         if not batches and (deletion is None or not deletion[1]):
             return
         async with httpx.AsyncClient(
@@ -274,14 +309,21 @@ class CoreIngestUploader:
             for batch in batches:
                 if session_id in self._just_deleted:
                     return
+                if explicit_epoch and self._before_batch is not None:
+                    await self._before_batch()
                 response = await client.post(self._url, content=batch.body)
-                acked_seq = None
-                if response.is_client_error:
+                if response.is_client_error and not explicit_epoch:
                     _LOG.error("Core ingest rejected a batch for session %r", session_id[:8])
+                    acked_seq = None
                 else:
                     acked_seq = _read_ack(response)
+                # Core's acknowledgment covers a session across epochs. A
+                # backfill only advances the source cursor for the selected epoch.
                 await _run_in_thread(
                     self._store.save_core_upload_progress,
-                    session_id, epoch, batch.finished_seq, batch.partial_rows, acked_seq,
+                    session_id, epoch, batch.finished_seq, batch.partial_rows,
+                    None if explicit_epoch else acked_seq,
                 )
+                if explicit_epoch and self._on_batch_uploaded is not None:
+                    self._on_batch_uploaded(epoch, batch.finished_turns)
                 self._retries.pop(session_id, None)
