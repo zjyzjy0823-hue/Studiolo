@@ -47,6 +47,8 @@ class NodeConfig:
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hermes_media: HermesMediaConfig | None = None
     alist: PublishConfig | None = None
+    core_ingest_enabled: bool = False
+    core_ingest_interval_seconds: int = 30
 
     @property
     def ws_url(self) -> str:
@@ -230,6 +232,12 @@ def load_node_config(config_path: str | Path | None = None, environ: dict[str, s
         if value := env.get(f"STUDIOLO_HERMES_{suffix}"):
             hermes[key] = value
     providers["hermes"] = hermes
+    ingest_override = env.get("STUDIOLO_CORE_INGEST_ENABLED")
+    ingest_interval = int(env.get("STUDIOLO_CORE_INGEST_INTERVAL_SECONDS") or raw.get(
+        "coreIngestIntervalSeconds", NodeConfig.core_ingest_interval_seconds,
+    ))
+    if ingest_interval <= 0:
+        raise ValueError("Core ingest interval must be positive")
     return NodeConfig(
         core_url=core_url,
         node_token=token,
@@ -238,4 +246,9 @@ def load_node_config(config_path: str | Path | None = None, environ: dict[str, s
         providers=providers,
         hermes_media=load_hermes_media_config(raw.get("hermesMedia") or {}, env),
         alist=load_alist_config(raw.get("alist"), env),
+        core_ingest_enabled=(
+            bool(raw.get("coreIngestEnabled", NodeConfig.core_ingest_enabled))
+            if ingest_override is None else ingest_override.strip().lower() in {"1", "true"}
+        ),
+        core_ingest_interval_seconds=ingest_interval,
     )

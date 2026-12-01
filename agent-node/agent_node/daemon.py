@@ -34,6 +34,7 @@ from .adapters.registry import build_adapter_registry
 from .alist_publish import LinkPublisher, PublishResult
 from .audit import audit_event
 from .config import NodeConfig, PathOutsideAllowedRootsError, detect_lan_urls, ensure_allowed_path
+from .core_ingest import CoreIngestUploader
 from .crypto_chunks import generate_file_key
 from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, relay_hermes_attachment
 from .terminal_session import TerminalManager
@@ -446,6 +447,16 @@ class AgentNodeDaemon:
         self._session_event_log = (
             None if session_events_setting in {"0", "false", "off"} else SessionEventLog(EventStore())
         )
+        self._core_ingest_store: EventStore | None = None
+        self._core_ingest: CoreIngestUploader | None = None
+        if config.core_ingest_enabled:
+            # Use an independent connection so backlog reads avoid the chat writer's lock.
+            path = self._session_event_log.store.path if self._session_event_log is not None else None
+            self._core_ingest_store = EventStore(path)
+            self._core_ingest = CoreIngestUploader(
+                self._core_ingest_store, config.core_url, config.node_token,
+                interval=config.core_ingest_interval_seconds,
+            )
         self._register_external_event_handlers()
 
     def _session_busy(self, key: tuple[str, str]) -> bool:
@@ -852,7 +863,9 @@ class AgentNodeDaemon:
             events = (frame, compaction) if compaction is not None else (frame,)
             if self._session_event_log is not None:
                 for event in events:
-                    await asyncio.to_thread(self._session_event_log.record, event, prompt)
+                    ended = await asyncio.to_thread(self._session_event_log.record, event, prompt)
+                    if ended and self._core_ingest is not None:
+                        self._core_ingest.notify(event["sessionId"])
             if compaction is not None and not compaction["systemEvent"]["detail"].get("inferred"):
                 self._compaction_usage[compaction["provider"], compaction["sessionId"]].authoritative_compaction = compaction
             if not forward:
@@ -2245,6 +2258,8 @@ class AgentNodeDaemon:
                 if not sid:
                     raise ValueError("缺少会话 ID")
                 await adapter.delete_session(session_id=sid)
+                if self._core_ingest is not None:
+                    await self._core_ingest.queue_deletion(sid, provider)
                 for form_key in list(self._pending_form_events):
                     if form_key[:2] == (provider, sid):
                         self._pending_form_events.pop(form_key, None)
@@ -2679,6 +2694,8 @@ class AgentNodeDaemon:
 
         backoff = 1.0
         try:
+            if self._core_ingest is not None:
+                await self._core_ingest.start()
             while True:
                 try:
                     await self.run_once()
@@ -2687,6 +2704,10 @@ class AgentNodeDaemon:
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 2.0)
         finally:
+            if self._core_ingest is not None:
+                await self._core_ingest.stop()
+            if self._core_ingest_store is not None:
+                await asyncio.to_thread(self._core_ingest_store.close)
             await self.terminal_manager.close_all()
             await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
             await asyncio.gather(*self._external_event_tasks, return_exceptions=True)

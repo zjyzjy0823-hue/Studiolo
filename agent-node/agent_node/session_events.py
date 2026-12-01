@@ -88,6 +88,20 @@ CREATE TABLE IF NOT EXISTS session_event_heads (
 CREATE TABLE IF NOT EXISTS node_meta (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS core_upload_state (
+    session_id TEXT PRIMARY KEY,
+    epoch      TEXT NOT NULL,
+    acked_seq  INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS core_upload_progress (
+    session_id TEXT NOT NULL, epoch TEXT NOT NULL,
+    finished_seq INTEGER NOT NULL, partial_rows INTEGER NOT NULL,
+    PRIMARY KEY(session_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS core_upload_deletions (
+    session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, pending INTEGER NOT NULL
+);
 """
 _INSERT_EVENT = """
 INSERT INTO session_events (session_id, epoch, seq, turn_id, participant_id, type, payload, at)
@@ -294,6 +308,106 @@ class EventStore:
                     (session_id,),
                 ).fetchone()
         return row
+
+    def core_upload_sessions(self, epoch: str) -> list[str]:
+        with self._connection() as db:
+            return [row[0] for row in db.execute(
+                """SELECT session_id FROM core_upload_deletions WHERE pending = 1
+                   UNION ALL
+                   SELECT h.session_id FROM session_event_heads AS h WHERE h.epoch = ?
+                   AND NOT EXISTS (SELECT 1 FROM core_upload_deletions AS d WHERE d.session_id = h.session_id)""",
+                (epoch,),
+            )]
+
+    def core_upload_cursor(self, session_id: str, epoch: str) -> tuple[int, int]:
+        with self._connection() as db:
+            state = db.execute(
+                "SELECT epoch, acked_seq FROM core_upload_state WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if state is not None and state[0] != epoch:
+                db.execute(
+                    "UPDATE core_upload_state SET epoch = ?, updated_at = unixepoch() WHERE session_id = ?",
+                    (epoch, session_id),
+                )
+                # The persisted epoch survives process restarts. Explicit recovery
+                # can reset the source sequence while the Core waterline stays high.
+                db.execute("INSERT OR IGNORE INTO core_upload_progress VALUES (?, ?, 0, 0)", (session_id, epoch))
+            row = db.execute(
+                """SELECT finished_seq, partial_rows FROM core_upload_progress
+                   WHERE session_id = ? AND epoch = ?""",
+                (session_id, epoch),
+            ).fetchone()
+        return row or (state[1] if state is not None else 0, 0)
+
+    def save_core_upload_progress(
+        self, session_id: str, epoch: str, finished_seq: int, partial_rows: int, acked_seq: int | None,
+    ) -> None:
+        with self._connection() as db:
+            if acked_seq is not None:
+                self._save_core_upload_ack(db, session_id, epoch, acked_seq)
+            # A partial upload or rejected batch needs its own cursor. The Core
+            # acknowledgment cannot express either position within the event log.
+            db.execute(
+                """INSERT INTO core_upload_progress VALUES (?, ?, ?, ?)
+                   ON CONFLICT(session_id, epoch) DO UPDATE SET
+                   finished_seq = excluded.finished_seq, partial_rows = excluded.partial_rows
+                   WHERE (excluded.finished_seq, excluded.partial_rows) >
+                         (core_upload_progress.finished_seq, core_upload_progress.partial_rows)""",
+                (session_id, epoch, finished_seq, partial_rows),
+            )
+
+    @staticmethod
+    def _save_core_upload_ack(db: sqlite3.Connection, session_id: str, epoch: str, acked_seq: int) -> None:
+        db.execute(
+            """INSERT INTO core_upload_state VALUES (?, ?, ?, unixepoch())
+               ON CONFLICT(session_id) DO UPDATE SET epoch = excluded.epoch,
+               acked_seq = MAX(core_upload_state.acked_seq, excluded.acked_seq),
+               updated_at = excluded.updated_at""",
+            (session_id, epoch, acked_seq),
+        )
+
+    def core_upload_turn_prefix(
+        self, session_id: str, epoch: str, through_seq: int, turn_ids: list[str],
+    ) -> list[SessionEvent]:
+        if not through_seq or not turn_ids:
+            return []
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT seq, turn_id, participant_id, type, payload, at FROM session_events
+                   WHERE session_id = ? AND epoch = ? AND seq <= ?
+                   AND turn_id IN (SELECT value FROM json_each(?)) ORDER BY seq""",
+                (session_id, epoch, through_seq, json.dumps(turn_ids)),
+            ).fetchall()
+        return [
+            SessionEvent(sessionId=session_id, epoch=epoch, seq=seq, turnId=turn_id, participantId=participant,
+                         type=kind, payload=json.loads(payload), at=at)
+            for seq, turn_id, participant, kind, payload, at in rows
+        ]
+
+    def core_upload_metadata(self, session_id: str, epoch: str) -> dict[str, str]:
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT json_extract(payload, '$.title'), json_extract(payload, '$.cwd')
+                   FROM session_events WHERE session_id = ? AND type = 'session.created'
+                   ORDER BY (epoch = ?) DESC, at DESC, seq DESC LIMIT 1""",
+                (session_id, epoch),
+            ).fetchone()
+        return {key: value for key, value in zip(("title", "cwd"), row or ()) if isinstance(value, str)}
+
+    def queue_core_upload_deletion(self, session_id: str, provider: str) -> None:
+        with self._connection() as db:
+            db.execute("INSERT OR IGNORE INTO core_upload_deletions VALUES (?, ?, 1)", (session_id, provider))
+
+    def core_upload_deletion(self, session_id: str) -> tuple[str, int] | None:
+        with self._connection() as db:
+            return db.execute(
+                "SELECT provider, pending FROM core_upload_deletions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+
+    def finish_core_upload_deletion(self, session_id: str, epoch: str, acked_seq: int) -> None:
+        with self._connection() as db:
+            db.execute("UPDATE core_upload_deletions SET pending = 0 WHERE session_id = ?", (session_id,))
+            self._save_core_upload_ack(db, session_id, epoch, acked_seq)
 
     def snapshot(self, session_id: str, epoch: str) -> "Snapshot":
         # A single SQLite read fixes the snapshot boundary even while frames are being appended.
@@ -768,14 +882,15 @@ class SessionEventLog:
     def record(
         self, frame: dict[str, Any], prompt: PromptEvents | None = None,
         *, updates: list[SessionEventUpdate] | None = None,
-    ) -> None:
+    ) -> bool:
+        """Persist a normalized frame and report whether it ended a turn."""
         kind, sid, provider = (frame.get(key) for key in ("type", "sessionId", "provider"))
         if not isinstance(sid, str) or not sid or not isinstance(provider, str) or not provider:
-            return
+            return False
 
         if updates is not None:
             self.store.append_updates(session_id=sid, epoch=self.epoch, participant_id=provider, updates=updates)
-            return
+            return any(update.type == "turn.ended" for update in updates)
 
         at = time.time_ns() // 1_000_000
         run_id = frame.get("runId")
@@ -797,14 +912,14 @@ class SessionEventLog:
             if (not isinstance(message_id, str) or not message_id or not isinstance(system_event, dict)
                     or system_event.get("kind") != "compacted" or not isinstance(system_event.get("detail"), dict)
                     or type(system_event.get("at")) is not int):
-                return
+                return False
             turn_id = run_id or frame.get("turnId")
             events.append(("context.compacted", {"messageId": message_id, "systemEvent": system_event}))
         elif kind == "Failed" and not (run_id or frame.get("turnId") or prompt):
             turn_id = None
             events.append(("notice", {"level": "error", "text": frame.get("message") or "", "source": provider}))
         elif not turn_id:
-            return
+            return False
         elif kind == "Accepted":
             source = frame.get("source")
             if source not in ("prompt", "continuation", "background"):
@@ -863,3 +978,4 @@ class SessionEventLog:
         if events:
             self.store.append_frame(session_id=sid, epoch=self.epoch, turn_id=turn_id,
                                     participant_id=provider, at=at, events=events)
+        return any(kind == "turn.ended" for kind, _ in events)
