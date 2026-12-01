@@ -49,6 +49,7 @@ class NodeConfig:
     alist: PublishConfig | None = None
     core_ingest_enabled: bool = False
     core_ingest_interval_seconds: int = 30
+    orch_dispatch_enabled: bool = False
 
     @property
     def ws_url(self) -> str:
@@ -233,6 +234,7 @@ def load_node_config(config_path: str | Path | None = None, environ: dict[str, s
             hermes[key] = value
     providers["hermes"] = hermes
     ingest_override = env.get("STUDIOLO_CORE_INGEST_ENABLED")
+    orch_override = env.get("STUDIOLO_ORCH_DISPATCH")
     ingest_interval = int(env.get("STUDIOLO_CORE_INGEST_INTERVAL_SECONDS") or raw.get(
         "coreIngestIntervalSeconds", NodeConfig.core_ingest_interval_seconds,
     ))
@@ -251,4 +253,8 @@ def load_node_config(config_path: str | Path | None = None, environ: dict[str, s
             if ingest_override is None else ingest_override.strip().lower() in {"1", "true"}
         ),
         core_ingest_interval_seconds=ingest_interval,
+        orch_dispatch_enabled=(
+            raw.get("orchDispatchEnabled", NodeConfig.orch_dispatch_enabled) is True
+            if orch_override is None else orch_override.strip().lower() in {"1", "true"}
+        ),
     )

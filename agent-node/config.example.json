@@ -1,6 +1,7 @@
 {
   "coreUrl": "https://core.your-domain.example",
   "nodeTokenEnv": "STUDIOLO_NODE_TOKEN",
+  "orchDispatchEnabled": false,
   "allowedRoots": [
     "/srv/projects",
     "D:\\xiangmu"

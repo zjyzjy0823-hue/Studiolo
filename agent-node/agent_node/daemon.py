@@ -37,6 +37,7 @@ from .config import NodeConfig, PathOutsideAllowedRootsError, detect_lan_urls, e
 from .core_ingest import CoreIngestUploader
 from .crypto_chunks import generate_file_key
 from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, relay_hermes_attachment
+from .orch import OrchDispatcher, StartPrompt
 from .terminal_session import TerminalManager
 from .port_preview import PortPreviewManager
 from .session_events import (
@@ -447,6 +448,10 @@ class AgentNodeDaemon:
         self._session_event_log = (
             None if session_events_setting in {"0", "false", "off"} else SessionEventLog(EventStore())
         )
+        self._orch_dispatcher = OrchDispatcher(
+            config=config, send_prompt=self.send_orch_prompt, session_busy=self._session_busy,
+            core_url=config.core_url, node_token=config.node_token,
+        )
         self._core_ingest_store: EventStore | None = None
         self._core_ingest: CoreIngestUploader | None = None
         if config.core_ingest_enabled:
@@ -461,6 +466,41 @@ class AgentNodeDaemon:
 
     def _session_busy(self, key: tuple[str, str]) -> bool:
         return key in self._active_runs or key in self._compacting_sessions
+
+    async def send_orch_prompt(
+        self, provider: str, session_id: str | None, prompt: str, cwd: str | None,
+    ) -> tuple[str, StartPrompt]:
+        """Prepare a session and defer prompt.send until Core has its reply."""
+        if cwd is not None:
+            cwd = str(ensure_allowed_path(cwd, self.config.allowed_roots))
+        meta = None
+        if not session_id:
+            adapter = self.adapters[provider]
+            meta = await adapter.open_session(cwd=cwd or str(self.config.allowed_roots[0]))
+            session_id = meta["sessionId"]
+            if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 255:
+                raise ValueError("Invalid session ID returned by provider")
+            meta = await asyncio.to_thread(self._remember_session_checkout, provider, meta, new=True)
+        elif provider not in self.adapters:
+            raise ValueError("Provider not enabled")
+
+        async def start(ws: Any, dispatch_id: str) -> None:
+            scope = {"provider": provider, "sessionId": session_id, "requestId": dispatch_id}
+            try:
+                if meta is not None:
+                    await self._send_ws(ws, {"type": "SessionOpened", **meta, **scope})
+                await self.handle_command(ws, {
+                    "type": "prompt.send", **scope, "text": prompt,
+                    **({"cwd": cwd} if cwd is not None else {}),
+                }, _orch_prompt=True)
+            except Exception:
+                with suppress(OSError, websockets.ConnectionClosed):
+                    await self._send_ws(ws, {
+                        "type": "Failed", **scope, "runId": dispatch_id,
+                        "code": "node_execution_error", "message": "Could not run orchestration prompt",
+                    })
+
+        return session_id, start
 
     async def _session_stream_head(self, session_id: str) -> tuple[str, int] | None:
         if self._session_event_log is None:
@@ -866,6 +906,10 @@ class AgentNodeDaemon:
                     ended = await asyncio.to_thread(self._session_event_log.record, event, prompt)
                     if ended and self._core_ingest is not None:
                         self._core_ingest.notify(event["sessionId"])
+                    if ended and self.config.orch_dispatch_enabled:
+                        self._orch_dispatcher.turn_ended(event, prompt, self._session_event_log.store.path)
+            elif self.config.orch_dispatch_enabled:
+                self._orch_dispatcher.observe_unrecorded(frame)
             if compaction is not None and not compaction["systemEvent"]["detail"].get("inferred"):
                 self._compaction_usage[compaction["provider"], compaction["sessionId"]].authoritative_compaction = compaction
             if not forward:
@@ -1311,7 +1355,9 @@ class AgentNodeDaemon:
             return {"ok": False, "code": exc.code, "error": str(exc)}
         return {**result, "provider": "hermes"}
 
-    async def handle_command(self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None) -> None:
+    async def handle_command(
+        self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None, _orch_prompt: bool = False,
+    ) -> None:
         if ws is not None:
             self._ws = ws
         cmd = str(frame.get("type") or "")
@@ -1339,7 +1385,16 @@ class AgentNodeDaemon:
             await send_back({"type": "SessionReplayResult", "_rpcId": rpc_id, "result": result})
             return
 
-        if cmd in ("session.processes", "session.subagents"):
+        elif cmd == "orch.dispatch":
+            result = await self._orch_dispatcher.handle(frame)
+            await send_back({
+                "type": "OrchDispatchResult", "requestId": req_id, "_rpcId": frame.get("_rpcId"), **result,
+            })
+            if result["ok"] and (start := self._orch_dispatcher.take_prompt(frame["dispatchId"])) is not None:
+                await start(ws, frame["dispatchId"])
+            return
+
+        elif cmd in ("session.processes", "session.subagents"):
             rpc_id = frame.get("_rpcId")
             if not isinstance(rpc_id, str) or not rpc_id:
                 return
@@ -2313,7 +2368,7 @@ class AgentNodeDaemon:
                 )
             elif cmd in ("prompt.send", "handoff.send"):
                 sid = str(frame.get("sessionId") or "")
-                command_id = str(frame.get("commandId") or req_id or "")
+                command_id = "" if _orch_prompt else str(frame.get("commandId") or req_id or "")
                 if len(command_id) > 128:
                     raise ValueError("命令 ID 过长")
                 options = await self._resolve_run_permissions(provider, sid, adapter, frame.get("options") or {})
@@ -2337,7 +2392,7 @@ class AgentNodeDaemon:
                 session_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))
                 run_key = (provider, sid)
                 # 压缩期间不丢用户消息：等压缩结束（最多 10 分钟）再发。
-                if run_key in self._compacting_sessions:
+                if not _orch_prompt and run_key in self._compacting_sessions:
                     waiter = self._compaction_done.get(run_key)
                     if waiter is not None:
                         _LOG.info("prompt.send waits for compaction: %s", run_key)
@@ -2348,7 +2403,7 @@ class AgentNodeDaemon:
                     if run_key in self._compacting_sessions:
                         raise ValueError("会话上下文压缩耗时过长，请稍后重试")
                 busy = self._session_busy(run_key)
-                steer_fn = getattr(adapter, "steer", None) if cmd == "prompt.send" else None
+                steer_fn = getattr(adapter, "steer", None) if cmd == "prompt.send" and not _orch_prompt else None
                 if busy and steer_fn is None:
                     raise ValueError("当前会话已有任务运行中")
                 # Reserve the idle session before the SQLite claim yields to other commands.
@@ -2427,6 +2482,8 @@ class AgentNodeDaemon:
                     if cmd == "handoff.send" and evt.get("type") == "Accepted":
                         evt = {**evt, "handoffSummary": str(frame.get("summary") or frame.get("text") or ""),
                                "handoffSource": str(frame.get("sourceSessionKey") or "")[:512]}
+                    if _orch_prompt:
+                        evt = {**evt, "requestId": eff_req_id}
                     if evt.get("runId"):
                         turn_state["runId"] = str(evt["runId"])
                         stream.run_id = turn_state["runId"]
@@ -2499,7 +2556,7 @@ class AgentNodeDaemon:
                 except Exception as err:
                     # 运行中收到“新提示”：上游会以「当前会话已有任务运行中」拒绝。
                     # 这里降级为插话，保证用户点发送的每一条消息都能送达（老客户端也能用）。
-                    if cmd == "prompt.send" and "当前会话已有任务运行中" in str(err):
+                    if cmd == "prompt.send" and not _orch_prompt and "当前会话已有任务运行中" in str(err):
                         steered = False
                         steer_text = merge_prompt_with_attachments(text, atts)
                         for name in ("steer", "steer_external"):
@@ -2521,7 +2578,8 @@ class AgentNodeDaemon:
                             return
                     if command_id and not turn_state["runId"]:
                         await asyncio.to_thread(self._release_prompt_command, command_id)
-                    _LOG.exception("prompt failed (provider=%s)", provider)
+                    if not _orch_prompt:
+                        _LOG.exception("prompt failed (provider=%s)", provider)
                     await wrapped_emit({
                         "type": "Failed", "sessionId": sid, "requestId": eff_req_id,
                         "runId": turn_state["runId"] or eff_req_id,
@@ -2530,7 +2588,7 @@ class AgentNodeDaemon:
                             else "path_forbidden" if isinstance(err, PathOutsideAllowedRootsError)
                             else "node_execution_error"
                         ),
-                        "message": str(err) or type(err).__name__,
+                        "message": "Could not run orchestration prompt" if _orch_prompt else str(err) or type(err).__name__,
                     })
                 finally:
                     # 释放本次本地回合的并发守卫（非运行态查询）。
@@ -2588,6 +2646,8 @@ class AgentNodeDaemon:
                             pending.set_result("deny")
                 await send_back({**reply, "status": "accepted"})
         except ResumeTimeoutError as err:
+            if _orch_prompt:
+                raise
             await send_back(
                 {
                     "type": "Failed",
@@ -2599,6 +2659,8 @@ class AgentNodeDaemon:
                 }
             )
         except PathOutsideAllowedRootsError as err:
+            if _orch_prompt:
+                raise
             await send_back(
                 {
                     "type": "Failed",
@@ -2610,6 +2672,8 @@ class AgentNodeDaemon:
                 }
             )
         except Exception as err:
+            if _orch_prompt:
+                raise
             # 空的 str(err) 会让 app 只显示一个没有原因的 node_execution_error，
             # 所以把完整堆栈写进节点日志，排查时不用再猜。
             # 「会话正被别处运行」是可预期状态，不该刷堆栈。
@@ -2711,6 +2775,7 @@ class AgentNodeDaemon:
             await self.terminal_manager.close_all()
             await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
             await asyncio.gather(*self._external_event_tasks, return_exceptions=True)
+            await self._orch_dispatcher.finish_reports()
             if self._session_event_log is not None:
                 await asyncio.to_thread(self._session_event_log.store.close)
             if direct_server is not None:
