@@ -5,6 +5,7 @@ export const navigation = [
     { page: 'Websites', label: '网站', icon: 'globe' },
     { page: 'Data', label: '数据', icon: 'data' },
     { page: 'Devices', label: '设备', icon: 'device' },
+    { page: 'Orch', label: '编排', icon: 'branch' },
   ] },
   { section: '协同', items: [
     { page: 'Space', label: '共享空间', icon: 'shield' },
