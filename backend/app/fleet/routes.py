@@ -26,10 +26,11 @@ from sqlalchemy.orm import Session
 from .. import runtime_mode
 from ..database import get_db
 from ..models import AgentNode, User, utcnow
-from ..security import authenticate_node_token, authenticate_user_jwt, bearer, current_user
+from ..security import authenticate_node_token, authenticate_user_jwt, bearer, current_user, node_from_token
 from ..utils.time import iso_utc
 from ..workspaces import get_personal_workspace
 from . import blobs, media, usage
+from .chat_ingest import ChatBatchInput, ChatBatchOut, ingest_batch
 from .hub import ALLOWED_NODE_EVENTS, SESSION_EVENTS_V1, ConnectedNode, fleet_hub, supports_session_events
 from .media_policy import (
     EXPLICIT_MEDIA_TYPES, FORCE_ATTACHMENT_MIMES, MAX_PREVIEW_BYTES, SANDBOX_CSP, SANDBOX_CSP_MIMES,
@@ -111,6 +112,17 @@ def _fleet_actor(
         raise HTTPException(401, "Invalid or expired token")
     workspace = get_personal_workspace(db, user)
     return ("user", str(user.id), user.id, workspace.id)
+
+
+@router.post("/ingest/batch", response_model=ChatBatchOut, dependencies=[Depends(runtime_mode.require_core_mode)])
+def ingest_chat_batch(
+    payload: ChatBatchInput,
+    node: AgentNode = Depends(node_from_token),
+    db: Session = Depends(get_db),
+) -> ChatBatchOut:
+    result = ingest_batch(db, node, payload)
+    db.commit()
+    return result
 
 
 CLIENT_DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024

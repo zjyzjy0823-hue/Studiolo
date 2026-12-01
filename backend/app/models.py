@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, Numeric, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, Numeric, false, text
 from decimal import Decimal
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -570,6 +570,130 @@ class AgentNode(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     user: Mapped[User] = relationship(back_populates="agent_nodes")
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    node_id: Mapped[str] = mapped_column(String(36))
+    provider: Mapped[str] = mapped_column(String(20))
+    external_session_id: Mapped[str] = mapped_column(String(255))
+    title: Mapped[str | None] = mapped_column(String(200))
+    cwd: Mapped[str | None] = mapped_column(String(1024))
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    head_epoch: Mapped[str] = mapped_column(String(64))
+    head_node_seq: Mapped[int] = mapped_column(BigInteger)
+    last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "node_id", "provider", "external_session_id", name="uq_chat_sessions_node_session"),
+        Index("ix_chat_sessions_workspace_last_turn", workspace_id, last_turn_at.desc()),
+    )
+
+
+class ChatSessionTombstone(Base):
+    __tablename__ = "chat_session_tombstones"
+
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(20), primary_key=True)
+    external_session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    deleted_by: Mapped[str] = mapped_column(String(36))
+
+
+class ChatTurn(Base):
+    __tablename__ = "chat_turns"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "session_id", "turn_id", name="uq_chat_turns_session_turn"),
+        Index("ix_chat_turns_session_started", "session_id", "started_at"),
+        Index("ix_chat_turns_workspace_dispatch", "workspace_id", "dispatch_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36))
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    turn_id: Mapped[str] = mapped_column(String(64))
+    dispatch_id: Mapped[str | None] = mapped_column(String(36))
+    participant_id: Mapped[str | None] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    usage_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    node_epoch: Mapped[str] = mapped_column(String(64))
+    node_seq: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "session_id", "message_key", name="uq_chat_messages_session_message"),
+        Index("ix_chat_messages_session_node_seq", "session_id", "node_seq"),
+        Index("ix_chat_messages_workspace_created", "workspace_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36))
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    turn_id: Mapped[str | None] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(16))
+    message_key: Mapped[str] = mapped_column(String(128))
+    text: Mapped[str] = mapped_column(Text, default="", server_default="")
+    thought: Mapped[str] = mapped_column(Text, default="", server_default="")
+    attachments_json: Mapped[list | dict | None] = mapped_column(JSON(none_as_null=True))
+    system_events_json: Mapped[list | dict | None] = mapped_column(JSON(none_as_null=True))
+    is_partial: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    node_epoch: Mapped[str] = mapped_column(String(64))
+    node_seq: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ChatToolCall(Base):
+    __tablename__ = "chat_tool_calls"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "session_id", "turn_id", "call_id", name="uq_chat_tool_calls_session_call"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36))
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    turn_id: Mapped[str] = mapped_column(String(64))
+    call_id: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(20))
+    input_json: Mapped[Any | None] = mapped_column(JSON(none_as_null=True))
+    output_preview: Mapped[str | None] = mapped_column(Text)
+    output_blob_id: Mapped[str | None] = mapped_column(String(36))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    meta_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    node_epoch: Mapped[str] = mapped_column(String(64))
+    node_seq: Mapped[int] = mapped_column(BigInteger)
+
+
+class ChatCheckpoint(Base):
+    __tablename__ = "chat_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "session_id", "checkpoint_id", name="uq_chat_checkpoints_session_checkpoint"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36))
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    turn_id: Mapped[str] = mapped_column(String(64))
+    checkpoint_id: Mapped[str] = mapped_column(String(64))
+    cwd: Mapped[str] = mapped_column(String(1024))
+    before_tree: Mapped[str | None] = mapped_column(String(64))
+    after_tree: Mapped[str | None] = mapped_column(String(64))
+    summary_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    reverted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class EncryptedBlob(Base):
