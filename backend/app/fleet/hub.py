@@ -1,4 +1,4 @@
-"""纯内存 Multi-Device Fleet Relay Hub（零聊天正文持久化，只存连接路由与有界幂等键）。"""
+"""实时中继在内存中维护连接路由与有界幂等键，不落聊天正文。已完成回合由节点经 `/ingest/batch` 写入 `chat_*` 表。"""
 
 import asyncio
 from collections import OrderedDict

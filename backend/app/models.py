@@ -548,7 +548,7 @@ class LocalMutation(Base):
 
 
 class AgentNode(Base):
-    """跨设备 Agent 控制节点注册元数据（严禁持久化任何聊天正文或模型订阅密钥）。"""
+    """节点注册元数据表不含聊天正文或模型订阅密钥。正文由 `chat_*` 表承载，按 `workspace_id` 行级隔离。"""
     __tablename__ = "agent_nodes"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
