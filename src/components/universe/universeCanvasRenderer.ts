@@ -814,7 +814,12 @@ export function renderUniverseFrame(
         const mActive = star.online && mWork && !moon.returning
         const mProvider = moon.provider || planet.provider
         const mAccent = PROVIDER_COLORS[mProvider]?.hex || palette.moonBlue
-        const mIconColor = mWork ? mAccent : palette.textMuted
+        const mIconColor = {
+          running: mAccent,
+          idle: palette.textMuted,
+          done: palette.ok,
+          failed: palette.danger,
+        }[moon.status]
         const mRad = (mWork ? 3.55 : 3.05) * (mSel ? 1.12 : 1) * moon.hoverScale
         const retAlpha = moon.returning ? 1 - moon.retT * 0.45 : 1
 

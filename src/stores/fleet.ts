@@ -6137,6 +6137,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     soundEnabled,
     notificationsEnabled,
     notificationSessionKey,
+    openNotifiedSession,
     unreadNotifyTitle,
     tokenUsageBySession,
     recordedTokenUsage: recordedUsage.entries,

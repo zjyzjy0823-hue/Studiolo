@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { ApiError } from '../api/client'
+import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
 import { desktopPlatform } from '../desktop/platform'
-import { useFleetStore } from '../stores/fleet'
+import { decideGate, getRun, listRuns, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
+import { sessionKey, useFleetStore } from '../stores/fleet'
+import type { AdapterProvider } from '../types/fleet'
 import {
   PROVIDER_COLORS,
   buildLiveFleetUniverse,
@@ -10,11 +14,14 @@ import {
   getMoonPosition,
   getPlanetPosition,
   parabolaPoint,
+  projectOrchRun,
+  projectRunPlanets,
   shortestAngleDelta,
   syncEqualSpacing,
   syncOrbitRanks,
   type ClientBeacon,
   type CoreHub,
+  type OrchRunProjection,
   type TracerBullet,
   type TracerBulletRelay,
   type UniversePlanet,
@@ -56,6 +63,25 @@ const msgInputEl = ref<HTMLInputElement | null>(null)
 
 const stars = ref<UniverseStar[]>([])
 const planets = ref<UniversePlanet[]>([])
+const orchRuns = shallowRef<OrchRunProjection[]>([])
+const runDetails = new Map<string, OrchRunDetail>()
+const runDetailReads = new Map<string, { signal: AbortSignal; promise: Promise<OrchRunDetail> }>()
+const loadingRunDetails = new Map<string, AbortController>()
+const failedRunDetails = reactive(new Set<string>())
+const decidingGates = reactive(new Set<string>())
+const submittedGates = reactive(new Set<string>())
+const openingSession = ref(false)
+const runIcons = new Map<string, HTMLElement>()
+let runPoll: number | undefined
+let runRead: AbortController | undefined
+let releaseSessionOpen: (() => void) | undefined
+let mounted = false
+
+const orchStatusLabels: Record<string, string> = {
+  queued: '排队中', running: '运行中', succeeded: '成功', failed: '失败', canceled: '已取消',
+  pending: '待处理', ready: '就绪', dispatched: '运行中', skipped: '已跳过',
+}
+
 const client = ref<ClientBeacon>({
   id: 'client-beacon', name: 'Client', x: -405, y: 140, r: 14.5,
   pulse: 0, recoilX: 0, recoilY: 0, muzzleFlash: 0, hoverScale: 1,
@@ -156,14 +182,19 @@ function focusCamera(mode: 'overview' | string, immediate = false) {
   }
 }
 
-function loadUniverseData(immediateCam = false) {
-  const data = buildLiveFleetUniverse(
+function buildUniverseData() {
+  return buildLiveFleetUniverse(
     fleet.nodes,
     fleet.sessionsByKey,
     fleet.messagesBySession,
     fleet.runningBySession,
     fleet.pendingApprovalsList,
+    orchRuns.value,
   )
+}
+
+function loadUniverseData(immediateCam = false) {
+  const data = buildUniverseData()
   const keepPlanetOpen = popoverOpen.value && selectedType.value === 'planet'
     && data.stars.length === stars.value.length
     && data.planets.some(planet => planet.id === selectedId.value)
@@ -184,6 +215,157 @@ function loadUniverseData(immediateCam = false) {
   bumpUi()
 }
 
+function updateRunPlanets() {
+  const previous = new Map(planets.value.filter(planet => planet.kind === 'run').map(planet => [planet.id, planet]))
+  const newPlanets: UniversePlanet[] = []
+  const newMoons: UniversePlanet['moons'] = []
+  const nextRuns = projectRunPlanets(stars.value, orchRuns.value).map(next => {
+    const current = previous.get(next.id)
+    if (!current || current.starId !== next.starId || current.provider !== next.provider) {
+      newPlanets.push(next)
+      newMoons.push(...next.moons)
+      return next
+    }
+
+    const moons = new Map(current.moons.map(moon => [moon.id, moon]))
+    current.moons = next.moons.map(moon => {
+      const existing = moons.get(moon.id)
+      if (existing) return Object.assign(existing, { role: moon.role, status: moon.status, targetR: moon.targetR })
+      newMoons.push(moon)
+      return moon
+    })
+    return Object.assign(current, { name: next.name, title: next.title, status: next.status, gate: next.gate, gates: next.gates })
+  })
+  planets.value = planets.value.filter(planet => planet.kind !== 'run').concat(nextRuns)
+  const runId = selectedType.value === 'moon' ? selectedParentId.value : selectedId.value
+  if (runId && previous.has(runId)) {
+    const run = nextRuns.find(planet => planet.id === runId)
+    if (!run) {
+      closePopover()
+      selectedType.value = 'star'
+      selectedId.value = previous.get(runId)?.starId ?? ''
+      selectedParentId.value = null
+    } else if (selectedType.value === 'moon' && !run.moons.some(moon => moon.id === selectedId.value)) {
+      selectedType.value = 'planet'
+      selectedId.value = run.id
+      selectedParentId.value = null
+    }
+  }
+  syncEqualSpacing(stars.value, planets.value)
+  for (const planet of newPlanets) planet.angle = planet.targetAngle
+  for (const moon of newMoons) moon.angle = moon.targetAngle
+  bumpUi()
+}
+
+function applyRunSnapshots(runs: OrchRun[], fresh: Map<string, OrchRunDetail>) {
+  orchRuns.value = runs.map(run => {
+    const detail = fresh.get(run.id) ?? runDetails.get(run.id)
+    if (!detail) return projectOrchRun(run)
+    runDetails.set(run.id, detail)
+    const projection = projectOrchRun(detail.run, detail)
+    if (fresh.has(run.id) || detail.run.status === run.status
+      || Date.parse(detail.run.updatedAt) > Date.parse(run.updatedAt)) return projection
+    // A list row can observe completion before we receive a terminal detail. Keep the known node.
+    return { ...projectOrchRun(run), nodeId: projection.nodeId }
+  })
+  const listedIds = new Set(runs.map(run => run.id))
+  for (const id of runDetails.keys()) if (!listedIds.has(id)) runDetails.delete(id)
+  const pendingIds = new Set(orchRuns.value.flatMap(run => run.pendingGates?.map(gate => gate.id) ?? []))
+  for (const id of submittedGates) if (!pendingIds.has(id)) submittedGates.delete(id)
+  updateRunPlanets()
+}
+
+function readRunDetail(id: string, signal: AbortSignal) {
+  const existing = runDetailReads.get(id)
+  if (existing && !existing.signal.aborted) return existing
+  const read = { signal, promise: getRun(id, signal) }
+  runDetailReads.set(id, read)
+  return read
+}
+
+async function loadRunDetail(run: OrchRunProjection) {
+  const { id, status } = run
+  const route = fleet.coreWorkspaceRoute
+  if (!route || runDetails.get(id)?.run.status === status || loadingRunDetails.has(id)) return
+
+  const request = new AbortController()
+  loadingRunDetails.set(id, request)
+  failedRunDetails.delete(id)
+  const read = readRunDetail(id, request.signal)
+  const isCurrent = () => !request.signal.aborted && fleet.coreWorkspaceRoute === route
+  try {
+    const detail = await read.promise
+    if (!isCurrent() || !orchRuns.value.some(item => item.id === id)) return
+    runDetails.set(id, detail)
+    const projection = projectOrchRun(detail.run, detail)
+    orchRuns.value = orchRuns.value.map(item => item.id === id ? projection : item)
+    updateRunPlanets()
+  } catch {
+    if (isCurrent()) failedRunDetails.add(id)
+  } finally {
+    if (loadingRunDetails.get(id) === request) loadingRunDetails.delete(id)
+    if (read.signal === request.signal && runDetailReads.get(id) === read) runDetailReads.delete(id)
+  }
+}
+
+function stopLoadingRunDetails() {
+  for (const request of loadingRunDetails.values()) request.abort()
+  loadingRunDetails.clear()
+  failedRunDetails.clear()
+}
+
+async function refreshRuns(priorityId?: string) {
+  const route = fleet.coreWorkspaceRoute
+  if (!route || document.hidden || runPoll === undefined) return
+  if (runRead) {
+    if (priorityId === undefined) return
+    runRead.abort()
+  }
+
+  const request = new AbortController()
+  runRead = request
+  const isCurrent = () => !request.signal.aborted && fleet.coreWorkspaceRoute === route
+  try {
+    const runs = await listRuns(50, request.signal)
+    if (!isCurrent()) return
+
+    const running = runs.filter(run => run.status === 'running')
+    const selected = priorityId ?? activeRun.value?.id
+    const first = running.findIndex(run => run.id === selected)
+    if (first > 0) running.unshift(...running.splice(first, 1))
+    const fresh = new Map<string, OrchRunDetail>()
+    if (priorityId && first < 0) applyRunSnapshots(runs, fresh)
+    await Promise.allSettled(running.slice(0, 10).map(async run => {
+      const detail = await readRunDetail(run.id, request.signal).promise
+      if (!isCurrent()) return
+      fresh.set(run.id, detail)
+      if (run.id === priorityId) applyRunSnapshots(runs, fresh)
+    }))
+    if (isCurrent()) applyRunSnapshots(runs, fresh)
+  } catch {
+    // Retain the last server snapshot while Core is unavailable. The next poll retries.
+  } finally {
+    for (const [id, read] of runDetailReads) {
+      if (read.signal === request.signal) runDetailReads.delete(id)
+    }
+    if (runRead === request) runRead = undefined
+  }
+}
+
+function stopRunPolling() {
+  window.clearInterval(runPoll)
+  runPoll = undefined
+  runRead?.abort()
+  runRead = undefined
+}
+
+function syncRunPolling() {
+  stopRunPolling()
+  if (document.hidden || !fleet.coreWorkspaceRoute) return
+  runPoll = window.setInterval(() => { void refreshRuns() }, 5000)
+  void refreshRuns()
+}
+
 watch(() => props.reducedMotion, value => {
   motionPaused.value = Boolean(value)
 })
@@ -195,6 +377,7 @@ watch(
 
 watch(() => ({ ...fleet.runningBySession }), (running, previous) => {
   for (const planet of planets.value) {
+    if (planet.kind === 'run') continue
     const key = planet.realSessionKey
     if (planet.gate?.state === 'open' || Boolean(running[key]) === Boolean(previous[key])) continue
     planet.status = running[key] ? 'running' : 'idle'
@@ -207,6 +390,36 @@ const activePlanet = computed<UniversePlanet | undefined>(() => {
   if (selectedType.value === 'moon') return planets.value.find(p => p.id === selectedParentId.value)
   return planets.value.find(p => p.starId === selectedId.value) ?? planets.value[0]
 })
+
+const activeRun = computed(() => {
+  if (activePlanet.value?.kind !== 'run') return undefined
+  return orchRuns.value.find(run => `run:${run.id}` === activePlanet.value?.id)
+})
+
+const popoverRun = computed(() => popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon')
+  ? activeRun.value : undefined)
+const activeRunHasDetails = computed(() => {
+  const run = activeRun.value
+  return Boolean(run && runDetails.get(run.id)?.run.status === run.status)
+})
+
+watch([() => popoverRun.value?.id, () => popoverRun.value?.status], () => {
+  if (popoverRun.value) void loadRunDetail(popoverRun.value)
+})
+
+const activeRunAttempts = computed(() => activeRun.value?.tasks.reduce((sum, task) => sum + task.attempts, 0) ?? 0)
+const activeRunRows = computed(() => {
+  const run = activeRun.value
+  if (!run) return []
+  const gates = new Map(run.pendingGates?.map(gate => [gate.id, gate]))
+  const tasks = run.tasks.map(task => {
+    const gate = task.gateId ? gates.get(task.gateId) : undefined
+    if (gate) gates.delete(gate.id)
+    return { key: `task:${task.key}`, title: task.key, task, gate }
+  })
+  return [...tasks, ...Array.from(gates.values(), gate => ({ key: `gate:${gate.id}`, title: gate.summary, task: undefined, gate }))]
+})
+const runPlanets = computed(() => planets.value.filter(planet => planet.kind === 'run'))
 
 const activeStar = computed<UniverseStar | undefined>(() => {
   void uiTick.value
@@ -246,6 +459,29 @@ const latestMessages = computed(() => {
 
 function worldToScreen(wx: number, wy: number) {
   return { x: (wx - cam.x) * cam.zoom + viewW / 2, y: (wy - cam.y) * cam.zoom + viewH / 2 }
+}
+
+function setRunIcon(id: string, el: unknown) {
+  if (el instanceof HTMLElement) runIcons.set(id, el)
+  else runIcons.delete(id)
+}
+
+// Place the Opus glyph over the avatar so the existing Canvas orbit and gate effects can stay in use.
+function updateRunIcons() {
+  for (const planet of runPlanets.value) {
+    const icon = runIcons.get(planet.id)
+    const star = stars.value.find(item => item.id === planet.starId)
+    if (!icon || !star) continue
+    const pos = getPlanetPosition(stars.value, planet)
+    const { x, y } = worldToScreen(pos.x, pos.y)
+    const idle = !star.online || planet.status === 'idle'
+    const scale = cam.zoom * planet.hoverScale * (1 + Math.sin(planet.hitPop * Math.PI) * 0.22) * (idle ? 0.93 : 1)
+    icon.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%) scale(${scale})`
+    icon.style.color = planet.status === 'gate' ? palette.warn
+      : planet.status === 'running' ? PROVIDER_COLORS[planet.provider].hex : palette.textMuted
+    icon.style.setProperty('--run-icon-opacity', star.online ? (idle ? '0.65' : '1') : '0.55')
+    icon.hidden = false
+  }
 }
 
 function screenToWorld(sx: number, sy: number) {
@@ -540,30 +776,80 @@ function recallMoon(planet: UniversePlanet, moonId: string) {
   emit('action', `已召回子代理 ${moon.name}`)
 }
 
-function resolveGate(planet: UniversePlanet, approve: boolean) {
-  if (!planet.gate) return
-  planet.gate.state = approve ? 'approved' : 'denied'
-  planet.status = approve ? 'idle' : 'running'
-  planet.hitPop = 1
-  const pp = getPlanetPosition(stars.value, planet)
-  const col = approve ? palette.ok : palette.danger
-  spawnRipple(pp.x, pp.y, col, 24)
-  applyMuzzleRecoil('client', core.value, col)
-  fireBullet({
-    kind: 'reply',
-    fromPt: client.value,
-    toCore: true,
-    color: col,
-    relay: { kind: 'reply', toPlanetId: planet.id, color: col },
-  })
-  planet.messages.push({
-    role: 'assistant',
-    tool: approve ? '已批准' : '已拒绝',
-    text: approve ? '审批通过并完成交付。' : '审批已拒绝，等待修正。',
-  })
-  closePopover()
-  bumpUi()
-  emit('action', approve ? `已批准 ${planet.name}` : `已拒绝 ${planet.name}`)
+function resolveGate(callId: string, approve: boolean) {
+  if (fleet.wsState !== 'online') {
+    emit('action', '节点连接不可用，无法提交审批')
+    return
+  }
+  fleet.respondPermission(callId, approve ? 'allow_once' : 'deny')
+}
+
+async function resolveRunGate(runId: string, gateId: string, decision: GateDecision) {
+  const route = fleet.coreWorkspaceRoute
+  if (!route || decidingGates.has(gateId) || submittedGates.has(gateId)) return
+  decidingGates.add(gateId)
+  try {
+    await decideGate(gateId, decision)
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    submittedGates.add(gateId)
+    emit('action', decision === 'approve' ? '已批准' : '已拒绝')
+    void refreshRuns(runId)
+  } catch (error) {
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    emit('action', error instanceof Error ? error.message : '无法提交审批')
+    if (error instanceof ApiError && error.status === 409) void refreshRuns(runId)
+  } finally {
+    if (mounted && fleet.coreWorkspaceRoute === route) decidingGates.delete(gateId)
+  }
+}
+
+function openRunSession(task: OrchRunProjection['tasks'][number]) {
+  const { nodeId, sessionId } = task
+  const provider = task.provider as AdapterProvider | undefined
+  if (!sessionId || openingSession.value) return
+  if (!nodeId || !provider || !Object.hasOwn(PROVIDER_META, provider)) {
+    emit('action', '缺少派发节点或会话工具，无法打开会话')
+    return
+  }
+
+  const key = sessionKey(nodeId, provider, sessionId)
+  if (fleet.sessionsByKey[key]) {
+    fleet.openNotifiedSession(key)
+    return
+  }
+
+  openingSession.value = true
+  let stopWatching: (() => void) | undefined
+  const release = () => {
+    stopWatching?.()
+    window.clearTimeout(timer)
+    releaseSessionOpen = undefined
+    openingSession.value = false
+  }
+  const fail = (message: string) => {
+    release()
+    emit('action', message)
+  }
+  const sendOpen = () => {
+    stopWatching?.()
+    try {
+      fleet.openSession({ nodeId, provider, sessionId, onOpened: openedKey => {
+        if (releaseSessionOpen !== release) return
+        release()
+        fleet.openNotifiedSession(openedKey)
+      } })
+    } catch (error) {
+      fail(error instanceof Error ? error.message : '无法打开会话')
+    }
+  }
+  const timer = window.setTimeout(() => fail('打开会话超时，请确认节点在线'), 15_000)
+  releaseSessionOpen = release
+  if (fleet.wsState === 'online') {
+    sendOpen()
+  } else {
+    stopWatching = watch(() => fleet.wsState, state => { if (state === 'online') sendOpen() })
+    fleet.connectSocket()
+  }
 }
 
 function focusPlanetWithPopover(planet: UniversePlanet) {
@@ -602,7 +888,7 @@ function openInRealChat() {
 }
 
 function countPeersOnOrbit(starId: string, provider: UniversePlanet['provider']) {
-  return planets.value.filter(x => x.starId === starId && x.provider === provider).length
+  return planets.value.filter(x => x.kind !== 'run' && x.starId === starId && x.provider === provider).length
 }
 
 function resizeCanvas() {
@@ -1073,6 +1359,7 @@ function tick(now: number) {
       pointerField,
       selectionAnim,
     )
+    updateRunIcons()
   }
 
   if (popoverOpen.value) {
@@ -1083,9 +1370,12 @@ function tick(now: number) {
 }
 
 onMounted(() => {
+  mounted = true
   palette = readStudioloPalette()
   resizeCanvas()
   loadUniverseData(true)
+  document.addEventListener('visibilitychange', syncRunPolling)
+  syncRunPolling()
   if (desktopPlatform() === 'web') {
     if (!hasNodes.value && !fleet.nodesLoading) void fleet.loadNodes()
     fleet.connectSocket()
@@ -1108,6 +1398,19 @@ onMounted(() => {
   rafId = requestAnimationFrame(tick)
 })
 
+watch(() => fleet.coreWorkspaceRoute, () => {
+  stopLoadingRunDetails()
+  runDetails.clear()
+  orchRuns.value = []
+  decidingGates.clear()
+  submittedGates.clear()
+  releaseSessionOpen?.()
+  if (mounted) {
+    updateRunPlanets()
+    syncRunPolling()
+  }
+})
+
 function handleMobileBack(): boolean {
   if (!popoverOpen.value) return false
   closePopover()
@@ -1117,6 +1420,11 @@ function handleMobileBack(): boolean {
 defineExpose({ handleMobileBack })
 
 onUnmounted(() => {
+  mounted = false
+  document.removeEventListener('visibilitychange', syncRunPolling)
+  stopRunPolling()
+  stopLoadingRunDetails()
+  releaseSessionOpen?.()
   cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
@@ -1139,6 +1447,14 @@ onUnmounted(() => {
       @dblclick="onDoubleClick"
       @wheel.prevent="onWheel"
     />
+    <span
+      v-for="planet in runPlanets"
+      :key="planet.id"
+      :ref="el => setRunIcon(planet.id, el)"
+      class="run-orbit-glyph"
+      aria-hidden="true"
+      hidden
+    ><OpusIcon name="branch" /></span>
 
     <div v-if="!hasNodes" class="universe-empty">
       <p>还没有接入任何节点</p>
@@ -1198,7 +1514,43 @@ onUnmounted(() => {
         aria-label="星体详情"
         @pointerdown.stop
       >
-        <template v-if="selectedType === 'planet' && activePlanet && activeStar">
+        <template v-if="activeRun && activePlanet && (selectedType === 'planet' || selectedType === 'moon')">
+          <header class="sp-head">
+            <span class="sp-run-glyph"><OpusIcon name="branch" /></span>
+            <div class="sp-head__copy">
+              <div class="sp-title" :title="`Run · ${activeRun.title}`">{{ activePlanet.title }}</div>
+            </div>
+            <span class="sp-run-status" :class="{ 'is-warn': activePlanet.status === 'gate' }">
+              {{ activePlanet.status === 'gate' ? '等待审批' : orchStatusLabels[activeRun.status] }}
+            </span>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+          </header>
+
+          <div v-if="!activeRunHasDetails" class="sp-sub" aria-live="polite">
+            <template v-if="failedRunDetails.has(activeRun.id)">
+              加载任务失败 <button type="button" class="sp-btn" @click="loadRunDetail(activeRun)">重试</button>
+            </template>
+            <template v-else>加载任务…</template>
+          </div>
+          <div v-else-if="activeRun.tasks.length" class="sp-sub">任务 {{ activeRun.tasks.length }} 个 · 尝试 {{ activeRunAttempts }} 次</div>
+          <div v-else class="sp-sub">暂无任务详情</div>
+          <ul v-if="activeRunRows.length" class="sp-run-tasks">
+            <li v-for="row in activeRunRows" :key="row.key" class="sp-run-task__row">
+              <span class="sp-run-task__key" :title="row.task?.title">{{ row.title }}</span>
+              <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">等待审批</span>
+              <span v-else-if="row.task" class="sp-run-status" :class="{ 'is-ok': row.task.status === 'succeeded', 'is-failed': row.task.status === 'failed' }">
+                {{ orchStatusLabels[row.task.status] ?? row.task.status }}
+              </span>
+              <button v-if="row.task?.sessionId" type="button" class="sp-btn" :disabled="openingSession" @click="openRunSession(row.task)">打开会话</button>
+              <div v-if="row.gate" class="sp-gate__btns">
+                <button type="button" class="sp-btn sp-btn--primary" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'approve')">批准</button>
+                <button type="button" class="sp-btn" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'deny')">拒绝</button>
+              </div>
+            </li>
+          </ul>
+        </template>
+
+        <template v-else-if="selectedType === 'planet' && activePlanet && activeStar">
           <header class="sp-head">
             <span class="sp-dot" :style="{ background: activeOrbit?.colorHex || 'var(--accent)' }" />
             <div class="sp-head__copy">
@@ -1218,8 +1570,8 @@ onUnmounted(() => {
               <div class="sp-gate__title">⚠ {{ gate.label }}</div>
               <div class="sp-gate__cmd">{{ gate.command }}</div>
               <div v-if="gate.id === activePlanet.gate.id" class="sp-gate__btns">
-                <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(activePlanet, true)">批准放行</button>
-                <button type="button" class="sp-btn" @click="resolveGate(activePlanet, false)">拒绝</button>
+                <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(gate.id, true)">批准放行</button>
+                <button type="button" class="sp-btn" @click="resolveGate(gate.id, false)">拒绝</button>
               </div>
             </div>
           </div>
@@ -1351,6 +1703,28 @@ onUnmounted(() => {
 
 .universe-canvas:active {
   cursor: grabbing;
+}
+
+.run-orbit-glyph {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--bg);
+  pointer-events: none;
+}
+
+.run-orbit-glyph :deep(svg) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  opacity: var(--run-icon-opacity, 1);
 }
 
 .universe-empty {
@@ -1560,6 +1934,56 @@ onUnmounted(() => {
 .sp-head__copy {
   flex: 1;
   min-width: 0;
+}
+
+.sp-run-glyph {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sp-run-status {
+  flex-shrink: 0;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.sp-run-status.is-warn { color: var(--warn); }
+.sp-run-status.is-ok { color: var(--ok); }
+.sp-run-status.is-failed { color: var(--danger); }
+
+.sp-run-tasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(42vh, 240px);
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+
+.sp-run-task__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.sp-run-task__key {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sp-run-task__row .sp-btn {
+  flex-shrink: 0;
+}
+
+.sp-run-task__row .sp-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .sp-title {

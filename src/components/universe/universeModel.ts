@@ -8,12 +8,31 @@
  * 4. 消息与跨星系协作采用抛物线变速拖尾子弹，带出膛后坐力、命中散射微粒与点阵尾波。
  */
 
+import type { OrchDispatch, OrchRun, OrchRunDetail } from '../../services/orch'
 import type { AdapterProvider, AgentNode, ChatMessage, ChatSession, PermissionRequestCard } from '../../types/fleet'
 
 export type StarPlatformIcon = 'apple' | 'ubuntu' | 'windows' | 'client'
 export type PlanetStatus = 'running' | 'gate' | 'idle'
-export type MoonStatus = 'running' | 'idle'
+export type MoonStatus = 'running' | 'idle' | 'failed' | 'done'
 export type UniverseProvider = 'hermes' | 'codex' | 'opencode' | 'claude' | 'antigravity' | 'mock'
+
+export interface OrchRunProjection {
+  id: string
+  title: string
+  status: OrchRun['status']
+  nodeId: string | null
+  tasks: Array<{
+    key: string
+    title: string
+    status: string
+    attempts: number
+    sessionId: string | null
+    gateId: string | null
+    nodeId: string | null
+    provider?: string | null
+  }>
+  pendingGates?: Array<{ id: string; taskKey: string | null; summary: string }>
+}
 
 export interface AgentOrbit {
   provider: UniverseProvider
@@ -86,6 +105,7 @@ export interface UniverseMessage {
 
 export interface UniversePlanet {
   id: string
+  kind?: 'session' | 'run'
   starId: string
   provider: UniverseProvider
   name: string
@@ -247,7 +267,7 @@ export function syncEqualSpacing(stars: UniverseStar[], planets: UniversePlanet[
   }
   for (const planet of planets) {
     for (const st of ['running', 'idle'] as const) {
-      const peers = planet.moons.filter(m => !m.returning && m.status === st)
+      const peers = planet.moons.filter(m => !m.returning && (m.status === 'running' ? 'running' : 'idle') === st)
       const basePhase = st === 'running' ? planet.moonPhaseRun : planet.moonPhaseIdle
       const count = Math.max(1, peers.length)
       peers.forEach((moon, idx) => {
@@ -331,12 +351,125 @@ function mapProvider(provider: AdapterProvider): UniverseProvider {
   return 'antigravity'
 }
 
+function isActiveDispatch(dispatch: OrchDispatch): boolean {
+  return dispatch.status === 'leased' || dispatch.status === 'running'
+}
+
+export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunProjection {
+  const tasks = detail?.tasks ?? []
+  const taskKeys = new Map(tasks.map(task => [task.id, task.key]))
+  const pendingGates = (detail?.gates ?? []).filter(gate => gate.status === 'pending').map(gate => ({
+    id: gate.id,
+    taskKey: taskKeys.get(gate.taskId ?? '') ?? null,
+    summary: gate.summary,
+  }))
+  // A rejected dispatch has a nodeId too. Prefer a node executing now, then the last dispatch that opened a session.
+  const dispatches = tasks.flatMap(task => task.dispatches)
+    .filter(dispatch => isActiveDispatch(dispatch) || dispatch.sessionId)
+    .sort((a, b) => Number(isActiveDispatch(b)) - Number(isActiveDispatch(a)) || Date.parse(b.createdAt) - Date.parse(a.createdAt))
+
+  return {
+    id: run.id,
+    title: run.title,
+    status: run.status,
+    nodeId: dispatches[0]?.nodeId ?? null,
+    pendingGates,
+    tasks: tasks.map(task => {
+      const dispatch = dispatches.find(item => item.taskId === task.id && (!task.sessionId || item.sessionId === task.sessionId))
+      return {
+        key: task.key,
+        title: task.title,
+        status: task.status,
+        attempts: task.attempts,
+        sessionId: task.sessionId ?? dispatch?.sessionId ?? null,
+        gateId: pendingGates.find(gate => gate.taskKey === task.key)?.id ?? null,
+        nodeId: dispatch?.nodeId ?? null,
+        provider: dispatch?.provider ?? task.provider,
+      }
+    }),
+  }
+}
+
+function truncateTitle(title: string, limit: number): string {
+  const chars = Array.from(title)
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : title
+}
+
+function projectTaskMoon(planetId: string, task: OrchRunProjection['tasks'][number]): UniverseMoon {
+  const status: MoonStatus = task.status === 'running' || task.status === 'dispatched' ? 'running'
+    : task.status === 'succeeded' ? 'done' : task.status === 'failed' ? 'failed' : 'idle'
+  const r = status === 'running' ? MOON_RADIUS.running : MOON_RADIUS.idle
+  return {
+    id: `${planetId}:${task.key}`,
+    // Task moons use a vector glyph so the status color also works on avatar-based orbits.
+    provider: 'mock',
+    name: task.key,
+    role: truncateTitle(task.title, 18),
+    status,
+    angle: 0,
+    targetAngle: 0,
+    angleVel: 0,
+    r,
+    targetR: r,
+    birth: 1,
+    orbitDraw: 1,
+    pingPhase: 0,
+    hoverScale: 1,
+    returning: false,
+    retT: 0,
+    retStartAngle: 0,
+  }
+}
+
+function projectRunPlanet(run: OrchRunProjection, star: UniverseStar): UniversePlanet {
+  const id = `run:${run.id}`
+  const title = `Run · ${truncateTitle(run.title, 18)}`
+  const provider = star.agentOrbits[0].provider
+  const gates = (run.pendingGates ?? run.tasks.flatMap(task =>
+    task.gateId ? [{ id: task.gateId, summary: task.title }] : [],
+  )).map<UniverseGate>(gate => ({ id: gate.id, label: gate.summary, command: '', state: 'open' }))
+  return {
+    id,
+    kind: 'run',
+    starId: star.id,
+    provider,
+    name: title,
+    title,
+    worktree: '',
+    status: gates.length ? 'gate' : run.status === 'running' ? 'running' : 'idle',
+    angle: 0,
+    targetAngle: 0,
+    angleVel: 0,
+    radius: 5.5,
+    birth: 1,
+    hitPop: 0,
+    recoilX: 0,
+    recoilY: 0,
+    hoverScale: 1,
+    moonPhaseRun: 0.4,
+    moonPhaseIdle: 2.5,
+    gate: gates[0],
+    gates,
+    messages: [],
+    moons: run.tasks.map(task => projectTaskMoon(id, task)),
+    realSessionKey: '',
+  }
+}
+
+export function projectRunPlanets(stars: UniverseStar[], runs: OrchRunProjection[]): UniversePlanet[] {
+  return runs.flatMap(run => {
+    const star = stars.find(item => item.id === run.nodeId) ?? stars[0]
+    return star ? [projectRunPlanet(run, star)] : []
+  })
+}
+
 export function buildLiveFleetUniverse(
   nodes: AgentNode[],
   sessionsByKey: Record<string, ChatSession>,
   messagesBySession: Record<string, ChatMessage[]>,
   runningBySession: Record<string, string>,
   pendingApprovals: PermissionRequestCard[],
+  runs: OrchRunProjection[],
 ): { stars: UniverseStar[]; planets: UniversePlanet[]; client: ClientBeacon; core: CoreHub } {
   const layouts = [
     { x: -135, y: -18 },
@@ -446,8 +579,12 @@ export function buildLiveFleetUniverse(
     })
   })
 
+  planets.push(...projectRunPlanets(stars, runs))
   syncEqualSpacing(stars, planets)
-  planets.forEach(p => { p.angle = p.targetAngle })
+  for (const planet of planets) {
+    planet.angle = planet.targetAngle
+    for (const moon of planet.moons) moon.angle = moon.targetAngle
+  }
 
   return {
     stars,
