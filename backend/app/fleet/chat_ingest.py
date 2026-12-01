@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from ..models import AgentNode, ChatCheckpoint, ChatMessage, ChatSession, ChatSessionTombstone, ChatToolCall, ChatTurn, utcnow
+from ..tenancy import apply_workspace_scope, current_workspace, workspace_scope
 from .schemas import MAX_SESSION_SEQ
 
 
@@ -231,34 +232,41 @@ def _upsert_children(db: Session, insert, model, keys: tuple[str, ...], scope: d
 
 
 def ingest_batch(db: Session, node: AgentNode, payload: ChatBatchInput) -> ChatBatchOut:
-    groups = (
-        (ChatTurn, ("turn_id",), payload.turns),
-        (ChatMessage, ("message_key",), payload.messages),
-        (ChatToolCall, ("turn_id", "call_id"), payload.tool_calls),
-        (ChatCheckpoint, ("checkpoint_id",), payload.checkpoints),
-    )
-    _lock_node(db, node)
-    sqlite = db.get_bind().dialect.name == "sqlite"
-    insert = sqlite_insert if sqlite else postgres_insert
-    header = payload.session
-    node_scope = {"workspace_id": node.workspace_id, "node_id": node.id, "provider": header.provider}
-    session_scope = dict(node_scope, external_session_id=header.external_session_id)
-    result = ChatBatchOut(sessionId=None, ackedSeq=header.head_node_seq, tombstoned=True)
-    if db.get(ChatSessionTombstone, session_scope) is not None:
-        return result
+    if current_workspace.get() != node.workspace_id:
+        raise RuntimeError("ingest_batch requires workspace_scope for the node's workspace")
 
-    result.accepted = _delete_sessions(db, insert, node_scope, payload.deleted_session_ids)
-    result.duplicates = len(payload.deleted_session_ids) - result.accepted
-    if header.external_session_id in payload.deleted_session_ids:
-        return result
+    with workspace_scope(node.workspace_id):
+        groups = (
+            (ChatTurn, ("turn_id",), payload.turns),
+            (ChatMessage, ("message_key",), payload.messages),
+            (ChatToolCall, ("turn_id", "call_id"), payload.tool_calls),
+            (ChatCheckpoint, ("checkpoint_id",), payload.checkpoints),
+        )
+        _lock_node(db, node)
+        sqlite = db.get_bind().dialect.name == "sqlite"
+        if not sqlite:
+            # Node authentication can start this transaction before the scope is known.
+            apply_workspace_scope(db.connection())
+        insert = sqlite_insert if sqlite else postgres_insert
+        header = payload.session
+        node_scope = {"workspace_id": node.workspace_id, "node_id": node.id, "provider": header.provider}
+        session_scope = dict(node_scope, external_session_id=header.external_session_id)
+        result = ChatBatchOut(sessionId=None, ackedSeq=header.head_node_seq, tombstoned=True)
+        if db.get(ChatSessionTombstone, session_scope) is not None:
+            return result
 
-    result.sessionId, result.ackedSeq, stored_epoch = _upsert_session(db, insert, session_scope, header, sqlite=sqlite)
-    result.tombstoned = False
-    child_scope = {"workspace_id": node.workspace_id, "session_id": result.sessionId}
-    sequenced_scope = dict(child_scope, node_epoch=header.head_epoch or stored_epoch)
-    for model, keys, items in groups:
-        scope = child_scope if model is ChatCheckpoint else sequenced_scope
-        accepted = _upsert_children(db, insert, model, keys, scope, items)
-        result.accepted += accepted
-        result.duplicates += len(items) - accepted
-    return result
+        result.accepted = _delete_sessions(db, insert, node_scope, payload.deleted_session_ids)
+        result.duplicates = len(payload.deleted_session_ids) - result.accepted
+        if header.external_session_id in payload.deleted_session_ids:
+            return result
+
+        result.sessionId, result.ackedSeq, stored_epoch = _upsert_session(db, insert, session_scope, header, sqlite=sqlite)
+        result.tombstoned = False
+        child_scope = {"workspace_id": node.workspace_id, "session_id": result.sessionId}
+        sequenced_scope = dict(child_scope, node_epoch=header.head_epoch or stored_epoch)
+        for model, keys, items in groups:
+            scope = child_scope if model is ChatCheckpoint else sequenced_scope
+            accepted = _upsert_children(db, insert, model, keys, scope, items)
+            result.accepted += accepted
+            result.duplicates += len(items) - accepted
+        return result

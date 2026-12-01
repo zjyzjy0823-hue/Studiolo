@@ -27,6 +27,7 @@ from .. import runtime_mode
 from ..database import get_db
 from ..models import AgentNode, User, utcnow
 from ..security import authenticate_node_token, authenticate_user_jwt, bearer, current_user, node_from_token
+from ..tenancy import workspace_scope
 from ..utils.time import iso_utc
 from ..workspaces import get_personal_workspace
 from . import blobs, media, usage
@@ -120,9 +121,10 @@ def ingest_chat_batch(
     node: AgentNode = Depends(node_from_token),
     db: Session = Depends(get_db),
 ) -> ChatBatchOut:
-    result = ingest_batch(db, node, payload)
-    db.commit()
-    return result
+    with workspace_scope(node.workspace_id):
+        result = ingest_batch(db, node, payload)
+        db.commit()
+        return result
 
 
 CLIENT_DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024
