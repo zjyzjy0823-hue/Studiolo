@@ -1220,6 +1220,12 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     await deleteFleetNode(route.token, nodeId, route.origin)
     checkFleetRoute(route)
     nodes.value = nodes.value.filter(n => n.id !== nodeId)
+    // 该节点名下的会话已不可达：摘掉它们的待批卡与表单，避免幽灵审批。
+    for (const [key, sess] of Object.entries(sessionsByKey.value)) {
+      if (sess.nodeId !== nodeId) continue
+      dismissSessionApprovals(key)
+      dismissSessionForms(key, new Set())
+    }
     if (selectedNodeId.value === nodeId) {
       selectedNodeId.value = nodes.value[0]?.id ?? ''
     }
@@ -3093,6 +3099,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     if (etype === 'SessionDeleted') {
       removeSessionMessageCache(sKey)
       dismissSessionForms(sKey, new Set())
+      dismissSessionApprovals(sKey)
       forgetFollowIntent(sKey)
       clearSubscribe(sKey)
       clearHistory(sKey)

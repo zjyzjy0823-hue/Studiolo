@@ -1658,6 +1658,29 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  await t.test('删除会话时清除快照恢复的待批卡', async t => {
+    const getItem = globalThis.localStorage.getItem
+    t.mock.method(globalThis.localStorage, 'getItem', key =>
+      key === 'studiolo.syncMode' ? 'epoch' : getItem(key))
+    const approval = { type: 'PermissionRequest', callId: 'deleted-session-approval', command: 'npm run build', runId: 'run' }
+    t.mock.method(globalThis, 'fetch', async () => Response.json({
+      epoch: 'epoch', lastSeq: 2,
+      snapshot: { lastSeq: 2, running: true, runId: 'run', messages: [{ role: 'assistant', text: '需要确认' }] },
+      pendingApprovals: [approval],
+    }))
+    const f = fixture(t)
+    assert.equal(f.fleet.subscribeSession(f.key), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.fleet.pendingApprovalsList.map(card => card.callId), [approval.callId])
+    // 删除事件会移除 f.clean() 所读取的流状态。
+    f.clean()
+
+    f.receive({ type: 'SessionDeleted' })
+    assert.deepEqual(f.fleet.pendingApprovalsList, [])
+    assert.equal(f.fleet.sessionsByKey[f.key], undefined)
+    assert.equal(f.state(), undefined)
+  })
+
 })
 
 test('首页实测用量按代理轮次去重并隔离本机记录', t => {
