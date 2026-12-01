@@ -131,6 +131,7 @@ ALLOWED_NODE_EVENTS = frozenset({
     "SubscriptionQuotaResult",
     "HermesMediaResult",
     "SessionReplayResult",
+    "OrchDispatchResult",
 })
 
 

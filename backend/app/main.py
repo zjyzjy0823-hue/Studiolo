@@ -24,7 +24,7 @@ from .api.agent_actions import router as agent_actions_router
 from .fleet.routes import router as fleet_router, ws_router as fleet_ws_router
 from .fleet.media import MediaRelay
 from .orch.leases import run_lease_reaper
-from .orch.routes import router as orch_router
+from .orch.routes import report_router as orch_report_router, router as orch_router
 from .space.routes import router as space_router
 from .scheduler.routes import router as scheduler_router
 from .realtime.events import Event
@@ -103,7 +103,7 @@ for router in (
     v1_data_router, v1_automation_router, automation_client_router, automation_event_router, settings.router, ledger.router,
     workspace.router, clients.router, client_runtime.router, core.router, sync.router, agent_actions_router,
     fleet_router, fleet_ws_router, space_router, client_space_reads_router, core_space_reads_router, scheduler_router,
-    orch_router,
+    orch_router, orch_report_router,
 ):
     app.include_router(router)
 

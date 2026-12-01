@@ -23,7 +23,7 @@ TASK_TRANSITIONS = {
     "canceled": set(),
 }
 DISPATCH_TRANSITIONS = {
-    "queued": {"leased", "canceled"},
+    "queued": {"leased", "failed", "canceled"},
     "leased": {"running", "expired", "canceled"},
     "running": {"succeeded", "failed", "expired", "canceled"},
     "succeeded": set(),

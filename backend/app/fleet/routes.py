@@ -800,6 +800,12 @@ async def fleet_node_ws(websocket: WebSocket):
                     db.commit()
                 continue
 
+            if evt_type == "OrchDispatchResult":
+                rpc_id = str(frame.get("_rpcId") or "").strip()
+                if rpc_id:
+                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, frame)
+                continue
+
             if evt_type in ("CronRpcResult", "SubscriptionQuotaResult", "HermesMediaResult", "SessionReplayResult"):
                 rpc_id = str(frame.get("_rpcId") or "").strip()
                 payload = frame.get("result") if evt_type == "SessionReplayResult" else frame

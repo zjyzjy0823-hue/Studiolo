@@ -29,6 +29,7 @@ class RunInput(_Input):
     client_run_key: str | None = Field(default=None, max_length=120)
     project_key: str | None = Field(default=None, max_length=120)
     budget: dict[str, JsonValue] | None = None
+    default_node_id: str | None = Field(default=None, min_length=1, max_length=36)
     tasks: list[TaskInput]
 
     @model_validator(mode="after")
@@ -50,6 +51,20 @@ class RunInput(_Input):
 class GateDecision(_Input):
     decision: Literal["approve", "deny"]
     note: str | None = Field(default=None, max_length=500)
+
+
+class DispatchUsage(_Input):
+    input_tokens: int = Field(alias="in", ge=0)
+    output_tokens: int = Field(alias="out", ge=0)
+
+
+class DispatchReport(_Input):
+    state: Literal["succeeded", "failed"]
+    session_id: str = Field(min_length=1, max_length=255)
+    turn_id: str | None = None
+    summary: str
+    error_code: str | None = Field(default=None, max_length=64)
+    usage: DispatchUsage | None = None
 
 
 class _Output(BaseModel):

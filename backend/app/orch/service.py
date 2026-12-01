@@ -10,10 +10,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 
 from ..models import utcnow
+from .dispatcher import lock_dispatch_visibility
 from .models import OrchDispatch, OrchGate, OrchRun, OrchTask
-from .schemas import RunInput
+from .schemas import DispatchReport, RunInput
 from .state import (
-    ACTIVE_DISPATCHES, TERMINAL_RUNS, TERMINAL_TASKS,
+    ACTIVE_DISPATCHES, LEASED_DISPATCHES, TERMINAL_RUNS, TERMINAL_TASKS,
     transition_dispatch, transition_run, transition_task,
 )
 
@@ -36,7 +37,8 @@ def create_run(db: Session, workspace_id: str, user_id: int, payload: RunInput) 
     now = utcnow()
     values = dict(id=run_id, workspace_id=workspace_id, initiator_user_id=user_id, title=payload.title,
                   client_run_key=payload.client_run_key, project_key=payload.project_key, budget_json=payload.budget,
-                  status="queued", created_at=now, updated_at=now, result_json={"reason": "created"})
+                  status="queued", created_at=now, updated_at=now, result_json={"reason": "created"},
+                  summary_json={"defaultNodeId": payload.default_node_id} if payload.default_node_id else None)
 
     if payload.client_run_key is None:
         run = OrchRun(**values)
@@ -99,7 +101,7 @@ def _can_retry(task: OrchTask) -> bool:
 
 def _finish_run(run: OrchRun, tasks: list[OrchTask], status: str, now: datetime, reason: str) -> None:
     transition_run(run, status, now, reason)
-    run.summary_json = {"taskCounts": dict(Counter(task.status for task in tasks))}
+    run.summary_json = {**(run.summary_json or {}), "taskCounts": dict(Counter(task.status for task in tasks))}
 
 
 def evaluate_run(db: Session, run: OrchRun, *, now: datetime | None = None) -> None:
@@ -134,6 +136,53 @@ def evaluate_run(db: Session, run: OrchRun, *, now: datetime | None = None) -> N
         _finish_run(run, tasks, "failed", now, "task_failed")
     elif settled:
         _finish_run(run, tasks, "succeeded", now, "tasks_settled")
+
+
+def record_dispatch_report(
+    db: Session, workspace_id: str, node_id: str, dispatch_id: str, report: DispatchReport,
+) -> tuple[OrchRun | None, bool]:
+    """Apply a report under the run lock. A missing run means the dispatch is inaccessible."""
+    target = select(OrchDispatch).where(
+        OrchDispatch.workspace_id == workspace_id, OrchDispatch.node_id == node_id, OrchDispatch.id == dispatch_id,
+    )
+    run_id = target.with_only_columns(OrchDispatch.run_id).scalar_subquery()
+    parent = select(OrchRun).where(
+        OrchRun.workspace_id == workspace_id, OrchRun.id == run_id,
+    ).with_for_update().execution_options(populate_existing=True)
+    run = db.scalar(parent)
+    if run is None and db.get_bind().dialect.name == "postgresql":
+        lock_dispatch_visibility(db, workspace_id, node_id, dispatch_id)
+        run = db.scalar(parent)
+    if run is None:
+        return None, False
+
+    dispatch = db.scalars(target).one()
+    if dispatch.status not in LEASED_DISPATCHES:
+        return run, False
+
+    task = db.scalar(select(OrchTask).where(
+        OrchTask.workspace_id == workspace_id, OrchTask.run_id == run.id, OrchTask.id == dispatch.task_id,
+    ))
+    if task is None or task.status not in {"dispatched", "running"}:
+        return run, False
+
+    now = utcnow()
+    if dispatch.status == "leased":
+        transition_dispatch(dispatch, "running", now, "execution_started")
+    if task.status == "dispatched":
+        transition_task(task, "running", now, "execution_started")
+
+    result = {"summary": report.summary, "turnId": report.turn_id,
+              "usage": report.usage.model_dump(by_alias=True) if report.usage else None}
+    dispatch.result_json = result
+    task.result_json = result
+    dispatch.session_id = task.session_id = report.session_id
+    task.attempts += 1
+    reason = "execution_succeeded" if report.state == "succeeded" else report.error_code or "execution_failed"
+    transition_dispatch(dispatch, report.state, now, reason)
+    transition_task(task, report.state, now, reason)
+    evaluate_run(db, run, now=now)
+    return run, True
 
 
 def cancel_run(db: Session, run: OrchRun) -> bool:

@@ -1,24 +1,32 @@
+import asyncio
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import User, utcnow
+from ..fleet.hub import fleet_hub
+from ..models import AgentNode, User, utcnow
 from ..runtime_mode import require_core_mode
-from ..security import current_user
+from ..security import current_user, node_from_token
 from ..tenancy import apply_workspace_scope, workspace_scope
 from ..workspaces import get_personal_workspace
 from . import service
-from .models import OrchDispatch, OrchGate
-from .schemas import CancelRunResult, DispatchOut, GateDecision, GateOut, RunInput, RunList, RunOut, RunStatus, RunTree, TaskOut
+from .dispatcher import dispatch_ready_tasks
+from .models import OrchDispatch, OrchGate, OrchRun
+from .schemas import (
+    CancelRunResult, DispatchOut, DispatchReport, GateDecision, GateOut, RunInput, RunList, RunOut, RunStatus, RunTree,
+    TaskOut,
+)
 from .state import transition_gate
 
 
 router = APIRouter(prefix="/api/v1/fleet/orch", tags=["orchestration"], dependencies=[Depends(require_core_mode)])
+report_router = APIRouter(prefix="/api/v1/orch", tags=["orchestration"], dependencies=[Depends(require_core_mode)])
 
 
 @contextmanager
@@ -30,16 +38,45 @@ def _workspace_session(db: Session, user: User) -> Iterator[str]:
         yield workspace_id
 
 
-@router.post("/runs", response_model=RunOut, status_code=201, responses={200: {"model": RunOut}})
-def create_run(payload: RunInput, response: Response, user: User = Depends(current_user),
-               db: Session = Depends(get_db)):
+def _create_run(db: Session, user: User, payload: RunInput) -> tuple[OrchRun, bool, RunOut]:
     with _workspace_session(db, user) as workspace_id:
         run, created = service.create_run(db, workspace_id, user.id, payload)
         if created:
             db.commit()
-        else:
-            response.status_code = 200
-        return RunOut.model_validate(run)
+        return run, created, RunOut.model_validate(run)
+
+
+@router.post("/runs", response_model=RunOut, status_code=201, responses={200: {"model": RunOut}})
+async def create_run(payload: RunInput, response: Response, user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    run, created, result = await run_in_threadpool(_create_run, db, user, payload)
+    if created:
+        await dispatch_ready_tasks(db, run, hub=fleet_hub)
+        await asyncio.to_thread(db.commit)
+    else:
+        response.status_code = 200
+    return result
+
+
+def _record_report(db: Session, node: AgentNode, dispatch_id: str, payload: DispatchReport) -> tuple[OrchRun, bool]:
+    with workspace_scope(node.workspace_id):
+        apply_workspace_scope(db.connection())
+        run, changed = service.record_dispatch_report(db, node.workspace_id, node.id, dispatch_id, payload)
+        if run is None:
+            raise HTTPException(404, "Dispatch not found")
+        if changed:
+            db.commit()
+        return run, changed
+
+
+@report_router.post("/dispatches/{dispatch_id}/report")
+async def report_dispatch(dispatch_id: str, payload: DispatchReport, node: AgentNode = Depends(node_from_token),
+                          db: Session = Depends(get_db)) -> dict[str, bool]:
+    run, changed = await run_in_threadpool(_record_report, db, node, dispatch_id, payload)
+    if changed:
+        await dispatch_ready_tasks(db, run, hub=fleet_hub)
+        await asyncio.to_thread(db.commit)
+    return {"changed": changed}
 
 
 @router.get("/runs", response_model=RunList)

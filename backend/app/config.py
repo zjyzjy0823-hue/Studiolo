@@ -32,6 +32,7 @@ class RuntimeConfig:
     hermes_media_ticket_seconds: int = 60
     inbox_preview_strict_inbox: bool = False
     client_debug_log: bool = False
+    orch_dispatch_enabled: bool = False
 
 
 def load_runtime_config(environ: Mapping[str, str] | None = None) -> RuntimeConfig:
@@ -114,4 +115,5 @@ def load_runtime_config(environ: Mapping[str, str] | None = None) -> RuntimeConf
             environ.get("STUDIOLO_INBOX_PREVIEW_STRICT_INBOX", "false").strip().lower() in ("1", "true", "yes")
         ),
         client_debug_log=environ.get("STUDIOLO_CLIENT_DEBUG_LOG", "false").strip().lower() in ("1", "true", "yes"),
+        orch_dispatch_enabled=environ.get("STUDIOLO_ORCH_DISPATCH", "false").strip().lower() in ("1", "true", "yes"),
     )
