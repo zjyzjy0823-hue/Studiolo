@@ -7,7 +7,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, field_validator
 from pydantic.alias_generators import to_camel
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -58,6 +58,7 @@ class _Input(BaseModel):
 class _SessionInput(_Input):
     external_session_id: ExternalId
     provider: Literal["hermes", "codex", "opencode", "antigravity", "openclaw", "dsh"]
+    dispatch_id: Annotated[str, Field(max_length=36)] | None = None
     title: Annotated[str, Field(max_length=200)] | None = None
     cwd: Cwd | None = None
     head_epoch: ShortId | None = None
@@ -167,10 +168,14 @@ def _delete_sessions(db: Session, insert, scope: dict, external_ids: list[str]) 
     return accepted
 
 
-def _upsert_session(db: Session, insert, scope: dict, header: _SessionInput, *, sqlite: bool) -> tuple[str, int, str]:
+def _upsert_session(
+    db: Session, insert, scope: dict, header: _SessionInput, *, sqlite: bool,
+) -> tuple[str, int, str, str | None]:
     table = ChatSession.__table__
-    values = header.model_dump(exclude={"provider", "external_session_id"})
+    values = header.model_dump(exclude={"provider", "external_session_id", "dispatch_id"})
     values["head_epoch"] = header.head_epoch or ""
+    if header.dispatch_id:
+        values.update(kind="orch", origin_dispatch_id=header.dispatch_id)
     stmt = insert(table).values(id=str(uuid4()), **scope, **values)
     incoming = stmt.excluded
     current = table.c
@@ -187,15 +192,17 @@ def _upsert_session(db: Session, insert, scope: dict, header: _SessionInput, *, 
             updates[name] = case((fresh, incoming[name]), else_=current[name])
     if header.last_turn_at is not None:
         updates["last_turn_at"] = greatest(func.coalesce(current.last_turn_at, incoming.last_turn_at), incoming.last_turn_at)
+    if header.dispatch_id:
+        updates.update(kind=incoming.kind, origin_dispatch_id=incoming.origin_dispatch_id)
     changed = or_(*(current[name].is_distinct_from(value) for name, value in updates.items()))
-    head = (current.id, current.head_node_seq, current.head_epoch)
+    head = (current.id, current.head_node_seq, current.head_epoch, current.kind, current.origin_dispatch_id)
     row = db.execute(stmt.on_conflict_do_update(
         index_elements=SESSION_KEY, set_=dict(updates, updated_at=utcnow()), where=changed,
     ).returning(*head)).one_or_none()
     if row is None:
         # A replay skips the UPDATE so it also keeps updated_at intact.
         row = db.execute(select(*head).filter_by(**scope)).one()
-    return row.id, row.head_node_seq, row.head_epoch
+    return row.id, row.head_node_seq, row.head_epoch, row.origin_dispatch_id if row.kind == "orch" else None
 
 
 def _upsert_children(db: Session, insert, model, keys: tuple[str, ...], scope: dict, items: list[BaseModel]) -> int:
@@ -260,7 +267,9 @@ def ingest_batch(db: Session, node: AgentNode, payload: ChatBatchInput) -> ChatB
         if header.external_session_id in payload.deleted_session_ids:
             return result
 
-        result.sessionId, result.ackedSeq, stored_epoch = _upsert_session(db, insert, session_scope, header, sqlite=sqlite)
+        result.sessionId, result.ackedSeq, stored_epoch, origin_dispatch_id = _upsert_session(
+            db, insert, session_scope, header, sqlite=sqlite,
+        )
         result.tombstoned = False
         child_scope = {"workspace_id": node.workspace_id, "session_id": result.sessionId}
         sequenced_scope = dict(child_scope, node_epoch=header.head_epoch or stored_epoch)
@@ -269,4 +278,10 @@ def ingest_batch(db: Session, node: AgentNode, payload: ChatBatchInput) -> ChatB
             accepted = _upsert_children(db, insert, model, keys, scope, items)
             result.accepted += accepted
             result.duplicates += len(items) - accepted
+        if origin_dispatch_id and payload.turns:
+            # Fill provenance for new and replayed turns without changing their sequence or ingest counts.
+            db.execute(update(ChatTurn).filter_by(**child_scope).where(
+                ChatTurn.turn_id.in_(turn.turn_id for turn in payload.turns),
+                or_(ChatTurn.dispatch_id.is_(None), ChatTurn.dispatch_id == ""),
+            ).values(dispatch_id=origin_dispatch_id))
         return result

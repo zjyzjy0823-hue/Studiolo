@@ -35,8 +35,11 @@ def _node_sessions(node: AgentNode):
     ).order_by(ChatSession.last_turn_at.desc().nulls_last(), ChatSession.id)
 
 
-def list_sessions(db: Session, node: AgentNode) -> list[dict]:
+def list_sessions(db: Session, node: AgentNode, *, include_orch: bool = False) -> list[dict]:
     with _archive_scope(db, node.workspace_id):
+        query = _node_sessions(node)
+        if not include_orch:
+            query = query.where(ChatSession.kind == "chat")
         return [
             {
                 "provider": session.provider,
@@ -47,7 +50,7 @@ def list_sessions(db: Session, node: AgentNode) -> list[dict]:
                 "running": False,
                 "pending": 0,
             }
-            for session in db.scalars(_node_sessions(node))
+            for session in db.scalars(query)
         ]
 
 

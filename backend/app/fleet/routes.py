@@ -661,7 +661,7 @@ def _read_ws_history(
         if frame["type"] == "sessions.list":
             page = max(1, int(frame.get("page") or 1))
             limit = max(1, int(frame.get("limit") or 30))
-            sessions = chat_history.list_sessions(db, node)
+            sessions = chat_history.list_sessions(db, node, include_orch=frame.get("includeOrch") is True)
             if provider is not None:
                 sessions = [session for session in sessions if session["provider"] == provider]
             return {**reply, "type": "SessionsSnapshot", "provider": provider or "mock",

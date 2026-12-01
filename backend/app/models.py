@@ -583,6 +583,8 @@ class ChatSession(Base):
     title: Mapped[str | None] = mapped_column(String(200))
     cwd: Mapped[str | None] = mapped_column(String(1024))
     status: Mapped[str] = mapped_column(String(20), default="active")
+    kind: Mapped[str] = mapped_column(String(20), server_default="chat")
+    origin_dispatch_id: Mapped[str | None] = mapped_column(String(36))
     head_epoch: Mapped[str] = mapped_column(String(64))
     head_node_seq: Mapped[int] = mapped_column(BigInteger)
     last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -591,6 +593,8 @@ class ChatSession(Base):
 
     __table_args__ = (
         UniqueConstraint("workspace_id", "node_id", "provider", "external_session_id", name="uq_chat_sessions_node_session"),
+        CheckConstraint("kind IN ('chat', 'orch')", name="ck_chat_sessions_kind"),
+        Index("ix_chat_sessions_workspace_kind", "workspace_id", "kind"),
         Index("ix_chat_sessions_workspace_last_turn", workspace_id, last_turn_at.desc()),
     )
 
