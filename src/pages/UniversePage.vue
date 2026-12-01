@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import OpusIcon from '../components/ui/OpusIcon.vue'
+import { desktopPlatform } from '../desktop/platform'
 import { useFleetStore } from '../stores/fleet'
 import {
   PROVIDER_COLORS,
   buildLiveFleetUniverse,
   bulletEase,
-  createDemoUniverse,
   getMoonPosition,
   getPlanetPosition,
   parabolaPoint,
@@ -114,7 +114,7 @@ let rawPointerX = 0
 let rawPointerY = 0
 let pointerInside = false
 
-const isLiveMultiNode = computed(() => fleet.nodes.length >= 2)
+const hasNodes = computed(() => fleet.nodes.length >= 1)
 
 function bumpUi() {
   uiTick.value++
@@ -127,6 +127,9 @@ function computeOverviewCamera(): CameraState {
   const fitY = (viewH - padY) / 435
   const minZ = props.mobile ? 0.42 : 0.58
   const zoom = Math.max(minZ, Math.min(1.32, Math.min(fitX, fitY)))
+  if (stars.value.length === 1) {
+    return { x: stars.value[0].x, y: stars.value[0].y, zoom }
+  }
   // 手机端底部有悬浮 TabBar，略微下移世界中心让星系落在上方可视区正中
   return { x: -42, y: props.mobile ? 32 : 2, zoom }
 }
@@ -154,15 +157,16 @@ function focusCamera(mode: 'overview' | string, immediate = false) {
 }
 
 function loadUniverseData(immediateCam = false) {
-  const data = isLiveMultiNode.value
-    ? buildLiveFleetUniverse(
-        fleet.nodes,
-        fleet.sessionsByKey,
-        fleet.messagesBySession,
-        fleet.runningBySession,
-        fleet.pendingApprovalsList,
-      )
-    : createDemoUniverse()
+  const data = buildLiveFleetUniverse(
+    fleet.nodes,
+    fleet.sessionsByKey,
+    fleet.messagesBySession,
+    fleet.runningBySession,
+    fleet.pendingApprovalsList,
+  )
+  const keepPlanetOpen = popoverOpen.value && selectedType.value === 'planet'
+    && data.stars.length === stars.value.length
+    && data.planets.some(planet => planet.id === selectedId.value)
   stars.value = data.stars
   planets.value = data.planets
   client.value = data.client
@@ -170,11 +174,13 @@ function loadUniverseData(immediateCam = false) {
   bullets.length = 0
   ripples.length = 0
   sparks.length = 0
-  selectedType.value = data.planets.length ? 'planet' : 'star'
-  selectedId.value = data.planets[0]?.id ?? data.stars[0]?.id ?? ''
-  selectedParentId.value = null
-  popoverOpen.value = false
-  focusCamera('overview', immediateCam)
+  if (!keepPlanetOpen) {
+    selectedType.value = data.planets.length ? 'planet' : 'star'
+    selectedId.value = data.planets[0]?.id ?? data.stars[0]?.id ?? ''
+    selectedParentId.value = null
+    closePopover()
+    focusCamera('overview', immediateCam)
+  }
   bumpUi()
 }
 
@@ -183,11 +189,17 @@ watch(() => props.reducedMotion, value => {
 })
 
 watch(
-  () => [fleet.nodes.length, Object.keys(fleet.sessionsByKey).length, fleet.pendingApprovalsList.length],
-  () => {
-    if (isLiveMultiNode.value) loadUniverseData()
-  },
+  [() => fleet.nodes.slice(), () => Object.keys(fleet.sessionsByKey), () => fleet.pendingApprovalsList.slice()],
+  () => loadUniverseData(),
 )
+
+watch(() => ({ ...fleet.runningBySession }), (running, previous) => {
+  for (const planet of planets.value) {
+    const key = planet.realSessionKey
+    if (planet.gate?.state === 'open' || Boolean(running[key]) === Boolean(previous[key])) continue
+    planet.status = running[key] ? 'running' : 'idle'
+  }
+})
 
 const activePlanet = computed<UniversePlanet | undefined>(() => {
   void uiTick.value
@@ -402,24 +414,26 @@ function fireBullet(opts: {
   })
 }
 
-function sendMessageToPlanet(planet: UniversePlanet, text: string, boostAmount = 6, autoClose = false) {
+async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
   const star = stars.value.find(s => s.id === planet.starId)
   if (!star) return
+  try {
+    await fleet.sendPromptToSpecificSession(planet.realSessionKey, text)
+  } catch (error) {
+    emit('action', error instanceof Error ? error.message : '发送指令失败')
+    return
+  }
   const orb = star.agentOrbits.find(o => o.provider === planet.provider)
 
   client.value.pulse = 1
   planet.messages.push({ role: 'user', text })
 
   if (orb) {
-    orb.requests += boostAmount
+    orb.requests += 6
     syncOrbitRanks(star)
   }
 
-  if (isLiveMultiNode.value && planet.realSessionKey && star.online) {
-    void fleet.sendPromptToSpecificSession(planet.realSessionKey, text)
-  }
-
-  if (autoClose) closePopover()
+  closePopover()
 
   const bColor = star.online ? (orb?.colorHex || palette.accent) : palette.warn
   applyMuzzleRecoil('client', core.value, bColor)
@@ -440,7 +454,7 @@ function sendMessageToPlanet(planet: UniversePlanet, text: string, boostAmount =
         bend: 0.24,
       },
     })
-    emit('action', `${star.name} 离线，指令已暂存 Core 队列`)
+    emit('action', `${star.name} 离线，指令已加入待发队列`)
     bumpUi()
     return
   }
@@ -466,7 +480,7 @@ function handleSubmitMessage() {
   const txt = draftMessage.value.trim()
   if (!txt || !activePlanet.value) return
   draftMessage.value = ''
-  sendMessageToPlanet(activePlanet.value, txt, 6, true)
+  void sendMessageToPlanet(activePlanet.value, txt)
 }
 
 function onBulletHit(b: TracerBullet) {
@@ -510,28 +524,6 @@ function onBulletHit(b: TracerBullet) {
   p.hitPop = 1
   spawnRipple(pp.x, pp.y, b.color, 20)
   emitImpactSparks(pp.x, pp.y, pp.x - tail.x, pp.y - tail.y, b.color, 5)
-
-  if (b.kind === 'prompt' || b.kind === 'outbox') {
-    p.status = 'running'
-    if (!isLiveMultiNode.value) {
-      p.messages.push({ role: 'assistant', tool: '已受理', text: `已收到「${b.text}」，正在执行…` })
-      window.setTimeout(() => fireBullet({
-        kind: 'reply',
-        fromPt: getPlanetPosition(stars.value, p),
-        toCore: true,
-        color: palette.ok,
-        relay: { kind: 'reply', toClient: true, color: palette.ok, bend: -0.18 },
-      }), 140)
-      window.setTimeout(() => fireBullet({
-        kind: 'reply',
-        fromPt: getPlanetPosition(stars.value, p),
-        toCore: true,
-        color: palette.ok,
-        relay: { kind: 'reply', toClient: true, color: palette.ok, bend: -0.18 },
-      }), 340)
-    }
-    bumpUi()
-  }
 }
 
 function recallMoon(planet: UniversePlanet, moonId: string) {
@@ -603,7 +595,7 @@ function focusNextGate() {
 
 function openInRealChat() {
   const p = activePlanet.value
-  if (p?.realSessionKey) {
+  if (p) {
     void fleet.activateSession(p.realSessionKey)
   }
   emit('navigate', 'Chat')
@@ -1059,7 +1051,7 @@ function tick(now: number) {
   pointerField.x += (rawPointerX - pointerField.x) * Math.min(1, dt * 11)
   pointerField.y += (rawPointerY - pointerField.y) * Math.min(1, dt * 11)
 
-  const ctx = canvasEl.value?.getContext('2d')
+  const ctx = hasNodes.value ? canvasEl.value?.getContext('2d') : null
   if (ctx) {
     renderUniverseFrame(
       ctx,
@@ -1094,6 +1086,10 @@ onMounted(() => {
   palette = readStudioloPalette()
   resizeCanvas()
   loadUniverseData(true)
+  if (desktopPlatform() === 'web') {
+    if (!hasNodes.value && !fleet.nodesLoading) void fleet.loadNodes()
+    fleet.connectSocket()
+  }
 
   if (viewportEl.value) {
     resizeObserver = new ResizeObserver(resizeCanvas)
@@ -1131,6 +1127,7 @@ onUnmounted(() => {
 <template>
   <div ref="viewportEl" class="universe-stage" :class="{ 'is-mobile': mobile }">
     <canvas
+      v-show="hasNodes"
       ref="canvasEl"
       class="universe-canvas"
       :class="{ 'is-pointer': hoveringEntity }"
@@ -1142,6 +1139,11 @@ onUnmounted(() => {
       @dblclick="onDoubleClick"
       @wheel.prevent="onWheel"
     />
+
+    <div v-if="!hasNodes" class="universe-empty">
+      <p>还没有接入任何节点</p>
+      <button type="button" class="sp-btn sp-btn--primary" @click="emit('navigate', 'Devices')">前往设备页接入节点</button>
+    </div>
 
     <!-- 左上角极简视角浮片 -->
     <div v-if="stars.length" class="hud-tl">
@@ -1160,7 +1162,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 左下角极简缩放与动效开关（手机端打开底卡时避让） -->
-    <div v-if="!(mobile && popoverOpen)" class="hud-bl">
+    <div v-if="hasNodes && !(mobile && popoverOpen)" class="hud-bl">
       <div class="hud-pill">
         <button type="button" aria-label="缩小" @click="targetCam.zoom = Math.max(mobile ? 0.4 : 0.52, targetCam.zoom * 0.82)">−</button>
         <button type="button" aria-label="全景居中" @click="focusCamera('overview')">◎</button>
@@ -1200,8 +1202,8 @@ onUnmounted(() => {
           <header class="sp-head">
             <span class="sp-dot" :style="{ background: activeOrbit?.colorHex || 'var(--accent)' }" />
             <div class="sp-head__copy">
-              <div class="sp-title">{{ activePlanet.name }}</div>
-              <div class="sp-sub">{{ activeStar.name }} · {{ activeOrbit?.requests ?? 0 }} req</div>
+              <div class="sp-title" :title="activePlanet.title">{{ activePlanet.title }}</div>
+              <div class="sp-sub">{{ activePlanet.name }}<template v-if="activePlanet.status === 'running'"> · 运行中</template> · {{ activeStar.name }} · {{ activeOrbit?.requests ?? 0 }} req</div>
             </div>
             <button type="button" class="sp-icon-btn" title="进入 Agent 对话页" aria-label="进入 Agent 对话页" @click="openInRealChat">
               <OpusIcon name="external" />
@@ -1211,16 +1213,19 @@ onUnmounted(() => {
             </button>
           </header>
 
-          <div v-if="activePlanet.status === 'gate' && activePlanet.gate?.state === 'open'" class="sp-gate">
-            <div class="sp-gate__title">⚠ {{ activePlanet.gate.label }}</div>
-            <div class="sp-gate__cmd">{{ activePlanet.gate.command }}</div>
-            <div class="sp-gate__btns">
-              <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(activePlanet, true)">批准放行</button>
-              <button type="button" class="sp-btn" @click="resolveGate(activePlanet, false)">拒绝</button>
+          <div v-if="activePlanet.status === 'gate' && activePlanet.gate?.state === 'open'" class="sp-gates">
+            <div v-for="gate in activePlanet.gates" :key="gate.id" class="sp-gate">
+              <div class="sp-gate__title">⚠ {{ gate.label }}</div>
+              <div class="sp-gate__cmd">{{ gate.command }}</div>
+              <div v-if="gate.id === activePlanet.gate.id" class="sp-gate__btns">
+                <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(activePlanet, true)">批准放行</button>
+                <button type="button" class="sp-btn" @click="resolveGate(activePlanet, false)">拒绝</button>
+              </div>
             </div>
           </div>
 
           <div v-else class="sp-summary">
+            <span v-if="!latestMessages.length" class="sp-summary__text">暂无消息历史</span>
             <div v-for="(msg, i) in latestMessages" :key="i" class="sp-summary__line">
               <span class="sp-summary__role">{{ msg.role === 'user' ? '你' : (msg.tool || 'Agent') }}</span>
               <span class="sp-summary__text">{{ msg.text }}</span>
@@ -1346,6 +1351,20 @@ onUnmounted(() => {
 
 .universe-canvas:active {
   cursor: grabbing;
+}
+
+.universe-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.universe-empty p {
+  margin: 0;
 }
 
 .hud-tl {
@@ -1520,6 +1539,7 @@ onUnmounted(() => {
   backdrop-filter: blur(16px);
   box-shadow: 0 12px 34px rgba(0, 0, 0, 0.12);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
   font-size: calc(12px * var(--fs, 1));
 }
@@ -1604,7 +1624,15 @@ onUnmounted(() => {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
   overflow: hidden;
+}
+
+.sp-gates {
+  display: grid;
+  gap: 6px;
+  max-height: min(40vh, 240px);
+  overflow-y: auto;
 }
 
 .sp-gate {
