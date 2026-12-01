@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -22,6 +23,8 @@ from .api.websites import router as websites_router
 from .api.agent_actions import router as agent_actions_router
 from .fleet.routes import router as fleet_router, ws_router as fleet_ws_router
 from .fleet.media import MediaRelay
+from .orch.leases import run_lease_reaper
+from .orch.routes import router as orch_router
 from .space.routes import router as space_router
 from .scheduler.routes import router as scheduler_router
 from .realtime.events import Event
@@ -45,11 +48,14 @@ async def lifespan(_app: FastAPI):
     logger.info("Database migrations completed")
     coordinator = None
     automation = None
+    lease_reaper = None
+    stop_lease_reaper = asyncio.Event()
     if runtime_config.mode == "core":
         from .automation.engine import AutomationEngine
         automation = AutomationEngine(SessionLocal)
         _app.state.automation_engine = automation
         automation.start()
+        lease_reaper = asyncio.create_task(run_lease_reaper(SessionLocal, stop_lease_reaper))
     if runtime_config.mode == "local":
         # The Desktop sidecar runs a single Uvicorn worker. Scheduling belongs
         # to this lifespan, never to imports or a separate daemon process.
@@ -60,6 +66,9 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if lease_reaper is not None:
+            stop_lease_reaper.set()
+            await lease_reaper
         for transfer_id in list(_app.state.hermes_media.transfers):
             _app.state.hermes_media.discard(transfer_id)
         if automation is not None:
@@ -94,6 +103,7 @@ for router in (
     v1_data_router, v1_automation_router, automation_client_router, automation_event_router, settings.router, ledger.router,
     workspace.router, clients.router, client_runtime.router, core.router, sync.router, agent_actions_router,
     fleet_router, fleet_ws_router, space_router, client_space_reads_router, core_space_reads_router, scheduler_router,
+    orch_router,
 ):
     app.include_router(router)
 

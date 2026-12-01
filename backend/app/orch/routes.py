@@ -1,0 +1,110 @@
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..database import get_db
+from ..models import User, utcnow
+from ..runtime_mode import require_core_mode
+from ..security import current_user
+from ..tenancy import apply_workspace_scope, workspace_scope
+from ..workspaces import get_personal_workspace
+from . import service
+from .models import OrchDispatch, OrchGate
+from .schemas import CancelRunResult, DispatchOut, GateDecision, GateOut, RunInput, RunList, RunOut, RunStatus, RunTree, TaskOut
+from .state import transition_gate
+
+
+router = APIRouter(prefix="/api/v1/fleet/orch", tags=["orchestration"], dependencies=[Depends(require_core_mode)])
+
+
+@contextmanager
+def _workspace_session(db: Session, user: User) -> Iterator[str]:
+    workspace_id = get_personal_workspace(db, user).id
+    with workspace_scope(workspace_id):
+        # JWT authentication already opened the transaction.
+        apply_workspace_scope(db.connection())
+        yield workspace_id
+
+
+@router.post("/runs", response_model=RunOut, status_code=201, responses={200: {"model": RunOut}})
+def create_run(payload: RunInput, response: Response, user: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        run, created = service.create_run(db, workspace_id, user.id, payload)
+        if created:
+            db.commit()
+        else:
+            response.status_code = 200
+        return RunOut.model_validate(run)
+
+
+@router.get("/runs", response_model=RunList)
+def list_runs(status: RunStatus | None = None, limit: int = Query(default=50, ge=1, le=100),
+              cursor: str | None = Query(default=None, max_length=36),
+              user: User = Depends(current_user), db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        after = None
+        if cursor is not None:
+            after = service.get_run(db, workspace_id, cursor)
+            if after is None:
+                raise HTTPException(422, "Invalid run cursor")
+        runs, next_cursor = service.list_runs(db, workspace_id, status, limit, after)
+        return RunList(items=[RunOut.model_validate(run) for run in runs], next_cursor=next_cursor)
+
+
+@router.get("/runs/{run_id}", response_model=RunTree)
+def get_run(run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        run = service.get_run(db, workspace_id, run_id)
+        if run is None:
+            raise HTTPException(404, "Run not found")
+
+        dispatches: dict[str, list[DispatchOut]] = defaultdict(list)
+        for dispatch in db.scalars(service.dispatches_for_run(run).order_by(OrchDispatch.attempt, OrchDispatch.id)):
+            dispatches[dispatch.task_id].append(DispatchOut.model_validate(dispatch))
+
+        tasks = []
+        for task in service.tasks_for_run(db, run):
+            task_out = TaskOut.model_validate(task)
+            task_out.dispatches = dispatches[task.id]
+            tasks.append(task_out)
+
+        gates = db.scalars(service.gates_for_run(run).order_by(OrchGate.created_at, OrchGate.id))
+        return RunTree(run=RunOut.model_validate(run), tasks=tasks,
+                       gates=[GateOut.model_validate(gate) for gate in gates])
+
+
+@router.post("/runs/{run_id}/cancel", response_model=CancelRunResult)
+def cancel_run(run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        run = service.get_run(db, workspace_id, run_id, lock=True)
+        if run is None:
+            raise HTTPException(404, "Run not found")
+        changed = service.cancel_run(db, run)
+        if changed:
+            db.commit()
+        return CancelRunResult(run=RunOut.model_validate(run), changed=changed)
+
+
+@router.post("/gates/{gate_id}/decide", response_model=GateOut)
+def decide_gate(gate_id: str, payload: GateDecision, user: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        gate = db.scalar(select(OrchGate).where(
+            OrchGate.workspace_id == workspace_id, OrchGate.id == gate_id,
+        ).with_for_update())
+        if gate is None:
+            raise HTTPException(404, "Gate not found")
+        if gate.status != "pending":
+            raise HTTPException(409, "Gate is no longer pending")
+
+        status = "approved" if payload.decision == "approve" else "denied"
+        transition_gate(gate, status, utcnow(), f"gate_{status}")
+        gate.decision_by = user.id
+        gate.decision_note = payload.note
+        db.commit()
+        return GateOut.model_validate(gate)
