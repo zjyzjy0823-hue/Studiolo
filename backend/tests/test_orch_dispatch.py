@@ -105,7 +105,8 @@ def test_create_run_dispatches_with_expected_frame(orch_client, owner, node, hub
     assert now + timedelta(seconds=600) <= expires_at <= utcnow() + timedelta(seconds=600)
     expected = {"type": "orch.dispatch", "requestId": dispatch["id"], "runId": run["id"], "taskId": task["id"],
                 "dispatchId": dispatch["id"], "attempt": 1, "provider": "hermes", "prompt": "Check the build",
-                "cwd": "/work/repo", "leaseSeconds": 600}
+                "cwd": "/work/repo", "leaseSeconds": 600,
+                "taskKey": task["key"], "taskTitle": task["title"]}
     assert hub.calls == [(run["workspaceId"], node[0], expected, 30)]
     assert create(orch_client, owner, [task_for(node[0])], clientRunKey="valid").status_code == 200
     assert len(hub.calls) == 1

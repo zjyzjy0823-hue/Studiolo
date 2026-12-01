@@ -1870,6 +1870,8 @@ class AgentNodeDaemon:
                 )
             elif cmd == "sessions.list":
                 items = await adapter.list_sessions(page=int(frame.get("page") or 1), limit=int(frame.get("limit") or 30))
+                if frame.get("includeOrch") is not True:
+                    items = [row for row in items if not str(row.get("title") or "").startswith("[orch:")]
                 projects: dict[Path, dict[str, str]] = {}
                 items = await asyncio.to_thread(lambda: [self._remember_session_checkout(provider, row, projects=projects) for row in items])
                 await send_back({"type": "SessionsSnapshot", "provider": provider, "sessions": items})

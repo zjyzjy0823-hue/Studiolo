@@ -105,6 +105,7 @@ async def dispatch_ready_tasks(db: Session, run: OrchRun, *, hub, now: datetime 
             reply = await hub.call_node_rpc(workspace_id, node_id, {
                 "type": "orch.dispatch", "requestId": dispatch.id,
                 "runId": run_id, "taskId": task.id, "dispatchId": dispatch.id, "attempt": dispatch.attempt,
+                "taskKey": task.task_key, "taskTitle": task.title,
                 "provider": provider, "prompt": prompt if isinstance(prompt, str) else task.title,
                 "cwd": cwd if isinstance(cwd, str) else None, "leaseSeconds": LEASE_SECONDS,
             }, timeout=30)
