@@ -79,6 +79,12 @@ export interface OrchRunDetail {
   gates: OrchGate[]
 }
 
+export interface OrchRetryResult {
+  changed: boolean
+  runId: string
+  taskIds: string[]
+}
+
 const base = '/api/v1/fleet/orch'
 
 function coreRoute() {
@@ -104,6 +110,16 @@ export async function getRun(id: string, signal?: AbortSignal): Promise<OrchRunD
 export async function cancelRun(id: string): Promise<void> {
   const { token, origin } = coreRoute()
   await apiResponse(`${base}/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, token, origin)
+}
+
+export async function retryRun(id: string): Promise<OrchRetryResult> {
+  const { token, origin } = coreRoute()
+  return apiRequest<OrchRetryResult>(`${base}/runs/${encodeURIComponent(id)}/retry`, { method: 'POST' }, token, origin)
+}
+
+export async function retryTask(id: string): Promise<OrchRetryResult> {
+  const { token, origin } = coreRoute()
+  return apiRequest<OrchRetryResult>(`${base}/tasks/${encodeURIComponent(id)}/retry`, { method: 'POST' }, token, origin)
 }
 
 export async function decideGate(id: string, decision: GateDecision, note?: string): Promise<void> {

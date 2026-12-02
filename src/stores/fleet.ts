@@ -820,7 +820,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     const channel = new Channel<{ action: 'open' | 'allow_once' | 'deny'; callId?: string; sessionKey?: string }>()
     channel.onmessage = ({ action, callId, sessionKey: target }) => {
       const card = callId ? pendingApprovalsByCall.value[callId] : undefined
-      if (card?.decision === 'pending' && action !== 'open' && wsState.value === 'online') respondPermission(card.callId, action)
+      if (card?.decision === 'pending' && action !== 'open' && wsState.value === 'online') {
+        try { respondPermission(card.callId, action) } catch { /* lastError already recorded */ }
+      }
       openNotifiedSession(card ? sessionKey(card.nodeId, card.provider, card.sessionId) : target)
     }
     void androidInvoke('android_listen_fleet_approval', { channel }).catch(() => {})
@@ -2970,6 +2972,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...(nextMedia ? { media: nextMedia } : {}),
         }
       }, isActiveRun)
+      if (frame.callId && pendingApprovalsByCall.value[frame.callId] && (frame.decision || finished)) {
+        settleApproval(frame.callId, frame.decision)
+      }
       if (refreshActivity) void refreshSessionActivity(sKey, true)
       if (etype === 'ToolCallUpdate' && frame.callId?.startsWith('proc-') && frame.status === 'completed'
         && !isActiveRun && autoSummarizeEnabled.value) {
@@ -3401,6 +3406,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         approvals: [...(msg.approvals ?? []).filter(approval => approval.callId !== card.callId), card],
       }))
       if (!wasPending) notifyBackgroundEvent('Studiolo 待执行审批', '有待审批请求', 'approval', true, sKey)
+      return
+    }
+
+    if ((etype === 'PermissionResolved' || etype === 'ApprovalResolved') && frame.callId) {
+      settleApproval(frame.callId, frame.decision)
       return
     }
 
@@ -4893,12 +4903,12 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     cancelSessionRun(activeSessionKey.value)
   }
 
-  function respondPermission(callId: string, decision: ApprovalDecision) {
+  function settleApproval(callId: string, decision?: ApprovalDecision) {
     const card = pendingApprovalsByCall.value[callId]
-    if (!card || card.decision !== 'pending') return
-    if (!sendWsCommand({ type: 'permission.respond', nodeId: card.nodeId, provider: card.provider, callId, decision })) return
-    const updatedCard: PermissionRequestCard = { ...card, decision }
-    pendingApprovalsByCall.value = { ...pendingApprovalsByCall.value, [callId]: updatedCard }
+    if (!card) return
+    const nextApprovals = { ...pendingApprovalsByCall.value }
+    delete nextApprovals[callId]
+    pendingApprovalsByCall.value = nextApprovals
 
     const sKey = sessionKey(card.nodeId, card.provider, card.sessionId)
     const list = messagesBySession.value[sKey]
@@ -4909,13 +4919,28 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           m.approvals?.some(a => a.callId === callId)
             ? {
                 ...m,
-                approvals: m.approvals.map(a => (a.callId === callId ? updatedCard : a)),
+                approvals: decision
+                  ? m.approvals.map(a => (a.callId === callId ? { ...a, decision } : a))
+                  : m.approvals.filter(a => a.callId !== callId),
               }
             : m,
         ),
       }
     }
+  }
 
+  function respondPermission(callId: string, decision: ApprovalDecision) {
+    const card = pendingApprovalsByCall.value[callId]
+    if (!card || card.decision !== 'pending') return
+    if (wsState.value !== 'online') {
+      const message = '节点连接不可用，无法提交审批'
+      lastError.value = message
+      throw new Error(message)
+    }
+    lastError.value = null
+    if (!sendWsCommand({ type: 'permission.respond', nodeId: card.nodeId, provider: card.provider, callId, decision })) {
+      throw new Error(lastError.value || '节点连接不可用，无法提交审批')
+    }
   }
 
   function dismissSessionApprovals(sKey: string, keep = new Set<string | undefined>()) {

@@ -77,21 +77,33 @@ import {
   switchMessageBranch,
 } from '../src/services/chatHelpers.ts'
 import {
+  ANCHOR_PLANET_RADIUS,
+  FULL_PLANET_RADIUS,
+  MAX_EXTRA_SESSIONS_PER_ORBIT,
   ORBIT_SLOTS,
-  PLAIN_ORBIT_SPEED,
-  PLAIN_PLANET_RADIUS,
+  PROVIDER_COLORS,
+  PROVIDER_COLORS_LIGHT,
+  REPLY_BULLET_THROTTLE_MS,
   RUN_WINDOW,
   SESSION_WINDOW,
+  allowThrottledSessionReply,
   buildLiveFleetUniverse,
+  collectFocusableBodies,
+  diffNewAssistantMessageSessions,
   getPlanetPosition,
+  getProviderColor,
   getRunOrbitRadius,
   hasPendingGate,
+  hasRetryableTasks,
+  isRetryableTask,
   planRunDetailRefresh,
   projectOrchRun,
   projectRunPlanets,
   selectVisibleRuns,
   selectVisibleSessions,
+  syncEqualSpacing,
 } from '../src/components/universe/universeModel.ts'
+import { contrastRatio } from '../src/theme/registry.ts'
 
 test('a delivery receipt advances only for the current user turn with actual reply content', () => {
   const messages = [
@@ -2822,7 +2834,7 @@ test('空间视图待审批 Run 永远可见、优先占位，且首屏补拉详
   assert.deepEqual(priorityPlan.immediate, ['active-run', 'recent-ended', 'old-ended'])
 })
 
-test('空间视图休眠素球留在各自 provider 轨道占位：有活跃不画休眠，无活跃每轨仅 1 颗最近素球', () => {
+test('空间视图轨道锚点：每条 (nodeId, provider) 轨道常驻最近 1 条锚点，24h 内每组最多再加 5 颗，已装无会话也有轨道', () => {
   const now = Date.parse('2026-12-02T12:00:00Z')
   const makeEntry = (id, nodeId, provider, activityAt) => ({
     id,
@@ -2830,108 +2842,138 @@ test('空间视图休眠素球留在各自 provider 轨道占位：有活跃不�
     session: { nodeId, provider, sessionId: id, title: id },
   })
 
-  // 1. 同一轨道有活跃会话时，其余休眠会话一律不画（计入 archivedCount）；
-  //    无活跃会话的轨道，只取最近 1 条休眠会话作素球占位；
-  //    alias（openclaw -> hermes，dsh -> claude）与对应主 provider 共用同一轨道；
-  //    多节点之间按 (nodeId, provider) 隔离，不再受全局 8 颗上限限制。
+  // 1. selectVisibleSessions：
+  //    - 按 (nodeId, provider) 分组（alias：openclaw -> hermes，dsh -> claude）
+  //    - 每组无条件保留最近 1 条作为锚点（无论多久以前）
+  //    - 其余取 24h 内有活动的按时间倒序，每组最多再加 5 条
+  //    - 其余全部计入 archivedCount
   const sessions = [
-    // node-1: hermes 有 2 条活跃 + 2 条休眠（含 openclaw 别名）→ 休眠全不画
-    makeEntry('n1-hermes-active-1', 'node-1', 'hermes', now - 10 * 60_000),
-    makeEntry('n1-openclaw-active-2', 'node-1', 'openclaw', now - 20 * 60_000),
-    makeEntry('n1-hermes-dormant-1', 'node-1', 'hermes', now - SESSION_WINDOW - 10_000),
-    makeEntry('n1-openclaw-dormant-2', 'node-1', 'openclaw', now - SESSION_WINDOW - 20_000),
-    // node-1: codex 有 1 条活跃 + 1 条休眠 → 休眠不画
-    makeEntry('n1-codex-active-1', 'node-1', 'codex', now - 30 * 60_000),
-    makeEntry('n1-codex-dormant-1', 'node-1', 'codex', now - SESSION_WINDOW - 30_000),
-    // node-1: opencode 无活跃 + 3 条休眠 → 仅最近 1 条作素球
-    makeEntry('n1-opencode-dormant-old', 'node-1', 'opencode', now - SESSION_WINDOW - 300_000),
-    makeEntry('n1-opencode-dormant-newest', 'node-1', 'opencode', now - SESSION_WINDOW - 60_000),
-    makeEntry('n1-opencode-dormant-mid', 'node-1', 'opencode', now - SESSION_WINDOW - 120_000),
-    // node-1: dsh/claude 无活跃 + 2 条休眠 → 仅最近 1 条作素球
-    makeEntry('n1-dsh-dormant-old', 'node-1', 'dsh', now - SESSION_WINDOW - 500_000),
-    makeEntry('n1-dsh-dormant-newest', 'node-1', 'dsh', now - SESSION_WINDOW - 90_000),
-    // node-2: 4 条轨道全部休眠（不受 node-1 活跃影响）→ 4 条轨道各 1 颗素球
-    makeEntry('n2-hermes-dormant', 'node-2', 'hermes', now - SESSION_WINDOW - 10_000),
-    makeEntry('n2-codex-dormant', 'node-2', 'codex', now - SESSION_WINDOW - 20_000),
-    makeEntry('n2-opencode-dormant', 'node-2', 'opencode', now - SESSION_WINDOW - 30_000),
-    makeEntry('n2-dsh-dormant', 'node-2', 'dsh', now - SESSION_WINDOW - 40_000),
-    // node-3: 再补 4 条休眠轨道，验证不再被旧的“最多 8 颗”全局上限截断（共 2 + 4 + 4 = 10 颗）
-    makeEntry('n3-hermes-dormant', 'node-3', 'hermes', now - SESSION_WINDOW - 50_000),
-    makeEntry('n3-codex-dormant', 'node-3', 'codex', now - SESSION_WINDOW - 60_000),
-    makeEntry('n3-opencode-dormant', 'node-3', 'opencode', now - SESSION_WINDOW - 70_000),
-    makeEntry('n3-dsh-dormant', 'node-3', 'dsh', now - SESSION_WINDOW - 80_000),
+    // node-1: hermes 有 7 条 24h 内会话（含 openclaw 别名）+ 1 条超 24h
+    // → 锚点 1 条（最新）+ 额外 5 条（第 2~6 条），第 7 条与超 24h 的第 8 条计入 archived（共 2 条 archived）
+    makeEntry('n1-h-1', 'node-1', 'hermes', now - 1 * 60_000),
+    makeEntry('n1-h-2', 'node-1', 'openclaw', now - 2 * 60_000),
+    makeEntry('n1-h-3', 'node-1', 'hermes', now - 3 * 60_000),
+    makeEntry('n1-h-4', 'node-1', 'openclaw', now - 4 * 60_000),
+    makeEntry('n1-h-5', 'node-1', 'hermes', now - 5 * 60_000),
+    makeEntry('n1-h-6', 'node-1', 'hermes', now - 6 * 60_000),
+    makeEntry('n1-h-7-overflow', 'node-1', 'hermes', now - 7 * 60_000),
+    makeEntry('n1-h-8-old', 'node-1', 'openclaw', now - SESSION_WINDOW - 10_000),
+    // node-1: codex 有 2 条 24h 内 + 1 条超 24h → 锚点 1 条 + 额外 1 条，1 条 archived
+    makeEntry('n1-c-1', 'node-1', 'codex', now - 15 * 60_000),
+    makeEntry('n1-c-2', 'node-1', 'codex', now - 30 * 60_000),
+    makeEntry('n1-c-3-old', 'node-1', 'codex', now - SESSION_WINDOW - 30_000),
+    // node-1: opencode 全超 24h（3 条）→ 最近 1 条无条件做锚点，其余 2 条 archived
+    makeEntry('n1-o-old', 'node-1', 'opencode', now - SESSION_WINDOW - 300_000),
+    makeEntry('n1-o-newest', 'node-1', 'opencode', now - SESSION_WINDOW - 60_000),
+    makeEntry('n1-o-mid', 'node-1', 'opencode', now - SESSION_WINDOW - 120_000),
+    // node-1: dsh/claude 全超 24h（2 条）→ 最近 1 条无条件做锚点，其余 1 条 archived
+    makeEntry('n1-d-old', 'node-1', 'dsh', now - SESSION_WINDOW - 500_000),
+    makeEntry('n1-d-newest', 'node-1', 'dsh', now - SESSION_WINDOW - 90_000),
+    // node-2: 独立于 node-1，hermes 1 条超 24h + codex 2 条 24h 内
+    makeEntry('n2-h-old', 'node-2', 'hermes', now - SESSION_WINDOW * 10),
+    makeEntry('n2-c-1', 'node-2', 'codex', now - 10 * 60_000),
+    makeEntry('n2-c-2', 'node-2', 'codex', now - 20 * 60_000),
   ]
 
   const tiers = selectVisibleSessions(sessions, now)
+  assert.equal(MAX_EXTRA_SESSIONS_PER_ORBIT, 5)
   assert.deepEqual(
-    tiers.full.map(s => s.id),
-    ['n1-hermes-active-1', 'n1-openclaw-active-2', 'n1-codex-active-1'],
+    new Set(tiers.anchor.map(s => s.id)),
+    new Set(['n1-h-1', 'n1-c-1', 'n1-o-newest', 'n1-d-newest', 'n2-h-old', 'n2-c-1']),
   )
   assert.deepEqual(
-    new Set(tiers.plain.map(s => s.id)),
-    new Set([
-      'n1-opencode-dormant-newest',
-      'n1-dsh-dormant-newest',
-      'n2-hermes-dormant',
-      'n2-codex-dormant',
-      'n2-opencode-dormant',
-      'n2-dsh-dormant',
-      'n3-hermes-dormant',
-      'n3-codex-dormant',
-      'n3-opencode-dormant',
-      'n3-dsh-dormant',
-    ]),
+    new Set(tiers.full.map(s => s.id)),
+    new Set(['n1-h-2', 'n1-h-3', 'n1-h-4', 'n1-h-5', 'n1-h-6', 'n1-c-2', 'n2-c-2']),
   )
-  assert.equal(tiers.plain.length, 10)
-  assert.equal(tiers.archivedCount, sessions.length - tiers.full.length - tiers.plain.length)
+  // 2 (n1-h) + 1 (n1-c) + 2 (n1-o) + 1 (n1-d) = 6 archived
+  assert.equal(tiers.archivedCount, 6)
+  assert.equal(tiers.archivedCount, sessions.length - tiers.anchor.length - tiers.full.length)
 
-  // 验证 3~4 秒转 1° 的极慢角速度与素球半径
-  const degPerSec = PLAIN_ORBIT_SPEED * (180 / Math.PI)
-  assert.ok(degPerSec >= 1 / 4 && degPerSec <= 1 / 3)
-  assert.ok(Math.abs(PLAIN_PLANET_RADIUS - 5.5 * 0.8 * 0.9) < 1e-9)
+  // 验证锚点半径为活跃行星的 0.9 倍
+  assert.ok(Math.abs(ANCHOR_PLANET_RADIUS - FULL_PLANET_RADIUS * 0.9) < 1e-9)
 
-  // 2. buildLiveFleetUniverse：素球留在各自的 provider 轨道上，有活跃的轨道不画素球
+  // 2. buildLiveFleetUniverse：
+  //    - 已安装的 4 个 adapter 各有一条轨道（opencode 0 会话也有空锚点）
+  //    - hermes 有 1 锚点 + 2 颗 24h 内额外行星，共 3 颗均匀分布在同轨
+  //    - codex 只有 1 颗锚点且正在运行；dsh 只有 1 颗锚点且处于待审批
   const node = {
     id: 'node-1',
     name: 'Mac-Mini',
     platform: 'darwin',
     status: 'online',
-    adapters: [{ provider: 'hermes' }, { provider: 'codex' }, { provider: 'opencode' }, { provider: 'dsh' }],
+    adapters: [
+      { provider: 'hermes', status: 'ready' },
+      { provider: 'codex', status: 'ready' },
+      { provider: 'opencode', status: 'ready' },
+      { provider: 'dsh', status: 'ready' },
+    ],
   }
-  const fullSessionsByKey = {
-    'node-1::hermes::s-full-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 's-full-1', title: 'Hermes Full' },
-    'node-1::codex::s-full-2': { nodeId: 'node-1', provider: 'codex', sessionId: 's-full-2', title: 'Codex Full' },
+  const anchorSessionsByKey = {
+    'node-1::hermes::h-anchor': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-anchor', title: 'Hermes Last' },
+    'node-1::codex::c-anchor': { nodeId: 'node-1', provider: 'codex', sessionId: 'c-anchor', title: 'Codex Running' },
+    'node-1::dsh::d-anchor': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-anchor', title: 'Claude Gate' },
   }
-  const plainSessionsByKey = {
-    // 这两条所在轨道已有活跃会话，应被忽略不画
-    'node-1::hermes::p-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'p-1', title: 'Plain Hermes' },
-    'node-1::codex::p-2': { nodeId: 'node-1', provider: 'codex', sessionId: 'p-2', title: 'Plain Codex' },
-    // 这两条所在轨道无活跃会话，每条轨道各放 1 颗素球；同轨多条休眠只取 1 颗
-    'node-1::opencode::p-3': { nodeId: 'node-1', provider: 'opencode', sessionId: 'p-3', title: 'Plain OpenCode 1' },
-    'node-1::opencode::p-3b': { nodeId: 'node-1', provider: 'opencode', sessionId: 'p-3b', title: 'Plain OpenCode 2' },
-    'node-1::dsh::p-4': { nodeId: 'node-1', provider: 'dsh', sessionId: 'p-4', title: 'Plain Claude' },
+  const extraSessionsByKey = {
+    'node-1::hermes::h-extra-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra-1', title: 'Hermes Extra 1' },
+    'node-1::hermes::h-extra-2': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra-2', title: 'Hermes Extra 2' },
   }
 
   const { stars, planets } = buildLiveFleetUniverse(
     [node],
-    fullSessionsByKey,
+    extraSessionsByKey,
     {},
-    {},
+    { 'node-1::codex::c-anchor': 'run-1' },
+    [{
+      callId: 'gate-1',
+      nodeId: 'node-1',
+      provider: 'dsh',
+      sessionId: 'd-anchor',
+      title: '执行命令',
+      command: 'rm -rf tmp',
+      risk: 'high',
+      decision: 'pending',
+      createdAt: now,
+    }],
     [],
-    [],
-    plainSessionsByKey,
+    anchorSessionsByKey,
   )
   const [star] = stars
   assert.equal(star.agentOrbits.length, 4)
   assert.deepEqual(star.agentOrbits.map(o => o.targetR).sort((a, b) => a - b), [...ORBIT_SLOTS])
 
+  const anchorPlanets = planets.filter(p => p.sessionTier === 'anchor')
   const fullPlanets = planets.filter(p => p.sessionTier === 'full')
-  const plainPlanets = planets.filter(p => p.sessionTier === 'plain')
+  assert.equal(anchorPlanets.length, 4)
   assert.equal(fullPlanets.length, 2)
-  assert.equal(plainPlanets.length, 2)
-  assert.deepEqual(new Set(plainPlanets.map(p => p.provider)), new Set(['opencode', 'claude']))
+  assert.deepEqual(new Set(anchorPlanets.map(p => p.provider)), new Set(['hermes', 'codex', 'opencode', 'claude']))
 
-  // 4 条轨道上每条都至少有 1 颗星体（无空轨），且每颗素球严格落在自己 provider 轨道半径上
+  // opencode 无会话：生成无标题的已安装 agent 锚点
+  const opencodeAnchor = anchorPlanets.find(p => p.provider === 'opencode')
+  assert.ok(opencodeAnchor)
+  assert.equal(opencodeAnchor.realSessionKey, '')
+  assert.equal(opencodeAnchor.title, '')
+  assert.equal(opencodeAnchor.status, 'idle')
+  assert.equal(opencodeAnchor.radius, ANCHOR_PLANET_RADIUS)
+
+  // codex 锚点保留 running 状态；claude 锚点保留 gate 状态
+  const codexAnchor = anchorPlanets.find(p => p.provider === 'codex')
+  assert.equal(codexAnchor?.status, 'running')
+  assert.equal(codexAnchor?.title, 'Codex Running')
+  const claudeAnchor = anchorPlanets.find(p => p.provider === 'claude')
+  assert.equal(claudeAnchor?.status, 'gate')
+  assert.equal(claudeAnchor?.title, 'Claude Gate')
+
+  // hermes 轨道共有 1 锚点 + 2 额外行星 = 3 颗，均落在 hermes 轨道半径上且等距分布
+  const hermesOrbit = star.agentOrbits.find(o => o.provider === 'hermes')
+  const hermesPlanets = planets.filter(p => p.kind !== 'run' && p.provider === 'hermes')
+  assert.equal(hermesPlanets.length, 3)
+  assert.equal(hermesPlanets.filter(p => p.sessionTier === 'anchor').length, 1)
+  assert.equal(hermesPlanets.filter(p => p.sessionTier === 'full').length, 2)
+  const hermesAngles = hermesPlanets.map(p => p.angle).sort((a, b) => a - b)
+  assert.ok(Math.abs((hermesAngles[1] - hermesAngles[0]) - (Math.PI * 2) / 3) < 1e-6)
+  assert.ok(Math.abs((hermesAngles[2] - hermesAngles[1]) - (Math.PI * 2) / 3) < 1e-6)
+
+  // 每条轨道上至少有 1 颗带头像的星体（无空轨），且每颗星体严格落在自己轨道半径上
   for (const orbit of star.agentOrbits) {
     const orbitPlanets = planets.filter(p => p.kind !== 'run' && p.starId === star.id && p.provider === orbit.provider)
     assert.ok(orbitPlanets.length >= 1, `轨道 ${orbit.provider} 不应为空`)
@@ -2941,39 +2983,1290 @@ test('空间视图休眠素球留在各自 provider 轨道占位：有活跃不�
       assert.ok(Math.abs(dist - orbit.r) < 1e-6, `行星 ${p.id} 应落在自身轨道半径 ${orbit.r} 上，实际 ${dist}`)
     }
   }
-  for (const p of plainPlanets) {
-    assert.equal(p.radius, PLAIN_PLANET_RADIUS)
-  }
-
-  // Run 轨道仍在最外层 Agent 轨道之外（156 + 48 = 204）
+  assert.ok(hermesOrbit)
   assert.equal(getRunOrbitRadius(star), ORBIT_SLOTS[3] + 48)
 
-  // 3. 全部 4 条轨道均无活跃会话时，4 条轨道各自用 1 颗素球撑着
-  const allDormant = buildLiveFleetUniverse(
-    [node],
+  // 3. 节点装了 4 个 ready adapter 但一条会话都没有 → 仍有 4 条轨道 + 4 颗无标题锚点
+  const zeroSessionUniverse = buildLiveFleetUniverse([node], {}, {}, {}, [], [], {})
+  assert.equal(zeroSessionUniverse.stars[0].agentOrbits.length, 4)
+  assert.equal(zeroSessionUniverse.planets.length, 4)
+  assert.ok(zeroSessionUniverse.planets.every(p => p.sessionTier === 'anchor' && p.title === '' && p.realSessionKey === ''))
+
+  // 4. status !== 'ready' 的 adapter（如 dsh: unavailable / mock: error）不建轨道；全部不可用且无会话时 0 轨道（不造假 hermes 轨）
+  const partialReadyNode = {
+    id: 'node-partial',
+    name: 'Dev-Box',
+    platform: 'linux',
+    status: 'online',
+    adapters: [
+      { provider: 'codex', status: 'ready' },
+      { provider: 'opencode', status: 'ready' },
+      { provider: 'hermes', status: 'ready' },
+      { provider: 'antigravity', status: 'ready' },
+      { provider: 'dsh', status: 'unavailable' },
+      { provider: 'mock', status: 'error' },
+    ],
+  }
+  const partialUniverse = buildLiveFleetUniverse([partialReadyNode], {}, {}, {}, [], [], {})
+  assert.equal(partialUniverse.stars[0].agentOrbits.length, 4)
+  assert.deepEqual(
+    new Set(partialUniverse.stars[0].agentOrbits.map(o => o.provider)),
+    new Set(['codex', 'opencode', 'hermes', 'antigravity']),
+  )
+  assert.equal(partialUniverse.planets.length, 4)
+  for (const orbit of partialUniverse.stars[0].agentOrbits) {
+    assert.ok(
+      partialUniverse.planets.some(p => p.kind !== 'run' && p.starId === 'node-partial' && p.provider === orbit.provider),
+      `轨道 ${orbit.provider} 必须存在行星`,
+    )
+  }
+
+  // 所有 adapter 均不可用且无会话 → 不建任何空轨道，也不伪造 hermes 轨道；且挂载 Run 时不崩溃
+  const noReadyNode = {
+    id: 'node-empty',
+    name: 'Empty-Box',
+    platform: 'linux',
+    status: 'online',
+    adapters: [{ provider: 'dsh', status: 'unavailable' }],
+  }
+  const emptyUniverse = buildLiveFleetUniverse([noReadyNode], {}, {}, {}, [], [], {})
+  assert.equal(emptyUniverse.stars[0].agentOrbits.length, 0)
+  assert.equal(emptyUniverse.planets.length, 0)
+  const runOnEmptyStar = projectRunPlanets(emptyUniverse.stars, [{
+    id: 'run-empty-star',
+    title: 'Run on empty star',
+    status: 'running',
+    activityAt: now,
+    nodeId: 'node-empty',
+    tasks: [],
+  }])
+  assert.equal(runOnEmptyStar.length, 1)
+  assert.equal(runOnEmptyStar[0].starId, 'node-empty')
+
+  // syncEqualSpacing 兜底：存在没有任何非 run 行星的空轨道时必须剪除并重排剩余轨道
+  const starWithGhostOrbit = structuredClone(partialUniverse.stars[0])
+  starWithGhostOrbit.agentOrbits.push({
+    provider: 'claude',
+    label: 'Claude',
+    colorHex: '#d97706',
+    requests: 1,
+    phase: 0,
+    r: 192,
+    targetR: 192,
+    rVel: 0,
+    sweep: 0,
+    speed: 0.08,
+    rank: 4,
+  })
+  syncEqualSpacing([starWithGhostOrbit], partialUniverse.planets)
+  assert.equal(starWithGhostOrbit.agentOrbits.length, 4)
+  assert.equal(starWithGhostOrbit.agentOrbits.some(o => o.provider === 'claude'), false)
+})
+
+test('轨道锚点渲染：在线满饱和与不透明度分档（运行/待审批 1.0、空闲含锚点 0.9、标题 ≥ 0.85）、浅色深一档对比度与离线灰度生效', async t => {
+  const originalPath2D = globalThis.Path2D
+  const originalImage = globalThis.Image
+  const originalDocument = globalThis.document
+  class MockPath2D {
+    constructor(d = '') { this.d = d }
+    moveTo() {}
+    arc() {}
+  }
+  class MockImage {
+    complete = true
+    naturalWidth = 64
+    naturalHeight = 64
+    src = ''
+  }
+  globalThis.Path2D = MockPath2D
+  globalThis.Image = MockImage
+  globalThis.document = {
+    documentElement: { dataset: { fontSize: 'standard', mode: 'light' } },
+    createElement() {
+      return {
+        width: 1,
+        height: 1,
+        getContext() {
+          return {
+            clearRect() {},
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray([120, 120, 120, 255]) }),
+            putImageData() {},
+          }
+        },
+      }
+    },
+  }
+  t.after(() => {
+    if (originalPath2D === undefined) delete globalThis.Path2D
+    else globalThis.Path2D = originalPath2D
+    if (originalImage === undefined) delete globalThis.Image
+    else globalThis.Image = originalImage
+    if (originalDocument === undefined) delete globalThis.document
+    else globalThis.document = originalDocument
+  })
+
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { renderUniverseFrame, readStudioloPalette } = await server.ssrLoadModule('/src/components/universe/universeCanvasRenderer.ts')
+
+  function createRecordingCtx() {
+    const stack = []
+    const events = []
+    let currentArcs = []
+    const state = { globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 1, font: '' }
+    return {
+      events,
+      get globalAlpha() { return state.globalAlpha },
+      set globalAlpha(v) { state.globalAlpha = v },
+      get fillStyle() { return state.fillStyle },
+      set fillStyle(v) { state.fillStyle = v },
+      get strokeStyle() { return state.strokeStyle },
+      set strokeStyle(v) { state.strokeStyle = v },
+      get lineWidth() { return state.lineWidth },
+      set lineWidth(v) { state.lineWidth = v },
+      get font() { return state.font },
+      set font(v) { state.font = v },
+      save() { stack.push({ ...state }) },
+      restore() { Object.assign(state, stack.pop() ?? {}) },
+      scale() {},
+      translate() {},
+      fillRect() {},
+      beginPath() { currentArcs = [] },
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      bezierCurveTo() {},
+      quadraticCurveTo() {},
+      roundRect() {},
+      ellipse() {},
+      setLineDash() {},
+      clip() {},
+      createRadialGradient() { return { addColorStop() {} } },
+      arc(x, y, r) { currentArcs.push({ x, y, r }) },
+      fill(pathArg) {
+        events.push({
+          op: 'fill',
+          isPath: pathArg instanceof MockPath2D,
+          alpha: state.globalAlpha,
+          fillStyle: state.fillStyle,
+          arcs: [...currentArcs],
+        })
+      },
+      stroke() {
+        events.push({
+          op: 'stroke',
+          alpha: state.globalAlpha,
+          strokeStyle: state.strokeStyle,
+          lineWidth: state.lineWidth,
+          arcs: [...currentArcs],
+        })
+      },
+      drawImage(img, x, y, w, h) {
+        events.push({ op: 'drawImage', alpha: state.globalAlpha, img, x, y, w, h })
+      },
+      fillText(text, x, y) {
+        events.push({ op: 'fillText', text, x, y, alpha: state.globalAlpha, fillStyle: state.fillStyle })
+      },
+    }
+  }
+
+  const lightPalette = {
+    bg: '#fdfdfe',
+    surface: '#ffffff',
+    line: 'rgba(15, 23, 42, 0.09)',
+    lineStrong: 'rgba(15, 23, 42, 0.16)',
+    text: '#111827',
+    textMuted: '#7c8490',
+    accent: '#111827',
+    ok: '#16803c',
+    warn: '#d97706',
+    danger: '#dc2626',
+    moonBlue: '#3b82f6',
+    isDark: false,
+  }
+
+  const darkPalette = {
+    bg: '#0d1117',
+    surface: '#161b22',
+    line: 'rgba(255, 255, 255, 0.08)',
+    lineStrong: 'rgba(255, 255, 255, 0.16)',
+    text: '#f3f4f6',
+    textMuted: '#9ca3af',
+    accent: '#e5e7eb',
+    ok: '#22c55e',
+    warn: '#f59e0b',
+    danger: '#ef4444',
+    moonBlue: '#3b82f6',
+    isDark: true,
+  }
+
+  // 浅色主题 provider 色比深色深一档，在 #fdfdfe 上对比度均 ≥ 4.5:1
+  for (const provider of Object.keys(PROVIDER_COLORS)) {
+    const lightHex = getProviderColor(provider, false)
+    const darkHex = getProviderColor(provider, true)
+    assert.equal(lightHex, PROVIDER_COLORS_LIGHT[provider])
+    assert.equal(darkHex, PROVIDER_COLORS[provider].hex)
+    assert.ok(
+      contrastRatio(lightHex, lightPalette.bg) >= 4.5,
+      `浅色主题 ${provider} (${lightHex}) 对比度应 ≥ 4.5:1，实际 ${contrastRatio(lightHex, lightPalette.bg)}`,
+    )
+    assert.ok(
+      contrastRatio(lightHex, lightPalette.bg) > contrastRatio(darkHex, lightPalette.bg),
+      `浅色主题 ${provider} (${lightHex}) 应比深色 (${darkHex}) 更深`,
+    )
+  }
+  // antigravity 为橙色身份色（区别于 opencode 蓝）
+  assert.equal(PROVIDER_COLORS.antigravity.hex, '#f97316')
+  assert.equal(PROVIDER_COLORS_LIGHT.antigravity, '#c2410c')
+
+  // 场景 1：在线节点（浅色主题），4 条轨道分别覆盖：
+  //   - hermes: 空闲会话锚点 + 空闲额外行星（均有头像 + 标题 + 0.9 不透明度）
+  //   - opencode: 已安装无会话锚点（有头像 + 无标题 + 0.9 不透明度 + 浅色深一档 provider 色）
+  //   - codex: 运行中会话锚点（1.0 不透明度 + 运行细波场 + 浅色深一档 provider 色 + 有标题）
+  //   - dsh/claude: 待审批会话锚点（1.0 不透明度 + 橙色信标 + 有标题）
+  const onlineNode = {
+    id: 'node-1',
+    name: 'Mac-Mini',
+    platform: 'darwin',
+    status: 'online',
+    adapters: [
+      { provider: 'hermes', status: 'ready' },
+      { provider: 'codex', status: 'ready' },
+      { provider: 'opencode', status: 'ready' },
+      { provider: 'dsh', status: 'ready' },
+    ],
+  }
+  const onlineUniverse = buildLiveFleetUniverse(
+    [onlineNode],
+    {
+      'node-1::hermes::h-extra': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra', title: 'Extra Task' },
+    },
     {},
-    {},
-    {},
-    [],
+    { 'node-1::codex::c-1': 'run-1' },
+    [{
+      callId: 'gate-1',
+      nodeId: 'node-1',
+      provider: 'dsh',
+      sessionId: 'd-1',
+      title: '审批命令',
+      command: 'echo hi',
+      risk: 'medium',
+      decision: 'pending',
+      createdAt: 1000,
+    }],
     [],
     {
-      'node-1::hermes::d-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'd-1', title: 'Dormant Hermes' },
-      'node-1::codex::d-2': { nodeId: 'node-1', provider: 'codex', sessionId: 'd-2', title: 'Dormant Codex' },
-      'node-1::opencode::d-3': { nodeId: 'node-1', provider: 'opencode', sessionId: 'd-3', title: 'Dormant OpenCode' },
-      'node-1::dsh::d-4': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-4', title: 'Dormant Claude' },
+      'node-1::hermes::h-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-1', title: 'Last Hermes' },
+      'node-1::codex::c-1': { nodeId: 'node-1', provider: 'codex', sessionId: 'c-1', title: 'Run Codex' },
+      'node-1::dsh::d-1': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-1', title: 'Gate Claude' },
     },
   )
-  const [dormantStar] = allDormant.stars
-  assert.equal(dormantStar.agentOrbits.length, 4)
-  assert.equal(allDormant.planets.length, 4)
-  assert.ok(allDormant.planets.every(p => p.sessionTier === 'plain'))
-  for (const p of allDormant.planets) {
-    const orbit = dormantStar.agentOrbits.find(o => o.provider === p.provider)
-    assert.ok(orbit)
-    const pos = getPlanetPosition(allDormant.stars, p)
-    const dist = Math.hypot(pos.x - dormantStar.x, pos.y - dormantStar.y)
-    assert.ok(Math.abs(dist - orbit.r) < 1e-6)
+
+  const onlineCtx = createRecordingCtx()
+  renderUniverseFrame(
+    onlineCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.2 }, 1, lightPalette,
+    onlineUniverse.stars, onlineUniverse.planets, onlineUniverse.client, onlineUniverse.core,
+    [], [], [], { type: 'planet', id: '' }, null,
+  )
+
+  // 1a. 近距离（zoom ≥ 1.15）下有会话的 3 颗锚点 + 1 颗 24h 额外行星均绘制标题；无会话的 opencode 锚点不绘制标题
+  const textEvents = onlineCtx.events.filter(e => e.op === 'fillText')
+  assert.deepEqual(
+    new Set(textEvents.map(e => e.text)),
+    new Set(['Last Hermes', 'Extra Task', 'Run Codex', 'Gate Claude']),
+  )
+  // 在线标题不透明度均不低于 0.85：空闲（含锚点）0.88，运行中 / 待审批 0.94
+  for (const ev of textEvents) {
+    assert.ok(ev.alpha >= 0.85, `在线标题 "${ev.text}" 不透明度应 ≥ 0.85，实际 ${ev.alpha}`)
   }
+  assert.ok(Math.abs(textEvents.find(e => e.text === 'Last Hermes').alpha - 0.88) < 1e-6)
+  assert.ok(Math.abs(textEvents.find(e => e.text === 'Extra Task').alpha - 0.88) < 1e-6)
+  assert.ok(Math.abs(textEvents.find(e => e.text === 'Run Codex').alpha - 0.94) < 1e-6)
+  assert.ok(Math.abs(textEvents.find(e => e.text === 'Gate Claude').alpha - 0.94) < 1e-6)
+
+  // 1b. Hermes 使用圆形微头像位图（/hermes-agent.png，无外描边），其它 provider 使用原 AGENT_PATHS 矢量路径（无彩色球底）
+  const hermesDraws = onlineCtx.events.filter(
+    e => e.op === 'drawImage' && e.img?.src === '/hermes-agent.png' && Math.abs(e.alpha - 0.9) < 1e-6,
+  )
+  assert.equal(hermesDraws.length, 2, 'Hermes 锚点与额外行星均应以 0.9 不透明度绘制 /hermes-agent.png 圆形微头像')
+
+  const opencodeAnchorFill = onlineCtx.events.find(
+    e => e.op === 'fill' && e.isPath && e.fillStyle === PROVIDER_COLORS_LIGHT.opencode && Math.abs(e.alpha - 0.9) < 1e-6,
+  )
+  assert.ok(opencodeAnchorFill, '无会话 opencode 锚点应以 0.9 不透明度直接绘制 AGENT_PATHS 矢量图标')
+
+  // 1c. 运行中 codex 锚点以 1.0 不透明度绘制矢量图标 + 运行高频细波场
+  const codexRunningFill = onlineCtx.events.find(
+    e => e.op === 'fill' && e.isPath && e.fillStyle === PROVIDER_COLORS_LIGHT.codex && Math.abs(e.alpha - 1) < 1e-6,
+  )
+  assert.ok(codexRunningFill, '运行中 codex 锚点应以 1.0 不透明度绘制深绿矢量图标')
+  const codexWaveStrokes = onlineCtx.events.filter(e => e.op === 'stroke' && e.strokeStyle === PROVIDER_COLORS_LIGHT.codex)
+  assert.ok(codexWaveStrokes.length >= 4, '运行中 codex 锚点应绘制运行细波场')
+
+  // 1d. 待审批 claude 锚点触发高优先级橙色信标（橙色图标 + 橙色锁定折角/声呐波）
+  const gateBeaconIcon = onlineCtx.events.find(
+    e => e.op === 'fill' && e.isPath && e.fillStyle === '#ea580c' && Math.abs(e.alpha - 1) < 1e-6,
+  )
+  assert.ok(gateBeaconIcon, '待审批锚点图标应使用橙色告警色')
+  const gateBracketStroke = onlineCtx.events.find(
+    e => e.op === 'stroke' && (e.strokeStyle === '#d97706' || e.strokeStyle === '#ea580c'),
+  )
+  assert.ok(gateBracketStroke, '待审批锚点应绘制橙色锁定框/声呐波')
+
+  // 1e. 深色主题下 Hermes 仍用位图头像，其它 provider 使用原矢量图标（0.9 / 1.0），待审批保持琥珀金信标
+  const darkOnlineCtx = createRecordingCtx()
+  renderUniverseFrame(
+    darkOnlineCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.2 }, 1, darkPalette,
+    onlineUniverse.stars, onlineUniverse.planets, onlineUniverse.client, onlineUniverse.core,
+    [], [], [], { type: 'planet', id: '' }, null,
+  )
+  assert.equal(
+    darkOnlineCtx.events.filter(
+      e => e.op === 'drawImage' && e.img?.src === '/hermes-agent.png' && Math.abs(e.alpha - 0.9) < 1e-6,
+    ).length,
+    2,
+    '深色主题 Hermes 锚点与额外行星应绘制 /hermes-agent.png 位图头像',
+  )
+  assert.ok(
+    darkOnlineCtx.events.find(
+      e => e.op === 'fill' && e.isPath && e.fillStyle === PROVIDER_COLORS.opencode.hex && Math.abs(e.alpha - 0.9) < 1e-6,
+    ),
+    '深色主题 opencode 锚点应以 0.9 不透明度绘制矢量图标',
+  )
+  assert.ok(
+    darkOnlineCtx.events.find(
+      e => e.op === 'fill' && e.isPath && e.fillStyle === PROVIDER_COLORS.codex.hex && Math.abs(e.alpha - 1) < 1e-6,
+    ),
+    '深色主题运行中 codex 应以 1.0 不透明度绘制矢量图标',
+  )
+  assert.ok(
+    darkOnlineCtx.events.find(
+      e => e.op === 'fill' && e.isPath && e.fillStyle === '#fbbf24' && Math.abs(e.alpha - 1) < 1e-6,
+    ),
+    '深色主题待审批锚点图标应为琥珀金信标',
+  )
+  for (const ev of darkOnlineCtx.events.filter(e => e.op === 'fillText')) {
+    assert.ok(ev.alpha >= 0.85, `深色主题在线标题 "${ev.text}" 不透明度应 ≥ 0.85，实际 ${ev.alpha}`)
+  }
+
+  // 1f. 轨道线清晰度验证（浅色/深色底色加重、常态 0.78 / 1.05、选中悬停 0.92 / 1.6、极淡 provider 叠色 ≤ 0.12）
+  const originalGetComputedStyle = globalThis.getComputedStyle
+  try {
+    globalThis.getComputedStyle = () => ({
+      getPropertyValue(name) {
+        if (name === '--bg') return '#fdfdfe'
+        if (name === '--line-strong') return 'rgba(15, 23, 42, .14)'
+        return ''
+      },
+    })
+    assert.equal(readStudioloPalette().lineStrong, 'rgba(15, 23, 42, 0.22)', '浅色主题 lineStrong 应加重至约 22% 黑')
+
+    globalThis.getComputedStyle = () => ({
+      getPropertyValue(name) {
+        if (name === '--bg') return '#0d1117'
+        if (name === '--line-strong') return 'rgba(240, 246, 252, .15)'
+        return ''
+      },
+    })
+    assert.equal(readStudioloPalette().lineStrong, 'rgba(240, 246, 252, 0.2)', '深色主题 lineStrong 应加重至约 20% 白')
+  } finally {
+    if (originalGetComputedStyle === undefined) delete globalThis.getComputedStyle
+    else globalThis.getComputedStyle = originalGetComputedStyle
+  }
+
+  for (const orb of onlineUniverse.stars[0].agentOrbits) {
+    const lightOrbitStrokes = onlineCtx.events.filter(
+      e => e.op === 'stroke' && e.arcs.some(arc => Math.abs(arc.r - orb.r) < 1e-6),
+    )
+    const lightBase = lightOrbitStrokes.find(e => e.strokeStyle === 'rgba(15, 23, 42, 0.22)')
+    assert.ok(lightBase, `浅色在线轨道 ${orb.provider} 应使用 22% 加重底色`)
+    assert.ok(Math.abs(lightBase.alpha - 0.78) < 1e-6, `浅色常态轨道 alpha 应为 0.78，实际 ${lightBase.alpha}`)
+    assert.ok(Math.abs(lightBase.lineWidth - 1.05 / 1.2) < 1e-6, `浅色常态轨道线宽应为 1.05/1.2，实际 ${lightBase.lineWidth}`)
+
+    const lightTint = lightOrbitStrokes.find(e => e.strokeStyle === getProviderColor(orb.provider, false))
+    assert.ok(lightTint, `浅色在线轨道 ${orb.provider} 应叠加极淡 provider 识别色`)
+    assert.ok(lightTint.alpha > 0 && lightTint.alpha <= 0.12, `轨道 provider 叠色 alpha 应 ≤ 0.12，实际 ${lightTint.alpha}`)
+    assert.ok(Math.abs(lightTint.lineWidth - 1.05 / 1.2) < 1e-6)
+
+    const darkOrbitStrokes = darkOnlineCtx.events.filter(
+      e => e.op === 'stroke' && e.arcs.some(arc => Math.abs(arc.r - orb.r) < 1e-6),
+    )
+    const darkBase = darkOrbitStrokes.find(e => e.strokeStyle === 'rgba(255, 255, 255, 0.2)')
+    assert.ok(darkBase, `深色在线轨道 ${orb.provider} 应使用 20% 加重底色`)
+    assert.ok(Math.abs(darkBase.alpha - 0.78) < 1e-6)
+    assert.ok(Math.abs(darkBase.lineWidth - 1.05 / 1.2) < 1e-6)
+
+    const darkTint = darkOrbitStrokes.find(e => e.strokeStyle === getProviderColor(orb.provider, true))
+    assert.ok(darkTint && darkTint.alpha > 0 && darkTint.alpha <= 0.12, `深色在线轨道 ${orb.provider} 叠色 alpha 应 ≤ 0.12`)
+  }
+
+  // 选中/悬停单条轨道时：alpha 0.92、线宽 1.6、provider 高亮色且不重复叠底色
+  const hermesAnchorPlanet = onlineUniverse.planets.find(p => p.provider === 'hermes')
+  const hermesOrbitSpec = onlineUniverse.stars[0].agentOrbits.find(o => o.provider === 'hermes')
+  const focusedCtx = createRecordingCtx()
+  renderUniverseFrame(
+    focusedCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 1, lightPalette,
+    onlineUniverse.stars, onlineUniverse.planets, onlineUniverse.client, onlineUniverse.core,
+    [], [], [], { type: 'planet', id: hermesAnchorPlanet.id }, null,
+  )
+  const focusedHermesStrokes = focusedCtx.events.filter(
+    e => e.op === 'stroke' && e.arcs.some(arc => Math.abs(arc.r - hermesOrbitSpec.r) < 1e-6),
+  )
+  assert.equal(focusedHermesStrokes.length, 1, '选中轨道只需绘制单层 provider 高亮线')
+  assert.equal(focusedHermesStrokes[0].strokeStyle, getProviderColor('hermes', false))
+  assert.ok(Math.abs(focusedHermesStrokes[0].alpha - 0.92) < 1e-6, `选中轨道 alpha 应为 0.92，实际 ${focusedHermesStrokes[0].alpha}`)
+  assert.ok(Math.abs(focusedHermesStrokes[0].lineWidth - 1.6) < 1e-6, `选中轨道线宽应为 1.6，实际 ${focusedHermesStrokes[0].lineWidth}`)
+
+  // 场景 2：节点离线时整条轨道变灰（轨道线、锚点图标、标题均为灰度，且不画运行波场与待审批信标）
+  const offlineNode = { ...onlineNode, status: 'offline' }
+  const offlineUniverse = buildLiveFleetUniverse(
+    [offlineNode],
+    {},
+    {},
+    { 'node-1::codex::c-1': 'run-1' },
+    [{
+      callId: 'gate-1',
+      nodeId: 'node-1',
+      provider: 'dsh',
+      sessionId: 'd-1',
+      title: '审批命令',
+      command: 'echo hi',
+      risk: 'medium',
+      decision: 'pending',
+      createdAt: 1000,
+    }],
+    [],
+    {
+      'node-1::hermes::h-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-1', title: 'Last Hermes' },
+      'node-1::codex::c-1': { nodeId: 'node-1', provider: 'codex', sessionId: 'c-1', title: 'Run Codex' },
+      'node-1::dsh::d-1': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-1', title: 'Gate Claude' },
+    },
+  )
+
+  const offlineCtx = createRecordingCtx()
+  renderUniverseFrame(
+    offlineCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.2 }, 1, lightPalette,
+    offlineUniverse.stars, offlineUniverse.planets, offlineUniverse.client, offlineUniverse.core,
+    [], [], [], { type: 'planet', id: '' }, null,
+  )
+
+  const offlineTexts = offlineCtx.events.filter(e => e.op === 'fillText')
+  assert.equal(offlineTexts.length, 3)
+  for (const ev of offlineTexts) {
+    assert.ok(ev.fillStyle.startsWith('rgba('), `离线锚点标题应为灰度色，实际 ${ev.fillStyle}`)
+    assert.ok(Math.abs(ev.alpha - 0.85 * 0.6) < 1e-6)
+  }
+  const offlineHermesDraws = offlineCtx.events.filter(e => e.op === 'drawImage')
+  assert.equal(offlineHermesDraws.length, 1, '离线 Hermes 锚点应绘制灰度化头像位图')
+  assert.notEqual(offlineHermesDraws[0].img?.src, '/hermes-agent.png', '离线 Hermes 头像应使用灰度离屏画布而非原彩图')
+  const offlineVectorIcons = offlineCtx.events.filter(
+    e => e.op === 'fill' && e.isPath && e.fillStyle.startsWith('rgba('),
+  )
+  assert.ok(offlineVectorIcons.length >= 3, '离线节点其余矢量锚点图标应转为灰度')
+  const offlineColoredStrokes = offlineCtx.events.filter(
+    e => e.op === 'stroke' && (
+      e.strokeStyle === PROVIDER_COLORS_LIGHT.codex
+      || e.strokeStyle === '#10b981'
+      || e.strokeStyle === '#ea580c'
+      || e.strokeStyle === '#d97706'
+      || e.strokeStyle === '#c2410c'
+    ),
+  )
+  assert.equal(offlineColoredStrokes.length, 0, '离线节点不绘制运行波场与待审批橙色信标')
+  for (const orb of offlineUniverse.stars[0].agentOrbits) {
+    const offlineOrbitStrokes = offlineCtx.events.filter(
+      e => e.op === 'stroke' && e.arcs.some(arc => Math.abs(arc.r - orb.r) < 1e-6),
+    )
+    assert.equal(offlineOrbitStrokes.length, 1, `离线轨道 ${orb.provider} 不得叠加彩色叠层`)
+    assert.ok(offlineOrbitStrokes[0].strokeStyle.startsWith('rgba('), '离线轨道应为灰度色')
+    assert.ok(Math.abs(offlineOrbitStrokes[0].alpha - 0.56 * 0.6) < 1e-6, `离线轨道 alpha 不应提高，实际 ${offlineOrbitStrokes[0].alpha}`)
+    assert.ok(Math.abs(offlineOrbitStrokes[0].lineWidth - 0.82 / 1.2) < 1e-6, `离线轨道线宽不应加粗，实际 ${offlineOrbitStrokes[0].lineWidth}`)
+  }
+
+  // 场景 3：渲染兜底——即使外部直接传入没有 planet 的空轨道，也不参与绘制
+  const ghostStar = structuredClone(onlineUniverse.stars[0])
+  ghostStar.agentOrbits.push({
+    provider: 'mock',
+    label: 'Mock',
+    colorHex: '#6366f1',
+    requests: 1,
+    phase: 0,
+    r: 228,
+    targetR: 228,
+    rVel: 0,
+    sweep: 0.4,
+    speed: 0.08,
+    rank: 4,
+  })
+  const ghostCtx = createRecordingCtx()
+  renderUniverseFrame(
+    ghostCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 1, lightPalette,
+    [ghostStar], onlineUniverse.planets, onlineUniverse.client, onlineUniverse.core,
+    [], [], [], { type: 'planet', id: '' }, null,
+  )
+  const ghostOrbitStrokes = ghostCtx.events.filter(
+    e => e.op === 'stroke' && e.arcs.some(arc => Math.abs(arc.r - 228) < 1e-6),
+  )
+  assert.equal(ghostOrbitStrokes.length, 0, '没有 planet 的空轨道不得参与绘制')
 })
+
+test('respondPermission 不在发帧瞬间当成功：保留待批直到节点回执，发送失败抛出错误并支持重试', async t => {
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { useFleetStore, sessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const sent = []
+  let failNextSend = false
+  const originalSocket = globalThis.WebSocket
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    send(raw) {
+      if (failNextSend) {
+        failNextSend = false
+        throw new Error('socket closed')
+      }
+      sent.push(JSON.parse(raw))
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: key => key === 'studiolo:access-token' ? 'test-token' : null, removeItem() {} },
+  })
+  t.after(() => {
+    globalThis.WebSocket = originalSocket
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+
+  const pinia = createPinia()
+  const fleet = useFleetStore(pinia)
+  t.after(() => { fleet.disconnectSocket(); disposePinia(pinia) })
+
+  const session = { nodeId: 'node-1', provider: 'codex', sessionId: 'sess-approval' }
+  const key = sessionKey(session.nodeId, session.provider, session.sessionId)
+  fleet.sessionsByKey = { [key]: { ...session, title: '审批会话', cwd: '' } }
+  fleet.connectSocket()
+  fleet.wsState = 'online'
+
+  // 1. 收到待审批请求
+  fleet.handleWsEvent({
+    ...session,
+    type: 'PermissionRequest',
+    callId: 'call-1',
+    title: '执行命令',
+    command: 'rm -rf tmp',
+    risk: 'high',
+  })
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-1'])
+
+  // 2. 离线状态调用：抛出错误，卡片仍在待批列表中
+  fleet.wsState = 'reconnecting'
+  assert.throws(() => fleet.respondPermission('call-1', 'allow_once'), /节点连接不可用/)
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-1'])
+
+  // 3. socket.send 抛错：抛出错误，卡片仍在待批列表中
+  fleet.wsState = 'online'
+  failNextSend = true
+  assert.throws(() => fleet.respondPermission('call-1', 'allow_once'), /无法发送/)
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-1'])
+
+  // 4. 正常发送后：发出 permission.respond，但卡片仍保留为 pending 等待节点确认，且允许重试
+  fleet.respondPermission('call-1', 'allow_once')
+  assert.equal(sent.filter(f => f.type === 'permission.respond' && f.callId === 'call-1').length, 1)
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-1'])
+  fleet.respondPermission('call-1', 'allow_once')
+  assert.equal(sent.filter(f => f.type === 'permission.respond' && f.callId === 'call-1').length, 2)
+
+  // 5. 节点回执到达（PermissionResolved）→ 卡片从 pendingApprovalsList 消失
+  fleet.handleWsEvent({ ...session, type: 'PermissionResolved', callId: 'call-1', decision: 'allow_once' })
+  assert.deepEqual(fleet.pendingApprovalsList, [])
+
+  // 6. ToolCall 带 decision 或 ToolCallUpdate 终态也清除待批项
+  fleet.handleWsEvent({ ...session, type: 'PermissionRequest', callId: 'call-2', command: 'echo 2' })
+  fleet.handleWsEvent({ ...session, type: 'PermissionRequest', callId: 'call-3', command: 'echo 3' })
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-2', 'call-3'])
+  fleet.handleWsEvent({ ...session, type: 'ToolCall', callId: 'call-2', name: 'shell', decision: 'allow_once' })
+  assert.deepEqual(fleet.pendingApprovalsList.map(c => c.callId), ['call-3'])
+  fleet.handleWsEvent({ ...session, type: 'ToolCallUpdate', callId: 'call-3', name: 'shell', status: 'completed' })
+  assert.deepEqual(fleet.pendingApprovalsList, [])
+})
+
+test('orch 重跑接口 retryRun / retryTask 与任务可重跑判定、键盘星体遍历顺序', async t => {
+  const now = '2026-12-02T12:00:00Z'
+  const run = {
+    id: 'run-retry-1',
+    workspaceId: 'ws-1',
+    createdAt: now,
+    updatedAt: now,
+    initiatorUserId: 1,
+    title: 'Deploy pipeline',
+    clientRunKey: null,
+    projectKey: null,
+    status: 'failed',
+    budget: null,
+    summary: null,
+    result: null,
+    finishedAt: now,
+  }
+  const detail = {
+    run,
+    gates: [],
+    tasks: [
+      {
+        id: 'task-ok', workspaceId: 'ws-1', createdAt: now, updatedAt: now, runId: run.id,
+        key: 'build', title: 'Build', dependsOn: [], provider: 'codex', isolation: 'worktree',
+        status: 'succeeded', maxAttempts: 2, attempts: 1, payload: null, result: null,
+        errorCode: null, sessionId: 's-1', finishedAt: now, dispatches: [],
+      },
+      {
+        id: 'task-fail', workspaceId: 'ws-1', createdAt: now, updatedAt: now, runId: run.id,
+        key: 'test', title: 'Test', dependsOn: ['build'], provider: 'codex', isolation: 'worktree',
+        status: 'failed', maxAttempts: 2, attempts: 2, payload: null, result: null,
+        errorCode: 'exit_1', sessionId: 's-2', finishedAt: now, dispatches: [],
+      },
+      {
+        id: 'task-skip', workspaceId: 'ws-1', createdAt: now, updatedAt: now, runId: run.id,
+        key: 'deploy', title: 'Deploy', dependsOn: ['test'], provider: 'codex', isolation: 'worktree',
+        status: 'skipped', maxAttempts: 2, attempts: 0, payload: null, result: null,
+        errorCode: null, sessionId: null, finishedAt: now, dispatches: [],
+      },
+    ],
+  }
+
+  const projected = projectOrchRun(run, detail)
+  assert.deepEqual(projected.tasks.map(task => task.id), ['task-ok', 'task-fail', 'task-skip'])
+  assert.equal(isRetryableTask(projected.tasks[0]), false)
+  assert.equal(isRetryableTask(projected.tasks[1]), true)
+  assert.equal(isRetryableTask(projected.tasks[2]), true)
+  assert.equal(isRetryableTask({ status: 'failed' }), false)
+  assert.equal(hasRetryableTasks(projected), true)
+  assert.equal(hasRetryableTasks({ tasks: [projected.tasks[0]] }), false)
+
+  // 键盘 Tab 遍历顺序：star -> session planets -> run planets -> non-returning moons -> core -> client
+  const universe = buildLiveFleetUniverse(
+    [{
+      id: 'node-1', name: 'Mac', platform: 'darwin', status: 'online',
+      adapters: [{ provider: 'codex', status: 'ready' }],
+    }],
+    {}, {}, {}, [],
+    [projected],
+    { 'node-1::codex::s-1': { nodeId: 'node-1', provider: 'codex', sessionId: 's-1', title: 'Main' } },
+  )
+  const runPlanet = universe.planets.find(p => p.kind === 'run')
+  assert.ok(runPlanet)
+  runPlanet.moons[2].returning = true
+  const bodies = collectFocusableBodies(universe.stars, universe.planets, universe.core, universe.client)
+  assert.deepEqual(bodies, [
+    { type: 'star', id: 'node-1' },
+    { type: 'planet', id: 'live-node-1::codex::s-1' },
+    { type: 'planet', id: 'run:run-retry-1' },
+    { type: 'moon', id: 'run:run-retry-1:build', parentId: 'run:run-retry-1' },
+    { type: 'moon', id: 'run:run-retry-1:test', parentId: 'run:run-retry-1' },
+    { type: 'core', id: 'studiolo-core' },
+    { type: 'client', id: 'client-beacon' },
+  ])
+  assert.deepEqual(collectFocusableBodies([], [], universe.core, universe.client), [])
+
+  // retryRun / retryTask 调用对应后端 POST 接口
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { setActivePinia } = await server.ssrLoadModule('pinia')
+  const { useFleetStore } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const { retryRun, retryTask } = await server.ssrLoadModule('/src/services/orch.ts')
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: key => key === 'studiolo:access-token' ? 'orch-token' : null,
+      setItem() {},
+      removeItem() {},
+    },
+  })
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const fleet = useFleetStore(pinia)
+  t.after(() => { fleet.disconnectSocket(); disposePinia(pinia) })
+
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, method: init?.method, auth: init?.headers?.Authorization })
+    return Response.json({ changed: true, runId: 'run/1', taskIds: ['task/2'] })
+  })
+
+  const runRes = await retryRun('run/1')
+  assert.deepEqual(runRes, { changed: true, runId: 'run/1', taskIds: ['task/2'] })
+  const taskRes = await retryTask('task/2')
+  assert.deepEqual(taskRes, { changed: true, runId: 'run/1', taskIds: ['task/2'] })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].method, 'POST')
+  assert.ok(calls[0].url.endsWith('/api/v1/fleet/orch/runs/run%2F1/retry'))
+  assert.equal(calls[1].method, 'POST')
+  assert.ok(calls[1].url.endsWith('/api/v1/fleet/orch/tasks/task%2F2/retry'))
+})
+
+test('历史弧带 hover 胶囊绘制位置与命中区域一致：被视口裁切内收的胶囊也可直接点击命中', async t => {
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { computeArcPillPlacement, hitDebrisArc, hitDebrisArcPill } = await server.ssrLoadModule('/src/components/universe/nebulaArc.ts')
+
+  const arc = {
+    cx: 0,
+    cy: 0,
+    radius: 360,
+    width: 108,
+    startAngle: -0.54,
+    endAngle: 0.54,
+    count: 42,
+    hover: 1,
+  }
+  // 视口右边界刚好贴着弧带中点（360 + 2.16 = 362.16），宽度 120 的胶囊会被向左内收
+  const bounds = { left: -200, top: -200, right: 392, bottom: 200 }
+  const dims = { countW: 54, countH: 48, historyW: 140, historyH: 48, pillInnerW: 120, pillInnerH: 28 }
+  const placement = computeArcPillPlacement(arc, bounds, dims)
+  assert.ok(placement)
+  // 胶囊中心被 clamp 到 right - historyW / 2 = 392 - 70 = 322
+  assert.equal(placement.pill.cx, 322)
+  // 胶囊左半边（x = 270, y = placement.pill.cy）落在弧带内缘（360 - 108*0.52 - 8 = 295.84）之外
+  const pillLeftX = placement.pill.cx - placement.pill.width / 2 + 6
+  const pillY = placement.pill.cy
+  assert.equal(hitDebrisArc(pillLeftX, pillY, arc), false, '仅测弧带本身不会命中被内收的胶囊左翼')
+  assert.equal(hitDebrisArcPill(pillLeftX, pillY, placement.pill), true, '胶囊命中区应覆盖胶囊左翼')
+  assert.equal(hitDebrisArc(pillLeftX, pillY, arc, placement.pill), true, '带胶囊命中区的弧带检测应命中胶囊本身')
+  // 胶囊圆角外部应不命中
+  assert.equal(
+    hitDebrisArcPill(placement.pill.cx - placement.pill.width / 2 + 1, placement.pill.cy - placement.pill.height / 2 + 1, placement.pill),
+    false,
+  )
+  // 弧带其他区域仍可命中
+  assert.equal(hitDebrisArc(360, 0, arc, placement.pill), true)
+  // 远离弧带与胶囊的空白区不命中
+  assert.equal(hitDebrisArc(0, 0, arc, placement.pill), false)
+})
+
+test('行星发送状态外圈提示：发送中绘制 1~2px 1秒/圈进度弧，失败绘制红色细弧，清除后消失', async t => {
+  const originalPath2D = globalThis.Path2D
+  const originalImage = globalThis.Image
+  const originalDocument = globalThis.document
+  class MockPath2D {
+    constructor(d = '') { this.d = d }
+    moveTo() {}
+    arc() {}
+  }
+  class MockImage {
+    complete = true
+    naturalWidth = 64
+    naturalHeight = 64
+    src = ''
+  }
+  globalThis.Path2D = MockPath2D
+  globalThis.Image = MockImage
+  globalThis.document = {
+    documentElement: { dataset: { fontSize: 'standard', mode: 'light' } },
+    createElement() {
+      return {
+        width: 1,
+        height: 1,
+        getContext() {
+          return {
+            clearRect() {},
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray([120, 120, 120, 255]) }),
+            putImageData() {},
+          }
+        },
+      }
+    },
+  }
+  t.after(() => {
+    if (originalPath2D === undefined) delete globalThis.Path2D
+    else globalThis.Path2D = originalPath2D
+    if (originalImage === undefined) delete globalThis.Image
+    else globalThis.Image = originalImage
+    if (originalDocument === undefined) delete globalThis.document
+    else globalThis.document = originalDocument
+  })
+
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { renderUniverseFrame } = await server.ssrLoadModule('/src/components/universe/universeCanvasRenderer.ts')
+
+  function createArcRecordingCtx() {
+    const stack = []
+    const strokes = []
+    let currentArcs = []
+    const state = { globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 1, font: '' }
+    return {
+      strokes,
+      get globalAlpha() { return state.globalAlpha },
+      set globalAlpha(v) { state.globalAlpha = v },
+      get fillStyle() { return state.fillStyle },
+      set fillStyle(v) { state.fillStyle = v },
+      get strokeStyle() { return state.strokeStyle },
+      set strokeStyle(v) { state.strokeStyle = v },
+      get lineWidth() { return state.lineWidth },
+      set lineWidth(v) { state.lineWidth = v },
+      get font() { return state.font },
+      set font(v) { state.font = v },
+      save() { stack.push({ ...state }) },
+      restore() { Object.assign(state, stack.pop() ?? {}) },
+      scale() {},
+      translate() {},
+      fillRect() {},
+      beginPath() { currentArcs = [] },
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      bezierCurveTo() {},
+      quadraticCurveTo() {},
+      roundRect() {},
+      ellipse() {},
+      setLineDash() {},
+      clip() {},
+      createRadialGradient() { return { addColorStop() {} } },
+      arc(x, y, r, startAngle, endAngle) { currentArcs.push({ x, y, r, startAngle, endAngle }) },
+      fill() {},
+      stroke() {
+        strokes.push({
+          alpha: state.globalAlpha,
+          strokeStyle: state.strokeStyle,
+          lineWidth: state.lineWidth,
+          arcs: [...currentArcs],
+        })
+      },
+      drawImage() {},
+      fillText() {},
+    }
+  }
+
+  const palette = {
+    bg: '#fdfdfe',
+    surface: '#ffffff',
+    line: 'rgba(15, 23, 42, 0.09)',
+    lineStrong: 'rgba(15, 23, 42, 0.16)',
+    text: '#111827',
+    textMuted: '#7c8490',
+    accent: '#111827',
+    ok: '#16803c',
+    warn: '#d97706',
+    danger: '#dc2626',
+    moonBlue: '#3b82f6',
+    isDark: false,
+  }
+
+  const sKey = 'node-1::codex::s-1'
+  const universe = buildLiveFleetUniverse(
+    [{ id: 'node-1', name: 'Mac-Mini', platform: 'darwin', status: 'online', adapters: [{ provider: 'codex', status: 'ready' }] }],
+    {},
+    {},
+    {},
+    [],
+    [],
+    { [sKey]: { nodeId: 'node-1', provider: 'codex', sessionId: 's-1', title: 'Test' } },
+  )
+  const planet = universe.planets[0]
+  const pp = getPlanetPosition(universe.stars, planet)
+  const nearPlanetPartialArcs = strokes => strokes.filter(s => s.arcs.some(a =>
+    Math.hypot(a.x - pp.x, a.y - pp.y) < 0.01
+    && a.r > planet.radius * 0.88
+    && a.r < planet.radius + 5
+    && Math.abs(a.endAngle - a.startAngle) < Math.PI * 1.9,
+  ))
+
+  // 1. 发送中：绘制 1~2px 进度弧，0.25s 旋转 π/2（即 1 秒一圈）
+  const pendingMap = new Map([[sKey, { status: 'pending' }]])
+  const ctxT0 = createArcRecordingCtx()
+  renderUniverseFrame(
+    ctxT0, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 0, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null, undefined, 1, undefined, pendingMap,
+  )
+  const ctxT25 = createArcRecordingCtx()
+  renderUniverseFrame(
+    ctxT25, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 0.25, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null, undefined, 1, undefined, pendingMap,
+  )
+  const pendingArc0 = nearPlanetPartialArcs(ctxT0.strokes)
+  const pendingArc25 = nearPlanetPartialArcs(ctxT25.strokes)
+  assert.equal(pendingArc0.length, 1, '发送中应在行星外圈绘制 1 条进度弧')
+  assert.ok(pendingArc0[0].lineWidth >= 1 && pendingArc0[0].lineWidth <= 2, '进度弧线宽应在 1~2px 之间')
+  const angleDelta = pendingArc25[0].arcs[0].startAngle - pendingArc0[0].arcs[0].startAngle
+  assert.ok(Math.abs(angleDelta - Math.PI / 2) < 1e-6, `0.25 秒应旋转 π/2（1 秒一圈），实际 ${angleDelta}`)
+
+  // 2. 发送失败：行星外圈变红细弧
+  const failedMap = new Map([[sKey, { status: 'failed', message: '连接已断开' }]])
+  const ctxFailed = createArcRecordingCtx()
+  renderUniverseFrame(
+    ctxFailed, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 0.5, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null, undefined, 1, undefined, failedMap,
+  )
+  const failedArcs = nearPlanetPartialArcs(ctxFailed.strokes)
+  assert.equal(failedArcs.length, 1, '发送失败应在行星外圈绘制 1 条红色细弧')
+  assert.equal(failedArcs[0].strokeStyle, palette.danger)
+  assert.ok(failedArcs[0].lineWidth >= 1 && failedArcs[0].lineWidth <= 2)
+
+  // 3. 发送成功清除状态后：外圈弧消失
+  const ctxCleared = createArcRecordingCtx()
+  renderUniverseFrame(
+    ctxCleared, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 0.5, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null, undefined, 1, undefined, new Map(),
+  )
+  assert.equal(nearPlanetPartialArcs(ctxCleared.strokes).length, 0, '清除发送状态后外圈弧应消失')
+})
+
+test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', async t => {
+  const originalPath2D = globalThis.Path2D
+  const originalImage = globalThis.Image
+  const originalDocument = globalThis.document
+  globalThis.Path2D = class FakePath2D {
+    moveTo() {}
+    arc() {}
+  }
+  globalThis.Image = class FakeImage {
+    complete = true
+    naturalWidth = 64
+    naturalHeight = 64
+  }
+  globalThis.document = {
+    documentElement: { dataset: { mode: 'light', fontSize: 'standard' } },
+    createElement() {
+      return {
+        width: 1,
+        height: 1,
+        getContext() {
+          return {
+            clearRect() {},
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray([100, 100, 100, 255]) }),
+            putImageData() {},
+          }
+        },
+      }
+    },
+  }
+  t.after(() => {
+    globalThis.Path2D = originalPath2D
+    globalThis.Image = originalImage
+    globalThis.document = originalDocument
+  })
+
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const {
+    PLANET_TITLE_FADE_MS,
+    PLANET_TITLE_MAX_CHARS,
+    renderUniverseFrame,
+    shouldShowPlanetTitle,
+    stepPlanetTitleVisibility,
+  } = await server.ssrLoadModule('/src/components/universe/universeCanvasRenderer.ts')
+
+  assert.equal(PLANET_TITLE_MAX_CHARS, 14)
+  assert.equal(PLANET_TITLE_FADE_MS, 200)
+  assert.equal(shouldShowPlanetTitle(1.15, { selected: false, hovered: false, running: false, gate: false }), true)
+  assert.equal(shouldShowPlanetTitle(1.0, { selected: false, hovered: false, running: false, gate: false }), false)
+  assert.equal(shouldShowPlanetTitle(1.0, { selected: true, hovered: false, running: false, gate: false }), true)
+  assert.equal(shouldShowPlanetTitle(1.0, { selected: false, hovered: true, running: false, gate: false }), true)
+  assert.equal(shouldShowPlanetTitle(0.85, { selected: false, hovered: false, running: true, gate: false }), true)
+  assert.equal(shouldShowPlanetTitle(0.85, { selected: false, hovered: false, running: false, gate: true }), true)
+  assert.equal(shouldShowPlanetTitle(0.84, { selected: true, hovered: true, running: true, gate: true }), false)
+
+  function createTextRecordingCtx() {
+    const stack = []
+    const texts = []
+    const state = { globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 1, font: '' }
+    return {
+      texts,
+      get globalAlpha() { return state.globalAlpha },
+      set globalAlpha(v) { state.globalAlpha = v },
+      get fillStyle() { return state.fillStyle },
+      set fillStyle(v) { state.fillStyle = v },
+      get strokeStyle() { return state.strokeStyle },
+      set strokeStyle(v) { state.strokeStyle = v },
+      get lineWidth() { return state.lineWidth },
+      set lineWidth(v) { state.lineWidth = v },
+      get font() { return state.font },
+      set font(v) { state.font = v },
+      save() { stack.push({ ...state }) },
+      restore() { Object.assign(state, stack.pop() ?? {}) },
+      scale() {},
+      translate() {},
+      fillRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      bezierCurveTo() {},
+      quadraticCurveTo() {},
+      roundRect() {},
+      ellipse() {},
+      setLineDash() {},
+      clip() {},
+      createRadialGradient() { return { addColorStop() {} } },
+      arc() {},
+      fill() {},
+      stroke() {},
+      drawImage() {},
+      fillText(text, x, y) {
+        texts.push({ text, x, y, alpha: state.globalAlpha })
+      },
+    }
+  }
+
+  const palette = {
+    bg: '#fdfdfe',
+    surface: '#ffffff',
+    line: 'rgba(15, 23, 42, 0.09)',
+    lineStrong: 'rgba(15, 23, 42, 0.22)',
+    text: '#111827',
+    textMuted: '#7c8490',
+    accent: '#111827',
+    ok: '#16803c',
+    warn: '#d97706',
+    danger: '#dc2626',
+    moonBlue: '#3b82f6',
+    isDark: false,
+  }
+
+  const longTitle = '# 浅色主题下「在线」还是灰色的吗'
+  const exact14Title = '一二三四五六七八九十甲乙丙丁'
+  const node = {
+    id: 'node-1',
+    name: 'Mac-Mini',
+    platform: 'darwin',
+    status: 'online',
+    adapters: [
+      { provider: 'hermes', status: 'ready' },
+      { provider: 'codex', status: 'ready' },
+      { provider: 'dsh', status: 'ready' },
+    ],
+  }
+  const universe = buildLiveFleetUniverse(
+    [node],
+    { 'node-1::hermes::h-extra': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra', title: exact14Title } },
+    {},
+    { 'node-1::codex::c-1': 'run-1' },
+    [{
+      callId: 'gate-1',
+      nodeId: 'node-1',
+      provider: 'dsh',
+      sessionId: 'd-1',
+      title: '审批命令',
+      command: 'echo hi',
+      risk: 'medium',
+      decision: 'pending',
+      createdAt: 1000,
+    }],
+    [],
+    {
+      'node-1::hermes::h-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-1', title: longTitle },
+      'node-1::codex::c-1': { nodeId: 'node-1', provider: 'codex', sessionId: 'c-1', title: 'Run Codex' },
+      'node-1::dsh::d-1': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-1', title: 'Gate Claude' },
+    },
+  )
+  const idleAnchor = universe.planets.find(p => p.realSessionKey === 'node-1::hermes::h-1')
+  const idleExtra = universe.planets.find(p => p.realSessionKey === 'node-1::hermes::h-extra')
+
+  // 1. 近距离（≥ 1.15）：全部显示，且最多 14 字超出用「…」
+  const closeCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    closeCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.15 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null,
+  )
+  assert.deepEqual(
+    new Set(closeCtx.texts.map(e => e.text)),
+    new Set(['# 浅色主题下「在线」还是…', exact14Title, 'Run Codex', 'Gate Claude']),
+  )
+  for (const ev of closeCtx.texts) {
+    assert.ok(Array.from(ev.text).length <= 14, `标题 "${ev.text}" 长度不得超过 14 字`)
+  }
+
+  // 2. 默认缩放（0.85–1.15）：无选中/悬停时只显示运行中与待审批
+  const midCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    midCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.0 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'client', id: '' }, null,
+  )
+  assert.deepEqual(new Set(midCtx.texts.map(e => e.text)), new Set(['Run Codex', 'Gate Claude']))
+
+  // 3. 默认缩放下选中/悬停空闲行星时，一并显示它们
+  const midFocusCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    midFocusCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.0 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'planet', id: idleAnchor.id }, { type: 'planet', id: idleExtra.id },
+  )
+  assert.deepEqual(
+    new Set(midFocusCtx.texts.map(e => e.text)),
+    new Set(['# 浅色主题下「在线」还是…', exact14Title, 'Run Codex', 'Gate Claude']),
+  )
+
+  // 4. 远景（< 0.85）：全部隐藏（即使选中/悬停/运行中/待审批）
+  const farCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    farCtx, 800, 600, 1, { x: 0, y: 0, zoom: 0.84 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], { type: 'planet', id: idleAnchor.id }, { type: 'planet', id: idleExtra.id },
+  )
+  assert.equal(farCtx.texts.length, 0, '远景（< 0.85）必须隐藏全部行星标题')
+
+  // 5. 200ms 淡入淡出：从默认缩放到近距离平滑淡入，再到远景平滑淡出
+  const visMap = new Map()
+  const noSel = { type: 'client', id: '' }
+  stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 1.0, noSel, null, 16)
+  assert.equal(visMap.get(idleAnchor.id), 0)
+  stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 1.2, noSel, null, 100)
+  assert.ok(Math.abs(visMap.get(idleAnchor.id) - 0.5) < 1e-6, '100ms 应淡入至 0.5')
+  const midFadeCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    midFadeCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.2 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], noSel, null, undefined, 1, undefined, undefined, visMap,
+  )
+  const fadedAnchorText = midFadeCtx.texts.find(e => e.text === '# 浅色主题下「在线」还是…')
+  assert.ok(fadedAnchorText && Math.abs(fadedAnchorText.alpha - 0.88 * 0.5) < 1e-6)
+
+  stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 1.2, noSel, null, 100)
+  assert.equal(visMap.get(idleAnchor.id), 1, '200ms 应完成淡入')
+
+  stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 0.7, noSel, null, 100)
+  assert.ok(Math.abs(visMap.get(idleAnchor.id) - 0.5) < 1e-6, '切到远景 100ms 应淡出至 0.5')
+  stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 0.7, noSel, null, 100)
+  assert.equal(visMap.get(idleAnchor.id), 0, '切到远景 200ms 应完全淡出')
+  const fadedOutCtx = createTextRecordingCtx()
+  renderUniverseFrame(
+    fadedOutCtx, 800, 600, 1, { x: 0, y: 0, zoom: 0.7 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [], [], [], noSel, null, undefined, 1, undefined, undefined, visMap,
+  )
+  assert.equal(fadedOutCtx.texts.length, 0)
+})
+
+test('Universe 发送光弹：立即收起浮层、非重置刷新保留飞行中光弹、失败重开并聚焦错误区', async () => {
+  const fs = await import('node:fs')
+  const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
+
+  // 1. 不再存在 1.2s 延迟收起浮层，发送后立即收起
+  assert.equal(pageSrc.includes('POPOVER_AUTO_CLOSE_DELAY_MS'), false, '不应再延迟 1.2 秒才收起浮层')
+  assert.equal(pageSrc.includes('schedulePopoverAutoClose'), false, '不应再调度延迟收起计时器')
+  assert.ok(pageSrc.includes('closePopoverForSessionSend(sKey)'), '发送后应立即收起浮层')
+
+  // 2. loadUniverseData 非重置刷新时不清空飞行中的光弹/冲击波/微粒
+  const loadMatch = pageSrc.match(/function loadUniverseData[\s\S]*?bumpUi\(\)\s*\}/)
+  assert.ok(loadMatch, '应找到 loadUniverseData 定义')
+  assert.ok(loadMatch[0].includes('if (resetCamera) {\n    client.value = data.client\n    core.value = data.core\n    bullets.length = 0'), '仅 resetCamera 时才清空 bullets')
+
+  // 3. 失败时重新打开该行星浮层并聚焦错误区
+  assert.ok(pageSrc.includes('reopenPlanetOnSendError(sKey)'), '发送失败应重新打开行星浮层')
+  assert.ok(pageSrc.includes('ref="sendErrorEl"') && pageSrc.includes('sendErrorEl.value?.focus'), '失败错误区应可聚焦并在重开后聚焦')
+})
+
+test('Universe 回复光弹：按 assistant 消息 ID 集合做差、800ms 同会话节流与页面接入', async () => {
+  const seen = new Map()
+  const s1 = 'node-1::codex::s-1'
+  const s2 = 'node-1::hermes::s-2'
+
+  // 1. 初始化 seedOnly 记录已有消息，不触发光弹
+  assert.deepEqual(
+    diffNewAssistantMessageSessions(seen, {
+      [s1]: [
+        { id: 'u1', role: 'user' },
+        { id: 'a1', role: 'assistant' },
+      ],
+    }, { seedOnly: true }),
+    [],
+  )
+
+  // 2. 新增 user/system 消息或流式更新同一 assistant ID 不触发
+  assert.deepEqual(
+    diffNewAssistantMessageSessions(seen, {
+      [s1]: [
+        { id: 'u1', role: 'user' },
+        { id: 'a1', role: 'assistant' },
+        { id: 'u2', role: 'user' },
+        { id: 'sys1', role: 'system' },
+      ],
+    }),
+    [],
+  )
+
+  // 3. 数组长度不变（例如 500 条裁剪掉旧消息并追加新 assistant）仍能靠 ID 集合差识别
+  assert.deepEqual(
+    diffNewAssistantMessageSessions(seen, {
+      [s1]: [
+        { id: 'u2', role: 'user' },
+        { id: 'a2', role: 'assistant' },
+      ],
+    }),
+    [s1],
+  )
+
+  // 4. 新会话首次出现 assistant 消息能识别；空 key 忽略；移除的会话自动清理
+  assert.deepEqual(
+    diffNewAssistantMessageSessions(seen, {
+      '': [{ id: 'a-empty', role: 'assistant' }],
+      [s2]: [{ id: 'a-s2-1', role: 'assistant' }],
+    }),
+    [s2],
+  )
+  assert.equal(seen.has(s1), false, '已移除会话应从 seen 集合清理')
+  assert.equal(seen.has(''), false, '空 sessionKey 不得记录')
+
+  // 5. 同会话 800ms 节流，跨会话互不阻塞
+  assert.equal(REPLY_BULLET_THROTTLE_MS, 800)
+  const lastFired = new Map()
+  assert.equal(allowThrottledSessionReply(lastFired, s1, 1000), true)
+  assert.equal(allowThrottledSessionReply(lastFired, s1, 1799), false, '800ms 内同会话应被节流')
+  assert.equal(allowThrottledSessionReply(lastFired, s2, 1200), true, '不同会话不受同会话节流影响')
+  assert.equal(allowThrottledSessionReply(lastFired, s1, 1800), true, '满 800ms 后允许再次发射')
+
+  // 6. UniversePage.vue 正确接入 reply 光弹、中继、暂停/不可见保护与 hitPop 脉冲
+  const fs = await import('node:fs')
+  const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
+  assert.ok(pageSrc.includes('diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession)'), '应监听 messagesBySession 并用 ID 集合做差')
+  assert.ok(pageSrc.includes('allowThrottledSessionReply(lastReplyBulletAt, sKey, now)'), '应对同一会话做 800ms 节流')
+  assert.ok(pageSrc.includes('motionPaused.value || document.hidden'), '暂停动效或页面不可见时不发射回复光弹')
+  assert.ok(pageSrc.includes("kind: 'reply'") && pageSrc.includes('toClient: true') && pageSrc.includes('bend: 0.16'), '应经 Core 中继发射 kind: reply 光弹到 Client')
+  assert.ok(pageSrc.includes('planet.hitPop = 1'), '回复发射时应触发行星 hitPop 脉冲')
+})
+
+
 
 

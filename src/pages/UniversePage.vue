@@ -4,22 +4,26 @@ import { ApiError } from '../api/client'
 import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
 import { desktopPlatform } from '../desktop/platform'
-import { decideGate, getRun, listRuns, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
+import { cancelRun, decideGate, getRun, listRuns, retryRun, retryTask, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
 import { sessionKey, useFleetStore } from '../stores/fleet'
 import type { AdapterProvider } from '../types/fleet'
-import { hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
+import { getDebrisArcPillRect, hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
 import {
-  PLAIN_ORBIT_SPEED,
-  PROVIDER_COLORS,
   RUN_WINDOW,
   SESSION_WINDOW,
+  allowThrottledSessionReply,
   buildLiveFleetUniverse,
   bulletEase,
+  collectFocusableBodies,
+  diffNewAssistantMessageSessions,
   getMoonPosition,
   getPlanetPosition,
+  getProviderColor,
   getRunOrbitRadius,
   hasPendingGate,
+  hasRetryableTasks,
   isActiveRun,
+  isRetryableTask,
   parabolaPoint,
   planRunDetailRefresh,
   projectOrchRun,
@@ -35,6 +39,7 @@ import {
   type OrchRunProjection,
   type TracerBullet,
   type TracerBulletRelay,
+  type UniverseBodyTarget,
   type UniversePlanet,
   type UniverseRipple,
   type UniverseSpark,
@@ -43,6 +48,7 @@ import {
 import {
   readStudioloPalette,
   renderUniverseFrame,
+  stepPlanetTitleVisibility,
   type CameraState,
   type PointerFieldState,
   type RenderSelection,
@@ -73,6 +79,11 @@ const viewportEl = ref<HTMLElement | null>(null)
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const popoverEl = ref<HTMLElement | null>(null)
 const msgInputEl = ref<HTMLInputElement | null>(null)
+const sendErrorEl = ref<HTMLElement | null>(null)
+const gateHudBtnEl = ref<HTMLButtonElement | null>(null)
+
+let lastFocusTrigger: HTMLElement | null = null
+let lastFocusTriggerKind: 'gate-hud' | 'canvas' | 'other' | null = null
 
 const stars = ref<UniverseStar[]>([])
 const planets = ref<UniversePlanet[]>([])
@@ -85,6 +96,41 @@ const loadingRunDetails = new Map<string, AbortController>()
 const failedRunDetails = reactive(new Set<string>())
 const decidingGates = reactive(new Set<string>())
 const submittedGates = reactive(new Set<string>())
+type SessionGateFeedback =
+  | { status: 'submitting'; decision: 'approve' | 'deny' }
+  | { status: 'timeout'; message: string }
+  | { status: 'error'; message: string }
+const SESSION_GATE_CONFIRM_TIMEOUT_MS = 15_000
+const sessionGateStates = reactive(new Map<string, SessionGateFeedback>())
+const sessionGateTimers = new Map<string, number>()
+type SessionSendFeedback =
+  | {
+      status: 'pending'
+      text: string
+      requestId?: string
+      baselineMsgIds: Set<string>
+      baselineRunningId?: string
+    }
+  | {
+      status: 'failed'
+      text: string
+      requestId?: string
+      message: string
+    }
+const SESSION_SEND_CONFIRM_TIMEOUT_MS = 20_000
+const sessionSendStates = reactive(new Map<string, SessionSendFeedback>())
+const sessionSendTimers = new Map<string, number>()
+const seenAssistantMsgIds = new Map<string, Set<string>>()
+const lastReplyBulletAt = new Map<string, number>()
+const planetTitleVisibility = new Map<string, number>()
+const highlightedTaskKey = ref('')
+let highlightTaskTimer: number | undefined
+const confirmingCancelRunId = ref('')
+const cancelingRuns = reactive(new Set<string>())
+const cancelRunErrors = reactive(new Map<string, string>())
+const retryingRuns = reactive(new Set<string>())
+const retryingTasks = reactive(new Set<string>())
+const retryRunErrors = reactive(new Map<string, string>())
 const openingSession = ref(false)
 let runPoll: number | undefined
 let runRead: AbortController | undefined
@@ -124,6 +170,12 @@ const selectedParentId = ref<string | null>(null)
 const uiTick = ref(0)
 
 let hoveredRef: RenderSelection | null = null
+const hoveredFailedPlanetId = ref('')
+const sendErrorTooltipStyle = ref<{ left: string; top: string; transform: string }>({
+  left: '0px',
+  top: '0px',
+  transform: 'translate(-50%, -100%)',
+})
 let arcHoverProgress = 0
 /** 选中锁焦动效进度（0 -> 1） */
 let selectionAnim = 1
@@ -136,6 +188,8 @@ const cam: CameraState = { x: -42, y: 2, zoom: 1.0 }
 const targetCam: CameraState = { x: -42, y: 2, zoom: 1.0 }
 
 let palette: UniversePalette = readStudioloPalette()
+const isDarkPalette = ref(Boolean(palette.isDark))
+const providerColor = (provider: UniversePlanet['provider']) => getProviderColor(provider, isDarkPalette.value)
 let viewW = 900
 let viewH = 600
 let dpr = 1
@@ -197,7 +251,7 @@ function scheduleActivityExpiry() {
   let next = Math.min(...visibleRuns.value
     .filter(run => !isActiveRun(run) && !hasPendingGate(run))
     .map(run => run.activityAt + RUN_WINDOW))
-  // Recent sessions beyond the full tier can enter the plain tier as soon as they expire.
+  // Sessions within 24h can expire into archived once the 24h window passes.
   for (const { activityAt } of sessionEntries.value) {
     if (activityAt > now) next = Math.min(next, activityAt)
     else if (activityAt > now - SESSION_WINDOW) next = Math.min(next, activityAt + SESSION_WINDOW)
@@ -219,7 +273,7 @@ const debrisArc = computed<ArcGeometry>(() => {
   for (const star of stars.value) {
     const outerOrbit = planets.value.some(p => p.starId === star.id && p.kind === 'run')
       ? getRunOrbitRadius(star)
-      : Math.max(...star.agentOrbits.map(orbit => orbit.targetR))
+      : Math.max(0, ...star.agentOrbits.map(orbit => orbit.targetR))
     const reach = stars.value.length === 1 ? outerOrbit : Math.hypot(star.x, star.y) + outerOrbit * 0.65
     outerReach = Math.max(outerReach, reach)
   }
@@ -249,6 +303,19 @@ function computeOverviewCamera(): CameraState {
   return { x: -42, y: props.mobile ? 32 : 2, zoom }
 }
 
+function syncCameraIfPaused() {
+  if (!motionPaused.value) return
+  cam.x = targetCam.x
+  cam.y = targetCam.y
+  cam.zoom = targetCam.zoom
+}
+
+function adjustCameraZoom(factor: number) {
+  const minZ = props.mobile ? 0.4 : 0.52
+  targetCam.zoom = Math.max(minZ, Math.min(3.5, targetCam.zoom * factor))
+  syncCameraIfPaused()
+}
+
 function focusCamera(mode: 'overview' | string, immediate = false) {
   activeCameraId.value = mode
   if (mode === 'overview') {
@@ -264,7 +331,7 @@ function focusCamera(mode: 'overview' | string, immediate = false) {
       targetCam.zoom = 1.68
     }
   }
-  if (immediate) {
+  if (immediate || motionPaused.value) {
     cam.x = targetCam.x
     cam.y = targetCam.y
     cam.zoom = targetCam.zoom
@@ -272,12 +339,12 @@ function focusCamera(mode: 'overview' | string, immediate = false) {
 }
 
 function loadUniverseData(resetCamera = false, immediateCam = false) {
-  const { full, plain } = sessionTiers.value
+  const { full, anchor } = sessionTiers.value
   const sessions = Object.fromEntries(full.map(({ key, session }) => [key, session]))
-  const plainSessions = Object.fromEntries(plain.map(({ key, session }) => [key, session]))
+  const anchorSessions = Object.fromEntries(anchor.map(({ key, session }) => [key, session]))
   const data = buildLiveFleetUniverse(
     fleet.nodes, sessions, fleet.messagesBySession,
-    fleet.runningBySession, fleet.pendingApprovalsList, visibleRuns.value, plainSessions,
+    fleet.runningBySession, fleet.pendingApprovalsList, visibleRuns.value, anchorSessions,
   )
   const keepSelection = !resetCamera || data.stars.length === stars.value.length
   const selectedPlanetId = selectedType.value === 'moon' ? selectedParentId.value : selectedId.value
@@ -288,16 +355,25 @@ function loadUniverseData(resetCamera = false, immediateCam = false) {
   const keepPopover = keepSelection && selectionExists && popoverOpen.value
   stars.value = data.stars
   planets.value = data.planets
-  client.value = data.client
-  core.value = data.core
-  bullets.length = 0
-  ripples.length = 0
-  sparks.length = 0
+  if (resetCamera) {
+    client.value = data.client
+    core.value = data.core
+    bullets.length = 0
+    ripples.length = 0
+    sparks.length = 0
+  } else {
+    const planetIds = new Set(data.planets.map(planet => planet.id))
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const targetId = bullets[i].toPlanetId ?? bullets[i].relay?.toPlanetId
+      if (targetId && !planetIds.has(targetId)) bullets.splice(i, 1)
+    }
+  }
   if (!keepPopover) {
+    const focusInsidePopover = Boolean(popoverEl.value && document.activeElement && popoverEl.value.contains(document.activeElement))
     selectedType.value = data.planets.length ? 'planet' : 'star'
     selectedId.value = data.planets[0]?.id ?? data.stars[0]?.id ?? ''
     selectedParentId.value = null
-    closePopover()
+    closePopover(focusInsidePopover)
     if (resetCamera && !historyOpen.value) focusCamera('overview', immediateCam)
   }
   bumpUi()
@@ -444,7 +520,7 @@ async function refreshRuns(priorityId?: string) {
       orchRuns.value,
       visibleRuns.value,
       runDetails,
-      { priorityId, selectedId: popoverRun.value?.id },
+      { priorityId, selectedId: expandedHistoryRun.value?.id ?? popoverRun.value?.id },
     )
     await fetchRunDetailsBatch(immediate, request.signal, isCurrent)
     if (!isCurrent()) return
@@ -480,7 +556,10 @@ watch(() => props.reducedMotion, value => {
 watch(() => fleet.nodes.slice(), (nodes, previous) => {
   if (nodes.length !== previous.length || nodes.some((node, i) =>
     node.id !== previous[i].id || node.platform !== previous[i].platform
-    || node.adapters[0]?.provider !== previous[i].adapters[0]?.provider,
+    || node.adapters.length !== previous[i].adapters.length
+    || node.adapters.some((adapter, idx) =>
+      adapter.provider !== previous[i].adapters[idx]?.provider
+      || adapter.status !== previous[i].adapters[idx]?.status),
   )) {
     loadUniverseData(true)
     return
@@ -490,9 +569,15 @@ watch(() => fleet.nodes.slice(), (nodes, previous) => {
     star.name = star.fullName = nodes[i].name
   }
 })
-watch(() => fleet.pendingApprovalsList.slice(), () => loadUniverseData())
+watch(() => fleet.pendingApprovalsList.slice(), approvals => {
+  const activeIds = new Set(approvals.map(item => item.callId))
+  for (const callId of [...sessionGateStates.keys()]) {
+    if (!activeIds.has(callId)) clearSessionGateState(callId)
+  }
+  loadUniverseData()
+})
 watch(sessionTiers, (tiers, previous) => {
-  const changed = (['full', 'plain'] as const).some(tier => {
+  const changed = (['full', 'anchor'] as const).some(tier => {
     const keys = new Set(previous[tier].map(entry => entry.key))
     return tiers[tier].length !== keys.size || tiers[tier].some(entry => !keys.has(entry.key))
   })
@@ -501,20 +586,63 @@ watch(sessionTiers, (tiers, previous) => {
     return
   }
   for (const planet of planets.value) {
+    if (!planet.realSessionKey) continue
     const session = fleet.sessionsByKey[planet.realSessionKey]
-    if (session) planet.title = session.title || session.sessionId
+    if (session) planet.title = session.title?.trim() || session.sessionId
   }
 })
+
+function seedSeenAssistantMsgIds() {
+  diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession, { seedOnly: true })
+}
+
+seedSeenAssistantMsgIds()
+
+watch(
+  () => Object.entries(fleet.messagesBySession).map(([key, list]) => {
+    const assistantIds: string[] = []
+    for (const msg of list ?? []) {
+      if (msg.role === 'assistant' && msg.id) assistantIds.push(msg.id)
+    }
+    return [key, assistantIds] as const
+  }),
+  () => {
+    if (!mounted) {
+      seedSeenAssistantMsgIds()
+      return
+    }
+    const newSessionKeys = diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession)
+    if (!newSessionKeys.length || motionPaused.value || document.hidden) return
+    const now = Date.now()
+    for (const sKey of newSessionKeys) {
+      const planet = planets.value.find(p => p.kind !== 'run' && p.realSessionKey === sKey)
+      if (!planet) continue
+      if (!allowThrottledSessionReply(lastReplyBulletAt, sKey, now)) continue
+      fireReplyVisuals(planet)
+    }
+  },
+)
 watch(visibleRuns, updateRunPlanets)
 watch([sessionTiers, visibleRuns], scheduleActivityExpiry)
 watch(orchRuns, runs => {
   const pendingIds = new Set(runs.flatMap(run => run.pendingGates?.map(gate => gate.id) ?? []))
   for (const id of submittedGates) if (!pendingIds.has(id)) submittedGates.delete(id)
+  const activeRunIds = new Set(runs.filter(isActiveRun).map(run => run.id))
+  if (confirmingCancelRunId.value && !activeRunIds.has(confirmingCancelRunId.value)) {
+    confirmingCancelRunId.value = ''
+  }
+  for (const id of [...cancelRunErrors.keys()]) {
+    if (!activeRunIds.has(id)) cancelRunErrors.delete(id)
+  }
+  const runIds = new Set(runs.map(run => run.id))
+  for (const id of [...retryRunErrors.keys()]) {
+    if (!runIds.has(id)) retryRunErrors.delete(id)
+  }
 })
 
 watch(() => ({ ...fleet.runningBySession }), (running, previous) => {
   for (const planet of planets.value) {
-    if (planet.kind === 'run') continue
+    if (planet.kind === 'run' || !planet.realSessionKey) continue
     const key = planet.realSessionKey
     if (planet.gate?.state === 'open' || Boolean(running[key]) === Boolean(previous[key])) continue
     planet.status = running[key] ? 'running' : 'idle'
@@ -580,16 +708,55 @@ function toggleHistoryRun(run: OrchRunProjection) {
 }
 
 const activeRunAttempts = computed(() => activeRun.value?.tasks.reduce((sum, task) => sum + task.attempts, 0) ?? 0)
-const activeRunRows = computed(() => {
-  const run = activeRun.value
+function buildRunRows(run: OrchRunProjection | undefined, useTaskTitle = false) {
   if (!run) return []
   const gates = new Map(run.pendingGates?.map(gate => [gate.id, gate]))
   const tasks = run.tasks.map(task => {
     const gate = task.gateId ? gates.get(task.gateId) : undefined
     if (gate) gates.delete(gate.id)
-    return { key: `task:${task.key}`, title: task.key, task, gate }
+    return {
+      key: `task:${task.key}`,
+      title: useTaskTitle ? (task.title || task.key) : task.key,
+      tooltip: useTaskTitle ? task.key : task.title,
+      task,
+      gate,
+    }
   })
-  return [...tasks, ...Array.from(gates.values(), gate => ({ key: `gate:${gate.id}`, title: gate.summary, task: undefined, gate }))]
+  return [
+    ...tasks,
+    ...Array.from(gates.values(), gate => ({
+      key: `gate:${gate.id}`,
+      title: gate.summary,
+      tooltip: gate.summary,
+      task: undefined,
+      gate,
+    })),
+  ]
+}
+const activeRunRows = computed(() => buildRunRows(activeRun.value, false))
+const expandedHistoryRunRows = computed(() => buildRunRows(expandedHistoryRun.value, true))
+
+const activeSendState = computed(() => {
+  const key = activePlanet.value?.realSessionKey
+  return key ? sessionSendStates.get(key) : undefined
+})
+
+const hoveredSendError = computed(() => {
+  const planetId = hoveredFailedPlanetId.value
+  if (!planetId) return null
+  if (popoverOpen.value && selectedType.value === 'planet' && selectedId.value === planetId) return null
+  const planet = planets.value.find(p => p.id === planetId)
+  if (!planet?.realSessionKey) return null
+  const state = sessionSendStates.get(planet.realSessionKey)
+  if (state?.status !== 'failed') return null
+  return { planetId, message: state.message }
+})
+
+watch(activeRunRows, rows => {
+  if (!popoverOpen.value || selectedType.value !== 'moon' || !activeMoon.value) return
+  if (rows.some(row => row.task?.key === activeMoon.value?.name) && highlightedTaskKey.value !== activeMoon.value.name) {
+    focusRunTaskRow(activeMoon.value.name)
+  }
 })
 
 const activeStar = computed<UniverseStar | undefined>(() => {
@@ -619,7 +786,7 @@ const sortedActiveOrbits = computed(() => {
 
 const openGates = computed(() => {
   void uiTick.value
-  return planets.value.filter(p => p.sessionTier !== 'plain' && p.status === 'gate' && p.gate?.state === 'open')
+  return planets.value.filter(p => p.status === 'gate' && p.gate?.state === 'open')
 })
 
 const latestMessages = computed(() => {
@@ -688,19 +855,150 @@ function updatePopoverPosition(recomputeSide = false) {
   popoverStyle.value = { left: `${left.toFixed(1)}px`, top: `${top.toFixed(1)}px` }
 }
 
-function closePopover() {
+function updateSendErrorTooltipPosition() {
+  const err = hoveredSendError.value
+  if (!err) return
+  const planet = planets.value.find(p => p.id === err.planetId)
+  if (!planet) return
+  const pp = getPlanetPosition(stars.value, planet)
+  const sc = worldToScreen(pp.x, pp.y)
+  const pad = 12
+  const maxHalfW = Math.min(130, Math.max(0, viewW / 2 - pad))
+  const left = Math.max(pad + maxHalfW, Math.min(viewW - pad - maxHalfW, sc.x))
+  const placeBelow = sc.y < 54
+  const top = placeBelow
+    ? Math.min(viewH - pad, sc.y + Math.max(18, planet.radius * cam.zoom + 12))
+    : Math.max(pad, sc.y - Math.max(16, planet.radius * cam.zoom + 10))
+  sendErrorTooltipStyle.value = {
+    left: `${left.toFixed(1)}px`,
+    top: `${top.toFixed(1)}px`,
+    transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+  }
+}
+
+function captureFocusTrigger(explicit?: HTMLElement | null, kind?: 'gate-hud' | 'canvas' | 'other') {
+  if (explicit) {
+    if (popoverEl.value?.contains(explicit)) return
+    lastFocusTrigger = explicit
+    lastFocusTriggerKind = kind ?? (explicit === canvasEl.value ? 'canvas' : explicit === gateHudBtnEl.value ? 'gate-hud' : 'other')
+    return
+  }
+  if (panelOpen.value) return
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (active && active !== document.body && !popoverEl.value?.contains(active)) {
+    lastFocusTrigger = active
+    lastFocusTriggerKind = active === canvasEl.value ? 'canvas' : active === gateHudBtnEl.value ? 'gate-hud' : 'other'
+  } else {
+    lastFocusTrigger = canvasEl.value
+    lastFocusTriggerKind = 'canvas'
+  }
+}
+
+function restoreFocusAfterClose() {
+  const target = lastFocusTrigger
+  const kind = lastFocusTriggerKind
+  lastFocusTrigger = null
+  lastFocusTriggerKind = null
+  void nextTick(() => {
+    if (!mounted || panelOpen.value) return
+    if (kind === 'gate-hud' && gateHudBtnEl.value?.isConnected) {
+      gateHudBtnEl.value.focus({ preventScroll: true })
+      return
+    }
+    if (target && target.isConnected && target !== document.body) {
+      target.focus({ preventScroll: true })
+      return
+    }
+    if (canvasEl.value?.isConnected && canvasEl.value.tabIndex >= 0) {
+      canvasEl.value.focus({ preventScroll: true })
+    }
+  })
+}
+
+function clearHighlightedTask() {
+  if (highlightTaskTimer !== undefined) {
+    window.clearTimeout(highlightTaskTimer)
+    highlightTaskTimer = undefined
+  }
+  highlightedTaskKey.value = ''
+}
+
+function focusRunTaskRow(taskKey: string) {
+  if (!taskKey) return
+  clearHighlightedTask()
+  void nextTick(() => {
+    if (!mounted || !popoverOpen.value) return
+    highlightedTaskKey.value = taskKey
+    const rows = popoverEl.value?.querySelectorAll<HTMLElement>('[data-task-key]')
+    if (rows) {
+      for (const row of rows) {
+        if (row.dataset.taskKey === taskKey) {
+          if (typeof row.scrollIntoView === 'function') {
+            row.scrollIntoView({ block: 'nearest', behavior: motionPaused.value || props.reducedMotion ? 'auto' : 'smooth' })
+          }
+          break
+        }
+      }
+    }
+    highlightTaskTimer = window.setTimeout(() => {
+      highlightedTaskKey.value = ''
+      highlightTaskTimer = undefined
+    }, 1200)
+  })
+}
+
+function closePopoverForSessionSend(sKey: string) {
+  if (!popoverOpen.value || selectedType.value !== 'planet' || activePlanet.value?.realSessionKey !== sKey) return
+  const active = document.activeElement
+  const shouldRestoreFocus = !active || active === document.body || Boolean(popoverEl.value?.contains(active))
+  closePopover(shouldRestoreFocus)
+}
+
+function reopenPlanetOnSendError(sKey: string) {
+  if (!mounted) return
+  const planet = planets.value.find(p => p.realSessionKey === sKey)
+  if (!planet) return
+  const alreadyOpenOnPlanet = popoverOpen.value && selectedType.value === 'planet' && selectedId.value === planet.id
+  if (!alreadyOpenOnPlanet) {
+    if (!panelOpen.value) captureFocusTrigger(canvasEl.value, 'canvas')
+    closeHistory(false)
+    clearHighlightedTask()
+    selectedType.value = 'planet'
+    selectedId.value = planet.id
+    selectedParentId.value = null
+    selectionAnim = motionPaused.value ? 1 : 0
+    popoverOpen.value = true
+    bumpUi()
+  }
+  void nextTick(() => {
+    if (!mounted || !popoverOpen.value) return
+    if (selectedType.value !== 'planet' || activePlanet.value?.realSessionKey !== sKey) return
+    updatePopoverPosition(true)
+    sendErrorEl.value?.focus({ preventScroll: true })
+  })
+}
+
+function closePopover(restoreFocus = true) {
+  const wasOpen = popoverOpen.value
   popoverOpen.value = false
   draftMessage.value = ''
+  confirmingCancelRunId.value = ''
+  clearHighlightedTask()
+  if (wasOpen && restoreFocus) restoreFocusAfterClose()
 }
 
-function closeHistory() {
+function closeHistory(restoreFocus = true) {
+  const wasOpen = historyOpen.value
   historyOpen.value = false
   expandedHistoryRunId.value = ''
+  confirmingCancelRunId.value = ''
   historyAnchor = null
+  if (wasOpen && restoreFocus) restoreFocusAfterClose()
 }
 
-function openHistory(anchor: { x: number; y: number }) {
-  closePopover()
+function openHistory(anchor: { x: number; y: number }, trigger?: HTMLElement | null) {
+  captureFocusTrigger(trigger ?? canvasEl.value, 'canvas')
+  closePopover(false)
   historyAnchor = anchor
   historyFilter.value = 'all'
   historyOpen.value = true
@@ -713,17 +1011,30 @@ function openHistory(anchor: { x: number; y: number }) {
 function setHistoryFilter(filter: typeof historyFilter.value) {
   historyFilter.value = filter
   expandedHistoryRunId.value = ''
+  confirmingCancelRunId.value = ''
 }
 
 function openHistoryFromKeyboard() {
-  if (debrisArc.value.count > 0) openHistory({ x: cam.x, y: cam.y })
+  if (debrisArc.value.count > 0) openHistory({ x: cam.x, y: cam.y }, canvasEl.value)
+}
+
+function onCanvasActivateKey() {
+  if (popoverOpen.value) {
+    const focusTarget = msgInputEl.value
+      ?? popoverEl.value?.querySelector<HTMLElement>('button, input, [tabindex]')
+    focusTarget?.focus({ preventScroll: true })
+    return
+  }
+  openHistoryFromKeyboard()
 }
 
 function spawnRipple(x: number, y: number, color: string, maxR = 20) {
+  if (motionPaused.value) return
   ripples.push({ x, y, r: 2.5, maxR, alpha: 0.9, color })
 }
 
 function emitImpactSparks(x: number, y: number, dirX: number, dirY: number, color: string, count = 5) {
+  if (motionPaused.value) return
   const baseAngle = Math.atan2(dirY, dirX)
   for (let i = 0; i < count; i++) {
     const spread = (Math.random() - 0.5) * 1.45
@@ -743,6 +1054,7 @@ function emitImpactSparks(x: number, y: number, dirX: number, dirY: number, colo
 }
 
 function applyMuzzleRecoil(source: 'client' | 'core' | UniversePlanet, toPt: { x: number; y: number }, color: string) {
+  if (motionPaused.value) return
   const fromPt = source === 'client'
     ? client.value
     : source === 'core'
@@ -824,30 +1136,72 @@ function fireBullet(opts: {
   })
 }
 
-async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
-  const star = stars.value.find(s => s.id === planet.starId)
-  if (!star) return
-  try {
-    await fleet.sendPromptToSpecificSession(planet.realSessionKey, text)
-  } catch (error) {
-    emit('action', error instanceof Error ? error.message : '发送指令失败')
-    return
+function clearSessionSendState(sKey: string) {
+  const timer = sessionSendTimers.get(sKey)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    sessionSendTimers.delete(sKey)
   }
-  const orb = star.agentOrbits.find(o => o.provider === planet.provider)
+  sessionSendStates.delete(sKey)
+}
 
+function clearAllSessionSendStates() {
+  for (const timer of sessionSendTimers.values()) window.clearTimeout(timer)
+  sessionSendTimers.clear()
+  sessionSendStates.clear()
+}
+
+function setSessionSendFailed(sKey: string, text: string, message: string, requestId?: string) {
+  const timer = sessionSendTimers.get(sKey)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    sessionSendTimers.delete(sKey)
+  }
+  sessionSendStates.set(sKey, { status: 'failed', text, requestId, message })
+  reopenPlanetOnSendError(sKey)
+}
+
+function timeoutMessageForSession(sKey: string): string {
+  const waitReason = fleet.outboxWaitReason[sKey]
+  if (waitReason === 'offline') return '连接已断开，等待节点确认超时'
+  if (waitReason === 'node-offline') return '节点离线，等待节点确认超时'
+  if (waitReason === 'no-route') return 'Core 连接未就绪，等待节点确认超时'
+  return '等待节点确认超时（20 秒未收到确认）'
+}
+
+function startSessionSendPending(
+  sKey: string,
+  text: string,
+  baselineMsgIds: Set<string>,
+  baselineRunningId: string | undefined,
+  requestId?: string,
+) {
+  clearSessionSendState(sKey)
+  sessionSendStates.set(sKey, {
+    status: 'pending',
+    text,
+    requestId,
+    baselineMsgIds,
+    baselineRunningId,
+  })
+  const timer = window.setTimeout(() => {
+    sessionSendTimers.delete(sKey)
+    if (!mounted) return
+    const current = sessionSendStates.get(sKey)
+    if (current?.status === 'pending') {
+      const message = timeoutMessageForSession(sKey)
+      setSessionSendFailed(sKey, current.text, message, current.requestId)
+      emit('action', message)
+    }
+  }, SESSION_SEND_CONFIRM_TIMEOUT_MS)
+  sessionSendTimers.set(sKey, timer)
+}
+
+function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: string) {
+  if (motionPaused.value) return
+  const bColor = star.online ? providerColor(planet.provider) : palette.warn
   client.value.pulse = 1
-  planet.messages.push({ role: 'user', text })
-
-  if (orb) {
-    orb.requests += 6
-    syncOrbitRanks(star)
-  }
-
-  closePopover()
-
-  const bColor = star.online ? (orb?.colorHex || palette.accent) : palette.warn
   applyMuzzleRecoil('client', core.value, bColor)
-
   if (!star.online) {
     fireBullet({
       kind: 'outbox',
@@ -864,11 +1218,8 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
         bend: 0.24,
       },
     })
-    emit('action', `${star.name} 离线，指令已加入待发队列`)
-    bumpUi()
     return
   }
-
   fireBullet({
     kind: 'prompt',
     fromPt: client.value,
@@ -883,12 +1234,191 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
       bend: 0.22,
     },
   })
+}
+
+function fireReplyVisuals(planet: UniversePlanet) {
+  if (motionPaused.value || document.hidden) return
+  const fromPt = getPlanetPosition(stars.value, planet)
+  const bColor = providerColor(planet.provider)
+  const star = stars.value.find(s => s.id === planet.starId)
+  if (star?.online) {
+    planet.hitPop = 1
+    applyMuzzleRecoil(planet, core.value, bColor)
+  }
+  spawnRipple(fromPt.x, fromPt.y, bColor, 18)
+  fireBullet({
+    kind: 'reply',
+    fromPt,
+    toCore: true,
+    color: bColor,
+    relay: {
+      kind: 'reply',
+      toClient: true,
+      color: bColor,
+      bend: 0.16,
+    },
+  })
+}
+
+function reconcileSessionSendState(sKey: string) {
+  const state = sessionSendStates.get(sKey)
+  if (!state || state.status !== 'pending') return
+
+  const msgs = fleet.messagesBySession[sKey] ?? []
+  const trackedMsg = state.requestId ? msgs.find(m => m.requestId === state.requestId) : undefined
+  const outboxItem = state.requestId ? fleet.outbox.find(item => item.id === state.requestId) : undefined
+  const newAssistantMsgs = msgs.filter(m => m.role === 'assistant' && !state.baselineMsgIds.has(m.id))
+  const failedAssistant = newAssistantMsgs.find(m => Boolean(m.error))
+    ?? (state.requestId ? msgs.find(m => m.role === 'assistant' && m.requestId === state.requestId && Boolean(m.error)) : undefined)
+
+  if (trackedMsg?.delivery === 'failed' || trackedMsg?.delivery === 'unknown') {
+    const message = fleet.lastError || (trackedMsg.delivery === 'unknown' ? '发送未确认，连接可能已断开' : '发送指令失败')
+    setSessionSendFailed(sKey, state.text, message, state.requestId)
+    emit('action', message)
+    return
+  }
+  if (outboxItem?.unconfirmed) {
+    const message = fleet.lastError || (outboxItem.unconfirmed.code === 'timeout' ? '发送未确认：连接可能已断开' : '发送指令失败')
+    setSessionSendFailed(sKey, state.text, message, state.requestId)
+    emit('action', message)
+    return
+  }
+  if (failedAssistant?.error) {
+    const message = failedAssistant.error || fleet.lastError || '指令执行失败'
+    setSessionSendFailed(sKey, state.text, message, state.requestId)
+    emit('action', message)
+    return
+  }
+
+  const acked = trackedMsg?.delivery === 'sent'
+    || newAssistantMsgs.some(m => !m.error)
+    || (Boolean(fleet.runningBySession[sKey]) && fleet.runningBySession[sKey] !== state.baselineRunningId)
+  if (!acked) return
+
+  clearSessionSendState(sKey)
+  const planet = planets.value.find(p => p.realSessionKey === sKey)
+  if (planet) {
+    const last = planet.messages[planet.messages.length - 1]
+    if (!last || last.role !== 'user' || last.text !== state.text) {
+      planet.messages.push({ role: 'user', text: state.text })
+    }
+    const star = stars.value.find(s => s.id === planet.starId)
+    const orb = star?.agentOrbits.find(o => o.provider === planet.provider)
+    if (star && orb) {
+      orb.requests += 6
+      syncOrbitRanks(star)
+    }
+  }
   bumpUi()
+}
+
+watch(
+  () => [...sessionSendStates.keys()].map(key => {
+    const state = sessionSendStates.get(key)
+    const msgs = fleet.messagesBySession[key] ?? []
+    const trackedMsg = state?.requestId ? msgs.find(m => m.requestId === state.requestId) : undefined
+    const lastMsg = msgs[msgs.length - 1]
+    const outboxItem = state?.requestId ? fleet.outbox.find(item => item.id === state.requestId) : undefined
+    return [
+      key,
+      msgs.length,
+      trackedMsg?.delivery,
+      lastMsg?.id,
+      lastMsg?.role,
+      lastMsg?.error,
+      fleet.runningBySession[key],
+      outboxItem?.unconfirmed?.code,
+      fleet.lastError,
+    ]
+  }),
+  () => {
+    for (const key of [...sessionSendStates.keys()]) {
+      reconcileSessionSendState(key)
+    }
+  },
+)
+
+async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
+  const star = stars.value.find(s => s.id === planet.starId)
+  if (!star || !planet.realSessionKey) return
+  const sKey = planet.realSessionKey
+  const baselineMsgIds = new Set((fleet.messagesBySession[sKey] ?? []).map(m => m.id))
+  const baselineRunningId = fleet.runningBySession[sKey]
+  startSessionSendPending(sKey, text, baselineMsgIds, baselineRunningId)
+
+  try {
+    await fleet.sendPromptToSpecificSession(sKey, text)
+  } catch (error) {
+    if (!mounted) return
+    const message = error instanceof Error && error.message ? error.message : '发送指令失败'
+    setSessionSendFailed(sKey, text, message)
+    emit('action', message)
+    return
+  }
+  if (!mounted) return
+
+  const newUserMsg = [...(fleet.messagesBySession[sKey] ?? [])]
+    .reverse()
+    .find(m => m.role === 'user' && !baselineMsgIds.has(m.id))
+  const current = sessionSendStates.get(sKey)
+  if (current?.status === 'pending' && newUserMsg?.requestId) {
+    current.requestId = newUserMsg.requestId
+  }
+
+  const targetPlanet = planets.value.find(p => p.realSessionKey === sKey) ?? planet
+  const targetStar = stars.value.find(s => s.id === targetPlanet.starId) ?? star
+  firePromptVisuals(targetPlanet, targetStar, text)
+  bumpUi()
+  reconcileSessionSendState(sKey)
+  if (sessionSendStates.get(sKey)?.status !== 'failed') {
+    closePopoverForSessionSend(sKey)
+  }
+}
+
+function retrySessionSend(planet: UniversePlanet) {
+  const sKey = planet.realSessionKey
+  if (!sKey) return
+  const state = sessionSendStates.get(sKey)
+  if (!state || state.status !== 'failed') return
+  const star = stars.value.find(s => s.id === planet.starId)
+  if (!star) return
+
+  if (state.requestId && fleet.outbox.some(item => item.id === state.requestId)) {
+    const baselineMsgIds = new Set((fleet.messagesBySession[sKey] ?? []).map(m => m.id))
+    const baselineRunningId = fleet.runningBySession[sKey]
+    startSessionSendPending(sKey, state.text, baselineMsgIds, baselineRunningId, state.requestId)
+    fleet.retryOutboxPrompt(state.requestId)
+    firePromptVisuals(planet, star, state.text)
+    bumpUi()
+    reconcileSessionSendState(sKey)
+    if (sessionSendStates.get(sKey)?.status !== 'failed') {
+      closePopoverForSessionSend(sKey)
+    }
+    return
+  }
+
+  if (state.requestId) {
+    fleet.discardFailedPrompt(state.requestId, sKey)
+  }
+  void sendMessageToPlanet(planet, state.text)
+}
+
+function restoreSessionSendDraft(sKey: string) {
+  const state = sessionSendStates.get(sKey)
+  if (!state) return
+  const text = state.text
+  if (state.requestId) {
+    fleet.discardFailedPrompt(state.requestId, sKey)
+  }
+  clearSessionSendState(sKey)
+  draftMessage.value = draftMessage.value.trim() ? `${text}\n${draftMessage.value}` : text
+  void nextTick(() => msgInputEl.value?.focus())
 }
 
 function handleSubmitMessage() {
   const txt = draftMessage.value.trim()
-  if (!txt || !activePlanet.value) return
+  if (!txt || !activePlanet.value || !activePlanet.value.realSessionKey) return
+  if (activeSendState.value?.status === 'pending') return
   draftMessage.value = ''
   void sendMessageToPlanet(activePlanet.value, txt)
 }
@@ -950,12 +1480,132 @@ function recallMoon(planet: UniversePlanet, moonId: string) {
   emit('action', `已召回子代理 ${moon.name}`)
 }
 
+function clearSessionGateState(callId: string) {
+  const timer = sessionGateTimers.get(callId)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    sessionGateTimers.delete(callId)
+  }
+  sessionGateStates.delete(callId)
+}
+
+function clearAllSessionGateStates() {
+  for (const timer of sessionGateTimers.values()) window.clearTimeout(timer)
+  sessionGateTimers.clear()
+  sessionGateStates.clear()
+}
+
+function isSessionGateSubmitting(callId: string): boolean {
+  return sessionGateStates.get(callId)?.status === 'submitting'
+}
+
+function sessionGateStatusText(callId: string): string {
+  const state = sessionGateStates.get(callId)
+  if (!state) return ''
+  return state.status === 'submitting' ? '已提交，等待节点确认' : state.message
+}
+
 function resolveGate(callId: string, approve: boolean) {
+  if (isSessionGateSubmitting(callId)) return
+  clearSessionGateState(callId)
   if (fleet.wsState !== 'online') {
-    emit('action', '节点连接不可用，无法提交审批')
+    const message = '节点连接不可用，无法提交审批'
+    sessionGateStates.set(callId, { status: 'error', message })
+    emit('action', message)
     return
   }
-  fleet.respondPermission(callId, approve ? 'allow_once' : 'deny')
+  try {
+    fleet.respondPermission(callId, approve ? 'allow_once' : 'deny')
+  } catch (error) {
+    const message = error instanceof Error && error.message ? error.message : '提交审批失败，请重试'
+    sessionGateStates.set(callId, { status: 'error', message })
+    emit('action', message)
+    return
+  }
+  if (!fleet.pendingApprovalsList.some(item => item.callId === callId)) return
+  sessionGateStates.set(callId, { status: 'submitting', decision: approve ? 'approve' : 'deny' })
+  const timer = window.setTimeout(() => {
+    sessionGateTimers.delete(callId)
+    if (!mounted) return
+    if (sessionGateStates.get(callId)?.status === 'submitting') {
+      sessionGateStates.set(callId, { status: 'timeout', message: '未收到确认' })
+    }
+  }, SESSION_GATE_CONFIRM_TIMEOUT_MS)
+  sessionGateTimers.set(callId, timer)
+}
+
+function startCancelRun(runId: string) {
+  if (cancelingRuns.has(runId)) return
+  cancelRunErrors.delete(runId)
+  confirmingCancelRunId.value = runId
+}
+
+function cancelCancelConfirm() {
+  confirmingCancelRunId.value = ''
+}
+
+async function submitCancelRun(runId: string) {
+  const route = fleet.coreWorkspaceRoute
+  if (!route || cancelingRuns.has(runId)) return
+  cancelingRuns.add(runId)
+  confirmingCancelRunId.value = ''
+  cancelRunErrors.delete(runId)
+  try {
+    await cancelRun(runId)
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    emit('action', '已取消 Run')
+    await refreshRuns(runId)
+  } catch (error) {
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    const message = error instanceof Error && error.message ? error.message : '取消 Run 失败'
+    cancelRunErrors.set(runId, message)
+    emit('action', message)
+    if (error instanceof ApiError && error.status === 409) void refreshRuns(runId)
+  } finally {
+    if (mounted && fleet.coreWorkspaceRoute === route) cancelingRuns.delete(runId)
+  }
+}
+
+async function submitRetryRun(runId: string) {
+  const route = fleet.coreWorkspaceRoute
+  if (!route || retryingRuns.has(runId)) return
+  retryingRuns.add(runId)
+  retryRunErrors.delete(runId)
+  try {
+    await retryRun(runId)
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    emit('action', '已提交重跑失败任务')
+    await refreshRuns(runId)
+  } catch (error) {
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    const message = error instanceof Error && error.message ? error.message : '重跑失败任务失败'
+    retryRunErrors.set(runId, message)
+    emit('action', message)
+    if (error instanceof ApiError && error.status === 409) void refreshRuns(runId)
+  } finally {
+    if (mounted && fleet.coreWorkspaceRoute === route) retryingRuns.delete(runId)
+  }
+}
+
+async function submitRetryTask(runId: string, taskId: string) {
+  const route = fleet.coreWorkspaceRoute
+  if (!route || !taskId || retryingTasks.has(taskId) || retryingRuns.has(runId)) return
+  retryingTasks.add(taskId)
+  retryRunErrors.delete(runId)
+  try {
+    await retryTask(taskId)
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    emit('action', '已提交重跑任务')
+    await refreshRuns(runId)
+  } catch (error) {
+    if (!mounted || fleet.coreWorkspaceRoute !== route) return
+    const message = error instanceof Error && error.message ? error.message : '重跑任务失败'
+    retryRunErrors.set(runId, message)
+    emit('action', message)
+    if (error instanceof ApiError && error.status === 409) void refreshRuns(runId)
+  } finally {
+    if (mounted && fleet.coreWorkspaceRoute === route) retryingTasks.delete(taskId)
+  }
 }
 
 async function resolveRunGate(runId: string, gateId: string, decision: GateDecision) {
@@ -1026,46 +1676,53 @@ function openRunSession(task: OrchRunProjection['tasks'][number]) {
   }
 }
 
-function focusPlanetWithPopover(planet: UniversePlanet) {
-  closeHistory()
+function focusPlanetWithPopover(
+  planet: UniversePlanet,
+  trigger?: HTMLElement | null,
+  triggerKind?: 'gate-hud' | 'canvas' | 'other',
+) {
+  captureFocusTrigger(trigger, triggerKind)
+  closeHistory(false)
   const pp = getPlanetPosition(stars.value, planet)
   targetCam.x = pp.x
   targetCam.y = pp.y
   targetCam.zoom = Math.max(1.55, targetCam.zoom)
+  syncCameraIfPaused()
   activeCameraId.value = planet.starId
   selectedType.value = 'planet'
   selectedId.value = planet.id
   selectedParentId.value = null
-  selectionAnim = 0
+  selectionAnim = motionPaused.value ? 1 : 0
   popoverOpen.value = true
-  if (planet.kind === 'run' || (planet.sessionTier !== 'plain' && activeStar.value?.online)) {
-    spawnRipple(pp.x, pp.y, PROVIDER_COLORS[planet.provider]?.hex || palette.accent, 18)
+  if (planet.kind === 'run' || activeStar.value?.online) {
+    spawnRipple(pp.x, pp.y, providerColor(planet.provider), 18)
   }
   bumpUi()
   void nextTick(() => updatePopoverPosition(true))
 }
 
 function focusOrbitPlanet(starId: string, provider: UniversePlanet['provider']) {
-  const p = planets.value.find(x => x.starId === starId && x.provider === provider)
+  const p = planets.value.find(x => x.kind !== 'run' && x.starId === starId && x.provider === provider)
   if (p) focusPlanetWithPopover(p)
 }
 
-function focusNextGate() {
+function focusNextGate(trigger?: HTMLElement | null, triggerKind?: 'gate-hud' | 'canvas' | 'other') {
   const next = openGates.value[0]
   if (!next) return
-  focusPlanetWithPopover(next)
+  focusPlanetWithPopover(next, trigger, triggerKind)
 }
 
 function openInRealChat() {
   const p = activePlanet.value
-  if (p) {
-    void fleet.activateSession(p.realSessionKey)
+  if (p?.realSessionKey) {
+    fleet.openNotifiedSession(p.realSessionKey)
+    return
   }
   emit('navigate', 'Chat')
 }
 
 function countPeersOnOrbit(starId: string, provider: UniversePlanet['provider']) {
-  return planets.value.filter(x => x.kind !== 'run' && x.starId === starId && x.provider === provider).length
+  return planets.value.filter(x => x.kind !== 'run' && Boolean(x.realSessionKey) && x.starId === starId && x.provider === provider).length
 }
 
 function resizeCanvas() {
@@ -1093,17 +1750,6 @@ function hitTest(sx: number, sy: number): { type: RenderSelection['type']; id: s
   let planetHit: ReturnType<typeof hitTest> = null
   let planetDistance = Infinity
   for (const p of planets.value) {
-    if (p.sessionTier === 'plain') continue
-    const pp = getPlanetPosition(stars.value, p)
-    const distance = Math.hypot(w.x - pp.x, w.y - pp.y)
-    if (distance <= p.radius + 6) {
-      planetHit = { type: 'planet', id: p.id, x: pp.x, y: pp.y }
-      planetDistance = distance
-      break
-    }
-  }
-  for (const p of planets.value) {
-    if (p.sessionTier !== 'plain') continue
     const pp = getPlanetPosition(stars.value, p)
     const distance = Math.hypot(w.x - pp.x, w.y - pp.y)
     if (distance <= p.radius + 6 && distance < planetDistance) {
@@ -1126,11 +1772,94 @@ function hitTest(sx: number, sy: number): { type: RenderSelection['type']; id: s
   return null
 }
 
+function isPointOnDebrisArc(wx: number, wy: number): boolean {
+  const ctx = canvasEl.value?.getContext('2d')
+  const pill = ctx ? getDebrisArcPillRect(ctx) : null
+  return hitDebrisArc(wx, wy, debrisArc.value, pill)
+}
+
+function selectCanvasBody(
+  target: UniverseBodyTarget,
+  options: { focusInput?: boolean; trigger?: HTMLElement | null; hitPos?: { x: number; y: number } } = {},
+) {
+  captureFocusTrigger(options.trigger ?? canvasEl.value, 'canvas')
+  closeHistory(false)
+  clearHighlightedTask()
+  selectedType.value = target.type
+  selectedId.value = target.id
+  selectedParentId.value = target.parentId ?? null
+  selectionAnim = motionPaused.value ? 1 : 0
+  popoverOpen.value = true
+
+  let selColor: string | undefined = palette.accent
+  let anchor = options.hitPos ?? null
+  let focusTaskKey: string | undefined
+  if (target.type === 'planet') {
+    const p = planets.value.find(item => item.id === target.id)
+    if (p) {
+      anchor ??= getPlanetPosition(stars.value, p)
+      const online = stars.value.find(star => star.id === p.starId)?.online
+      selColor = p.kind === 'run' || online
+        ? p.status === 'gate' ? palette.warn : providerColor(p.provider)
+        : undefined
+    }
+  } else if (target.type === 'moon') {
+    const parent = planets.value.find(item => item.id === target.parentId)
+    const m = parent?.moons.find(item => item.id === target.id)
+    if (parent && m) {
+      anchor ??= getMoonPosition(stars.value, parent, m)
+      if (parent.kind === 'run') focusTaskKey = m.name
+    }
+    selColor = m ? providerColor(m.provider) : palette.moonBlue
+  } else if (target.type === 'star') {
+    const st = stars.value.find(item => item.id === target.id)
+    if (st) anchor ??= { x: st.x, y: st.y }
+    selColor = st?.online ? palette.text : undefined
+  } else if (target.type === 'core') {
+    anchor ??= { x: core.value.x, y: core.value.y }
+    selColor = core.value.online ? palette.text : palette.danger
+  } else if (target.type === 'client') {
+    anchor ??= { x: client.value.x, y: client.value.y }
+  }
+  if (selColor && anchor) {
+    spawnRipple(anchor.x, anchor.y, selColor, target.type === 'star' || target.type === 'core' ? 28 : target.type === 'moon' ? 12 : 18)
+  }
+
+  bumpUi()
+  void nextTick(() => {
+    updatePopoverPosition(true)
+    if (focusTaskKey) {
+      focusRunTaskRow(focusTaskKey)
+    } else if (options.focusInput && target.type === 'planet' && !props.mobile) {
+      msgInputEl.value?.focus()
+    }
+  })
+}
+
+function onCanvasTab(e: KeyboardEvent) {
+  const bodies = collectFocusableBodies(stars.value, planets.value, core.value, client.value)
+  if (!bodies.length) return
+  e.preventDefault()
+  const currentIdx = popoverOpen.value
+    ? bodies.findIndex(body =>
+        body.type === selectedType.value
+        && body.id === selectedId.value
+        && (body.parentId ?? null) === selectedParentId.value,
+      )
+    : -1
+  const nextIdx = currentIdx < 0
+    ? (e.shiftKey ? bodies.length - 1 : 0)
+    : (currentIdx + (e.shiftKey ? -1 : 1) + bodies.length) % bodies.length
+  selectCanvasBody(bodies[nextIdx], { focusInput: false, trigger: canvasEl.value })
+}
+
 function onPointerDown(e: PointerEvent) {
+  if (e.button !== 0) return
   const canvas = canvasEl.value
   if (!canvas) return
   hoveringEntity.value = false
   hoveredRef = null
+  hoveredFailedPlanetId.value = ''
   canvas.setPointerCapture(e.pointerId)
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
 
@@ -1175,6 +1904,7 @@ function onPointerMove(e: PointerEvent) {
     targetCam.zoom = nextZ
     targetCam.x = pinchWorldAnchor.x - (midX - viewW / 2) / nextZ
     targetCam.y = pinchWorldAnchor.y - (midY - viewH / 2) / nextZ
+    syncCameraIfPaused()
     return
   }
 
@@ -1190,6 +1920,8 @@ function onPointerMove(e: PointerEvent) {
     if (!dragging && e.pointerType === 'mouse') {
       const hit = hitTest(rawPointerX, rawPointerY)
       hoveredRef = hit ? { type: hit.type, id: hit.id } : null
+      hoveredFailedPlanetId.value = hit?.type === 'planet' ? hit.id : ''
+      if (hoveredSendError.value) updateSendErrorTooltipPosition()
     }
   }
   if (!dragging) return
@@ -1199,11 +1931,13 @@ function onPointerMove(e: PointerEvent) {
   if (!dragMoved) return
   targetCam.x = csX - dx / cam.zoom
   targetCam.y = csY - dy / cam.zoom
+  syncCameraIfPaused()
 }
 
 function onPointerLeave() {
   pointerInside = false
   hoveredRef = null
+  hoveredFailedPlanetId.value = ''
   hoveringEntity.value = false
 }
 
@@ -1214,7 +1948,8 @@ function onPointerCancel(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
-  activePointers.delete(e.pointerId)
+  const tracked = activePointers.delete(e.pointerId)
+  if (e.button !== 0 || !tracked) return
   if (pinching) {
     if (activePointers.size === 1) {
       const [rem] = activePointers.values()
@@ -1239,58 +1974,27 @@ function onPointerUp(e: PointerEvent) {
   const hit = hitTest(sx, sy)
   if (!hit) {
     const point = screenToWorld(sx, sy)
-    if (hitDebrisArc(point.x, point.y, debrisArc.value)) {
-      openHistory(point)
+    if (isPointOnDebrisArc(point.x, point.y)) {
+      openHistory(point, canvasEl.value)
       return
     }
-    closePopover()
-    closeHistory()
+    if (popoverOpen.value) closePopover()
+    if (historyOpen.value) closeHistory()
     return
   }
-  closeHistory()
-  selectedType.value = hit.type
-  selectedId.value = hit.id
-  selectedParentId.value = hit.parentId ?? null
-  selectionAnim = 0
-  popoverOpen.value = true
-
-  let selColor: string | undefined = palette.accent
-  if (hit.type === 'planet') {
-    const p = planets.value.find(item => item.id === hit.id)
-    if (p) {
-      const online = stars.value.find(star => star.id === p.starId)?.online
-      selColor = p.kind === 'run' || (p.sessionTier !== 'plain' && online)
-        ? p.status === 'gate' ? palette.warn : (PROVIDER_COLORS[p.provider]?.hex || palette.accent)
-        : undefined
-    }
-  } else if (hit.type === 'moon') {
-    const parent = planets.value.find(item => item.id === hit.parentId)
-    const m = parent?.moons.find(item => item.id === hit.id)
-    selColor = m ? (PROVIDER_COLORS[m.provider]?.hex || palette.moonBlue) : palette.moonBlue
-  } else if (hit.type === 'star') {
-    const st = stars.value.find(item => item.id === hit.id)
-    selColor = st?.online ? palette.text : undefined
-  } else if (hit.type === 'core') {
-    selColor = core.value.online ? palette.text : palette.danger
-  }
-  if (selColor) spawnRipple(hit.x, hit.y, selColor, hit.type === 'star' || hit.type === 'core' ? 28 : hit.type === 'moon' ? 12 : 18)
-
-  bumpUi()
-  void nextTick(() => {
-    updatePopoverPosition(true)
-    if (hit.type === 'planet' && !props.mobile) {
-      msgInputEl.value?.focus()
-    }
-  })
+  selectCanvasBody(
+    { type: hit.type, id: hit.id, parentId: hit.parentId },
+    { focusInput: true, trigger: canvasEl.value, hitPos: { x: hit.x, y: hit.y } },
+  )
 }
 
 function onDoubleClick(e: MouseEvent) {
-  if (!canvasEl.value) return
+  if (e.button !== 0 || !canvasEl.value) return
   const rect = canvasEl.value.getBoundingClientRect()
   const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top)
   if (!hit) {
     const point = screenToWorld(e.clientX - rect.left, e.clientY - rect.top)
-    if (hitDebrisArc(point.x, point.y, debrisArc.value)) return
+    if (isPointOnDebrisArc(point.x, point.y)) return
     focusCamera('overview')
     return
   }
@@ -1298,6 +2002,7 @@ function onDoubleClick(e: MouseEvent) {
   targetCam.y = hit.y
   targetCam.zoom = hit.type === 'star' ? 1.68 : 2.15
   if (hit.type === 'star') activeCameraId.value = hit.id
+  syncCameraIfPaused()
 }
 
 function onWheel(e: WheelEvent) {
@@ -1310,6 +2015,7 @@ function onWheel(e: WheelEvent) {
   targetCam.zoom = nextZ
   targetCam.x = before.x - (sx - viewW / 2) / nextZ
   targetCam.y = before.y - (sy - viewH / 2) / nextZ
+  syncCameraIfPaused()
 }
 
 function onKeyDown(e: KeyboardEvent) {
@@ -1321,256 +2027,261 @@ function tick(now: number) {
   const dt = Math.min(0.05, frameMs / 1000)
   lastTs = now
   const anim = !motionPaused.value
+  const arc = debrisArc.value
+
   if (anim) {
     clock += dt
     gatePingTimer += dt
-  }
 
-  cam.x += (targetCam.x - cam.x) * Math.min(1, dt * 8.5)
-  cam.y += (targetCam.y - cam.y) * Math.min(1, dt * 8.5)
-  cam.zoom += (targetCam.zoom - cam.zoom) * Math.min(1, dt * 8.5)
+    cam.x += (targetCam.x - cam.x) * Math.min(1, dt * 8.5)
+    cam.y += (targetCam.y - cam.y) * Math.min(1, dt * 8.5)
+    cam.zoom += (targetCam.zoom - cam.zoom) * Math.min(1, dt * 8.5)
 
-  const lockedPlanet = popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon')
-    ? activePlanet.value
-    : undefined
+    const lockedPlanet = popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon')
+      ? activePlanet.value
+      : undefined
 
-  // 1. 恒星冷启动波、悬停缩放、以及 Agent 轨道弹簧换轨与极慢速选中公转
-  for (const s of stars.value) {
-    if (s.online && s.bootWave > 0) {
-      s.bootWave += dt * 1.45
-      if (s.bootWave >= 1) s.bootWave = 0
-    }
-    if (s.online) {
-      const sHoverTarget = hoveredRef?.type === 'star' && hoveredRef.id === s.id ? 1.1 : 1
-      s.hoverScale += (sHoverTarget - s.hoverScale) * Math.min(1, dt * 12)
-    }
-    if (anim && s.online) {
-      const lockedRun = lockedPlanet?.kind === 'run' && lockedPlanet.starId === s.id
-      s.runPhase += 0.15 * (lockedRun ? 0.08 : 1) * dt
-    }
-
-    for (const orb of s.agentOrbits) {
-      if (!s.online) continue
-      const acc = (orb.targetR - orb.r) * 78 - orb.rVel * 12.5
-      orb.rVel += acc * dt
-      orb.r += orb.rVel * dt
-      if (Math.abs(orb.targetR - orb.r) < 0.05 && Math.abs(orb.rVel) < 0.05) {
-        orb.r = orb.targetR
-        orb.rVel = 0
+    // 1. 恒星冷启动波、悬停缩放、以及 Agent 轨道弹簧换轨与极慢速选中公转
+    for (const s of stars.value) {
+      if (s.online && s.bootWave > 0) {
+        s.bootWave += dt * 1.45
+        if (s.bootWave >= 1) s.bootWave = 0
+      }
+      if (s.online) {
+        const sHoverTarget = hoveredRef?.type === 'star' && hoveredRef.id === s.id ? 1.1 : 1
+        s.hoverScale += (sHoverTarget - s.hoverScale) * Math.min(1, dt * 12)
+        const lockedRun = lockedPlanet?.kind === 'run' && lockedPlanet.starId === s.id
+        s.runPhase += 0.15 * (lockedRun ? 0.08 : 1) * dt
       }
 
-      if (orb.sweep > 0) {
-        orb.sweep += dt * 1.35
-        if (orb.sweep >= 1) orb.sweep = 0
-      }
+      for (const orb of s.agentOrbits) {
+        if (!s.online) continue
+        const acc = (orb.targetR - orb.r) * 78 - orb.rVel * 12.5
+        orb.rVel += acc * dt
+        orb.r += orb.rVel * dt
+        if (Math.abs(orb.targetR - orb.r) < 0.05 && Math.abs(orb.rVel) < 0.05) {
+          orb.r = orb.targetR
+          orb.rVel = 0
+        }
 
-      const isLockedOrbit = lockedPlanet?.kind !== 'run' && lockedPlanet?.sessionTier !== 'plain'
-        && lockedPlanet?.starId === s.id && lockedPlanet.provider === orb.provider
-      if (anim) {
+        if (orb.sweep > 0) {
+          orb.sweep += dt * 1.35
+          if (orb.sweep >= 1) orb.sweep = 0
+        }
+
+        const isLockedOrbit = lockedPlanet?.kind !== 'run'
+          && lockedPlanet?.starId === s.id && lockedPlanet.provider === orb.provider
         const speedMul = isLockedOrbit ? 0.08 : 1
         orb.phase += orb.speed * speedMul * dt
       }
     }
-  }
 
-  // 2. 同轨星体弹簧平分、命中回弹与卫星运动
-  syncEqualSpacing(stars.value, planets.value)
-  for (const p of planets.value) {
-    const star = stars.value.find(s => s.id === p.starId)
-    if (p.sessionTier === 'plain') {
-      if (anim && star?.online) {
-        p.angle += PLAIN_ORBIT_SPEED * dt
-        p.targetAngle = p.angle
+    // 2. 同轨星体弹簧平分、命中回弹与卫星运动
+    syncEqualSpacing(stars.value, planets.value)
+    for (const p of planets.value) {
+      const star = stars.value.find(s => s.id === p.starId)
+      if (p.kind !== 'run' && !star?.online) continue
+      const angDiff = shortestAngleDelta(p.angle, p.targetAngle)
+      p.angleVel += (angDiff * 72 - p.angleVel * 13) * dt
+      p.angle += p.angleVel * dt
+
+      if (p.birth < 1) p.birth = Math.min(1, p.birth + dt * 3.2)
+      if (p.hitPop > 0) p.hitPop = Math.max(0, p.hitPop - dt * 3.2)
+      p.recoilX *= Math.pow(0.001, dt)
+      p.recoilY *= Math.pow(0.001, dt)
+
+      const pHoverTarget = hoveredRef?.type === 'planet' && hoveredRef.id === p.id ? 1.18 : 1
+      p.hoverScale += (pHoverTarget - p.hoverScale) * Math.min(1, dt * 14)
+
+      const isLockedMoonOwner = popoverOpen.value && selectedType.value === 'moon' && selectedParentId.value === p.id
+      if (star?.online) {
+        const moonRunMul = isLockedMoonOwner ? 0.06 : 1
+        const moonIdleMul = isLockedMoonOwner ? 0.1 : 1
+        p.moonPhaseRun += 1.45 * moonRunMul * dt
+        p.moonPhaseIdle += 0.3 * moonIdleMul * dt
       }
-      continue
-    }
-    if (p.kind !== 'run' && !star?.online) continue
-    const angDiff = shortestAngleDelta(p.angle, p.targetAngle)
-    p.angleVel += (angDiff * 72 - p.angleVel * 13) * dt
-    p.angle += p.angleVel * dt
 
-    if (p.birth < 1) p.birth = Math.min(1, p.birth + dt * (anim ? 3.2 : 10))
-    if (p.hitPop > 0) p.hitPop = Math.max(0, p.hitPop - dt * 3.2)
-    p.recoilX *= Math.pow(0.001, dt)
-    p.recoilY *= Math.pow(0.001, dt)
+      for (let i = p.moons.length - 1; i >= 0; i--) {
+        const m = p.moons[i]
+        if (m.birth < 1) m.birth = Math.min(1, m.birth + dt * 2.5)
+        if (m.orbitDraw < 1) m.orbitDraw = Math.min(1, m.orbitDraw + dt * 2.2)
+        m.r += (m.targetR - m.r) * Math.min(1, dt * 6.5)
 
-    const pHoverTarget = hoveredRef?.type === 'planet' && hoveredRef.id === p.id ? 1.18 : 1
-    p.hoverScale += (pHoverTarget - p.hoverScale) * Math.min(1, dt * 14)
+        const mDiff = shortestAngleDelta(m.angle, m.targetAngle)
+        m.angleVel += (mDiff * 80 - m.angleVel * 14) * dt
+        m.angle += m.angleVel * dt
 
-    const isLockedMoonOwner = popoverOpen.value && selectedType.value === 'moon' && selectedParentId.value === p.id
-    if (anim && star?.online) {
-      const moonRunMul = isLockedMoonOwner ? 0.06 : 1
-      const moonIdleMul = isLockedMoonOwner ? 0.1 : 1
-      p.moonPhaseRun += 1.45 * moonRunMul * dt
-      p.moonPhaseIdle += 0.3 * moonIdleMul * dt
-    }
+        if (star?.online && m.status === 'running') {
+          m.pingPhase += dt * 0.85
+        }
+        const mHoverTarget = hoveredRef?.type === 'moon' && hoveredRef.id === m.id ? 1.25 : 1
+        m.hoverScale += (mHoverTarget - m.hoverScale) * Math.min(1, dt * 14)
 
-    for (let i = p.moons.length - 1; i >= 0; i--) {
-      const m = p.moons[i]
-      if (m.birth < 1) m.birth = Math.min(1, m.birth + dt * (anim ? 2.5 : 10))
-      if (m.orbitDraw < 1) m.orbitDraw = Math.min(1, m.orbitDraw + dt * (anim ? 2.2 : 10))
-      m.r += (m.targetR - m.r) * Math.min(1, dt * 6.5)
-
-      const mDiff = shortestAngleDelta(m.angle, m.targetAngle)
-      m.angleVel += (mDiff * 80 - m.angleVel * 14) * dt
-      m.angle += m.angleVel * dt
-
-      if (anim && star?.online && m.status === 'running') {
-        m.pingPhase += dt * 0.85
-      }
-      const mHoverTarget = hoveredRef?.type === 'moon' && hoveredRef.id === m.id ? 1.25 : 1
-      m.hoverScale += (mHoverTarget - m.hoverScale) * Math.min(1, dt * 14)
-
-      if (m.returning) {
-        m.retT += dt * 1.75
-        if (m.retT >= 1) {
-          const pp = getPlanetPosition(stars.value, p)
-          p.hitPop = 0.75
-          spawnRipple(pp.x, pp.y, palette.moonBlue, 18)
-          emitImpactSparks(pp.x, pp.y, Math.cos(m.retStartAngle), Math.sin(m.retStartAngle), palette.moonBlue, 4)
-          p.moons.splice(i, 1)
-          syncEqualSpacing(stars.value, planets.value)
-          bumpUi()
+        if (m.returning) {
+          m.retT += dt * 1.75
+          if (m.retT >= 1) {
+            const pp = getPlanetPosition(stars.value, p)
+            p.hitPop = 0.75
+            spawnRipple(pp.x, pp.y, palette.moonBlue, 18)
+            emitImpactSparks(pp.x, pp.y, Math.cos(m.retStartAngle), Math.sin(m.retStartAngle), palette.moonBlue, 4)
+            p.moons.splice(i, 1)
+            syncEqualSpacing(stars.value, planets.value)
+            bumpUi()
+          }
         }
       }
     }
-  }
 
-  // Client & Core 回弹与悬停缩放
-  client.value.recoilX *= Math.pow(0.001, dt)
-  client.value.recoilY *= Math.pow(0.001, dt)
-  if (client.value.pulse > 0) client.value.pulse = Math.max(0, client.value.pulse - dt * 2.5)
-  if (client.value.muzzleFlash > 0) client.value.muzzleFlash = Math.max(0, client.value.muzzleFlash - dt * 5.6)
-  const cHoverTarget = hoveredRef?.type === 'client' ? 1.12 : 1
-  client.value.hoverScale += (cHoverTarget - client.value.hoverScale) * Math.min(1, dt * 14)
+    // Client & Core 回弹与悬停缩放
+    client.value.recoilX *= Math.pow(0.001, dt)
+    client.value.recoilY *= Math.pow(0.001, dt)
+    if (client.value.pulse > 0) client.value.pulse = Math.max(0, client.value.pulse - dt * 2.5)
+    if (client.value.muzzleFlash > 0) client.value.muzzleFlash = Math.max(0, client.value.muzzleFlash - dt * 5.6)
+    const cHoverTarget = hoveredRef?.type === 'client' ? 1.12 : 1
+    client.value.hoverScale += (cHoverTarget - client.value.hoverScale) * Math.min(1, dt * 14)
 
-  core.value.recoilX *= Math.pow(0.001, dt)
-  core.value.recoilY *= Math.pow(0.001, dt)
-  if (core.value.pulse > 0) core.value.pulse = Math.max(0, core.value.pulse - dt * 2.4)
-  if (core.value.muzzleFlash > 0) core.value.muzzleFlash = Math.max(0, core.value.muzzleFlash - dt * 5.4)
-  const kHoverTarget = hoveredRef?.type === 'core' ? 1.12 : 1
-  core.value.hoverScale += (kHoverTarget - core.value.hoverScale) * Math.min(1, dt * 14)
+    core.value.recoilX *= Math.pow(0.001, dt)
+    core.value.recoilY *= Math.pow(0.001, dt)
+    if (core.value.pulse > 0) core.value.pulse = Math.max(0, core.value.pulse - dt * 2.4)
+    if (core.value.muzzleFlash > 0) core.value.muzzleFlash = Math.max(0, core.value.muzzleFlash - dt * 5.4)
+    const kHoverTarget = hoveredRef?.type === 'core' ? 1.12 : 1
+    core.value.hoverScale += (kHoverTarget - core.value.hoverScale) * Math.min(1, dt * 14)
 
-  // 待批 Gate 定时脉冲弹（经 Core 中继至 Client）
-  if (anim && gatePingTimer >= 3.4) {
-    gatePingTimer = 0
-    openGates.value.forEach((gp, idx) => {
-      window.setTimeout(() => {
-        if (gp.status === 'gate' && gp.gate?.state === 'open') {
-          fireBullet({
-            kind: 'gatePing',
-            fromPt: getPlanetPosition(stars.value, gp),
-            toCore: true,
-            color: palette.warn,
-            bend: 0.22,
-            speed: 1.5,
-            relay: { kind: 'gatePing', toClient: true, color: palette.warn, bend: 0.16 },
-          })
+    // 待批 Gate 定时脉冲弹（经 Core 中继至 Client）
+    if (gatePingTimer >= 3.4) {
+      gatePingTimer = 0
+      openGates.value.forEach((gp, idx) => {
+        window.setTimeout(() => {
+          if (mounted && !motionPaused.value && gp.status === 'gate' && gp.gate?.state === 'open') {
+            fireBullet({
+              kind: 'gatePing',
+              fromPt: getPlanetPosition(stars.value, gp),
+              toCore: true,
+              color: palette.warn,
+              bend: 0.22,
+              speed: 1.5,
+              relay: { kind: 'gatePing', toClient: true, color: palette.warn, bend: 0.16 },
+            })
+          }
+        }, idx * 450)
+      })
+    }
+
+    // 3. 抛物线变速子弹推进
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i]
+      let toPt: { x: number; y: number }
+      if (b.toCore) {
+        toPt = core.value
+      } else if (b.toClient) {
+        toPt = client.value
+      } else {
+        const tp = planets.value.find(p => p.id === b.toPlanetId)
+        if (!tp) {
+          bullets.splice(i, 1)
+          continue
         }
-      }, idx * 450)
-    })
-  }
+        toPt = getPlanetPosition(stars.value, tp)
+      }
 
-  // 3. 抛物线变速子弹推进
-  for (let i = bullets.length - 1; i >= 0; i--) {
-    const b = bullets[i]
-    let toPt: { x: number; y: number }
-    if (b.toCore) {
-      toPt = core.value
-    } else if (b.toClient) {
-      toPt = client.value
-    } else {
-      const tp = planets.value.find(p => p.id === b.toPlanetId)
-      if (!tp) {
+      if (b.outbox) {
+        const tp = planets.value.find(p => p.id === b.toPlanetId)
+        const st = tp ? stars.value.find(s => s.id === tp.starId) : undefined
+        if (st && !st.online && b.u >= 0.72) {
+          if (!b.stalled) {
+            b.stalled = true
+            b.stalledBasePt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
+          }
+          if (b.stalledBasePt) {
+            const drift = Math.sin(clock * 3.2) * 1.6
+            b.trail = [{ x: b.stalledBasePt.x + drift, y: b.stalledBasePt.y + drift * 0.5 }]
+          }
+          continue
+        }
+        if (b.stalled) {
+          b.stalled = false
+          b.reigniteT = 0.12
+          b.speed = 2.05
+        }
+      }
+
+      if (b.reigniteT > 0) {
+        b.reigniteT = Math.max(0, b.reigniteT - dt)
+        continue
+      }
+
+      b.u += b.speed * dt
+      const pt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
+      b.trail.push(pt)
+      const maxTrail = b.kind === 'reply' ? 11 : b.outbox ? 22 : 18
+      if (b.trail.length > maxTrail) b.trail.shift()
+
+      if (b.u >= 1) {
+        onBulletHit(b)
         bullets.splice(i, 1)
+      }
+    }
+
+    // 4. 更新微粒与冲击环
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const sp = sparks[i]
+      sp.life -= dt
+      if (sp.life <= 0) {
+        sparks.splice(i, 1)
         continue
       }
-      toPt = getPlanetPosition(stars.value, tp)
-    }
-
-    if (b.outbox) {
-      const tp = planets.value.find(p => p.id === b.toPlanetId)
-      const st = tp ? stars.value.find(s => s.id === tp.starId) : undefined
-      if (st && !st.online && b.u >= 0.72) {
-        if (!b.stalled) {
-          b.stalled = true
-          b.stalledBasePt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
-        }
-        if (b.stalledBasePt) {
-          const drift = Math.sin(clock * 3.2) * 1.6
-          b.trail = [{ x: b.stalledBasePt.x + drift, y: b.stalledBasePt.y + drift * 0.5 }]
-        }
-        continue
-      }
-      if (b.stalled) {
-        b.stalled = false
-        b.reigniteT = 0.12
-        b.speed = 2.05
+      if (sp.kind === 'accrete' && sp.targetX !== undefined && sp.targetY !== undefined) {
+        sp.x += (sp.targetX - sp.x) * Math.min(1, dt * 10)
+        sp.y += (sp.targetY - sp.y) * Math.min(1, dt * 10)
+      } else {
+        sp.x += sp.vx * dt
+        sp.y += sp.vy * dt
+        sp.vx *= Math.pow(0.06, dt)
+        sp.vy *= Math.pow(0.06, dt)
       }
     }
 
-    if (b.reigniteT > 0) {
-      b.reigniteT = Math.max(0, b.reigniteT - dt)
-      continue
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i]
+      rp.r += (rp.maxR - rp.r) * Math.min(1, dt * 6.5)
+      rp.alpha -= dt * 1.7
+      if (rp.alpha <= 0) ripples.splice(i, 1)
     }
 
-    b.u += b.speed * dt
-    const pt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
-    b.trail.push(pt)
-    const maxTrail = b.kind === 'reply' ? 11 : b.outbox ? 22 : 18
-    if (b.trail.length > maxTrail) b.trail.shift()
-
-    if (b.u >= 1) {
-      onBulletHit(b)
-      bullets.splice(i, 1)
+    // 5. 鼠标点阵扭曲场 & 选中锁焦推进
+    if (selectionAnim < 1) {
+      selectionAnim = Math.min(1, selectionAnim + dt * 4.2)
     }
+    const targetStrength = pointerInside ? 1 : 0
+    pointerField.strength += (targetStrength - pointerField.strength) * Math.min(1, dt * 6.5)
+    pointerField.x += (rawPointerX - pointerField.x) * Math.min(1, dt * 11)
+    pointerField.y += (rawPointerY - pointerField.y) * Math.min(1, dt * 11)
   }
 
-  // 4. 更新微粒与冲击环
-  for (let i = sparks.length - 1; i >= 0; i--) {
-    const sp = sparks[i]
-    sp.life -= dt
-    if (sp.life <= 0) {
-      sparks.splice(i, 1)
-      continue
-    }
-    if (sp.kind === 'accrete' && sp.targetX !== undefined && sp.targetY !== undefined) {
-      sp.x += (sp.targetX - sp.x) * Math.min(1, dt * 10)
-      sp.y += (sp.targetY - sp.y) * Math.min(1, dt * 10)
-    } else {
-      sp.x += sp.vx * dt
-      sp.y += sp.vy * dt
-      sp.vx *= Math.pow(0.06, dt)
-      sp.vy *= Math.pow(0.06, dt)
-    }
-  }
-
-  for (let i = ripples.length - 1; i >= 0; i--) {
-    const rp = ripples[i]
-    rp.r += (rp.maxR - rp.r) * Math.min(1, dt * 6.5)
-    rp.alpha -= dt * 1.7
-    if (rp.alpha <= 0) ripples.splice(i, 1)
-  }
-
-  // 5. 鼠标点阵扭曲场 & 选中锁焦推进
-  if (selectionAnim < 1) {
-    selectionAnim = Math.min(1, selectionAnim + dt * (anim ? 4.2 : 12))
-  }
-  const targetStrength = anim && pointerInside ? 1 : 0
-  pointerField.strength += (targetStrength - pointerField.strength) * Math.min(1, dt * 6.5)
-  pointerField.x += (rawPointerX - pointerField.x) * Math.min(1, dt * 11)
-  pointerField.y += (rawPointerY - pointerField.y) * Math.min(1, dt * 11)
-
-  const arc = debrisArc.value
   let hoveringArc = false
   if (pointerInside && !dragging && !pinching && !hoveredRef) {
     const point = screenToWorld(rawPointerX, rawPointerY)
-    hoveringArc = hitDebrisArc(point.x, point.y, arc)
+    hoveringArc = isPointOnDebrisArc(point.x, point.y)
   }
   hoveringEntity.value = Boolean(hoveredRef) || hoveringArc
-  const hoverStep = frameMs / 200
-  arcHoverProgress = Math.max(0, Math.min(1, arcHoverProgress + (hoveringArc ? hoverStep : -hoverStep)))
+  if (anim) {
+    const hoverStep = frameMs / 200
+    arcHoverProgress = Math.max(0, Math.min(1, arcHoverProgress + (hoveringArc ? hoverStep : -hoverStep)))
+  }
   const hover = arcHoverProgress * arcHoverProgress * (3 - 2 * arcHoverProgress)
+  const activeSelection: RenderSelection = popoverOpen.value
+    ? { type: selectedType.value, id: selectedId.value }
+    : { type: 'client', id: '' }
+  stepPlanetTitleVisibility(
+    planetTitleVisibility,
+    stars.value,
+    planets.value,
+    cam.zoom,
+    activeSelection,
+    hoveredRef,
+    Math.max(0, Math.min(50, frameMs)),
+    !anim,
+  )
   const ctx = hasNodes.value || arc.count > 0 ? canvasEl.value?.getContext('2d') : null
   if (ctx) {
     renderUniverseFrame(
@@ -1588,16 +2299,21 @@ function tick(now: number) {
       bullets,
       ripples,
       sparks,
-      popoverOpen.value ? { type: selectedType.value, id: selectedId.value } : { type: 'client', id: '' },
+      activeSelection,
       hoveredRef,
       pointerField,
       selectionAnim,
       arc.count > 0 ? { ...arc, hover } : undefined,
+      sessionSendStates,
+      planetTitleVisibility,
     )
   }
 
   if (panelOpen.value) {
     updatePopoverPosition()
+  }
+  if (hoveredSendError.value) {
+    updateSendErrorTooltipPosition()
   }
 
   rafId = requestAnimationFrame(tick)
@@ -1606,8 +2322,10 @@ function tick(now: number) {
 onMounted(() => {
   mounted = true
   palette = readStudioloPalette()
+  isDarkPalette.value = Boolean(palette.isDark)
   resizeCanvas()
   loadUniverseData(true, true)
+  seedSeenAssistantMsgIds()
   scheduleActivityExpiry()
   document.addEventListener('visibilitychange', syncRunPolling)
   syncRunPolling()
@@ -1622,6 +2340,7 @@ onMounted(() => {
   }
   themeObserver = new MutationObserver(() => {
     palette = readStudioloPalette()
+    isDarkPalette.value = Boolean(palette.isDark)
   })
   themeObserver.observe(document.documentElement, {
     attributes: true,
@@ -1637,9 +2356,22 @@ watch(() => fleet.coreWorkspaceRoute, () => {
   stopLoadingRunDetails()
   runDetails.clear()
   listedRuns.value = []
-  closeHistory()
+  closeHistory(false)
   decidingGates.clear()
   submittedGates.clear()
+  clearAllSessionGateStates()
+  clearAllSessionSendStates()
+  seenAssistantMsgIds.clear()
+  lastReplyBulletAt.clear()
+  seedSeenAssistantMsgIds()
+  planetTitleVisibility.clear()
+  clearHighlightedTask()
+  confirmingCancelRunId.value = ''
+  cancelingRuns.clear()
+  cancelRunErrors.clear()
+  retryingRuns.clear()
+  retryingTasks.clear()
+  retryRunErrors.clear()
   releaseSessionOpen?.()
   if (mounted) {
     syncRunPolling()
@@ -1648,8 +2380,8 @@ watch(() => fleet.coreWorkspaceRoute, () => {
 
 function handleMobileBack(): boolean {
   if (!panelOpen.value) return false
-  closePopover()
-  closeHistory()
+  if (popoverOpen.value) closePopover()
+  if (historyOpen.value) closeHistory()
   return true
 }
 
@@ -1661,6 +2393,12 @@ onUnmounted(() => {
   stopRunPolling()
   stopLoadingRunDetails()
   window.clearTimeout(expiryTimer)
+  clearAllSessionGateStates()
+  clearAllSessionSendStates()
+  seenAssistantMsgIds.clear()
+  lastReplyBulletAt.clear()
+  planetTitleVisibility.clear()
+  clearHighlightedTask()
   releaseSessionOpen?.()
   cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
@@ -1676,17 +2414,19 @@ onUnmounted(() => {
       ref="canvasEl"
       class="universe-canvas"
       :class="{ 'is-pointer': hoveringEntity }"
-      :tabindex="debrisArc.count > 0 ? 0 : undefined"
-      :aria-label="debrisArc.count > 0 ? `空间视图，打开历史 · ${debrisArc.count}` : '空间视图'"
+      :tabindex="hasNodes || debrisArc.count > 0 ? 0 : undefined"
+      :aria-label="debrisArc.count > 0 ? `空间视图，按 Tab 选择星体，回车打开历史 · ${debrisArc.count}` : '空间视图，按 Tab 选择星体'"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerCancel"
       @pointerleave="onPointerLeave"
       @dblclick="onDoubleClick"
+      @contextmenu.prevent
       @wheel.prevent="onWheel"
-      @keydown.enter.prevent="openHistoryFromKeyboard"
-      @keydown.space.prevent="openHistoryFromKeyboard"
+      @keydown.tab="onCanvasTab"
+      @keydown.enter.prevent="onCanvasActivateKey"
+      @keydown.space.prevent="onCanvasActivateKey"
     />
     <div v-if="!hasNodes" class="universe-empty">
       <p>还没有接入任何节点</p>
@@ -1712,11 +2452,16 @@ onUnmounted(() => {
     <!-- 左下角极简缩放与动效开关（手机端打开底卡时避让） -->
     <div v-if="hasNodes && !(mobile && panelOpen)" class="hud-bl">
       <div class="hud-pill">
-        <button type="button" aria-label="缩小" @click="targetCam.zoom = Math.max(mobile ? 0.4 : 0.52, targetCam.zoom * 0.82)">−</button>
+        <button type="button" aria-label="缩小" @click="adjustCameraZoom(0.82)">−</button>
         <button type="button" aria-label="全景居中" @click="focusCamera('overview')">◎</button>
-        <button type="button" aria-label="放大" @click="targetCam.zoom = Math.min(3.5, targetCam.zoom * 1.22)">+</button>
+        <button type="button" aria-label="放大" @click="adjustCameraZoom(1.22)">+</button>
         <span class="hud-pill__sep" aria-hidden="true" />
-        <button type="button" class="hud-pill__motion" @click="motionPaused = !motionPaused">
+        <button
+          type="button"
+          class="hud-pill__motion"
+          :aria-pressed="motionPaused"
+          @click="motionPaused = !motionPaused"
+        >
           {{ motionPaused ? '恢复动效' : '暂停动效' }}
         </button>
       </div>
@@ -1725,14 +2470,24 @@ onUnmounted(() => {
     <!-- 右下角待批 Gate 定位点（仅存在待批项且未遮挡手机底卡时出现） -->
     <button
       v-if="openGates.length > 0 && !(mobile && panelOpen)"
+      ref="gateHudBtnEl"
       type="button"
       class="hud-br-gate is-warn"
       :title="`定位待批 Gate (${openGates.length})`"
       :aria-label="`定位待批 Gate (${openGates.length})`"
-      @click="focusNextGate"
+      @click="focusNextGate(gateHudBtnEl, 'gate-hud')"
     >
       <span class="hud-br-gate__dot" />
     </button>
+
+    <div
+      v-if="hoveredSendError"
+      class="planet-send-tooltip"
+      role="tooltip"
+      :style="sendErrorTooltipStyle"
+    >
+      {{ hoveredSendError.message }}
+    </div>
 
     <!-- 点选星体就地轻卡片（桌面端沿径向外侧弹性浮现；手机端贴底部 TabBar 上方滑出） -->
     <Transition :name="mobile ? 'sp-sheet' : 'sp-pop'">
@@ -1749,7 +2504,7 @@ onUnmounted(() => {
         <template v-if="historyOpen">
           <header class="sp-head">
             <div class="sp-head__copy sp-title">历史 · {{ historyEntries.length }}</div>
-            <button type="button" class="sp-icon-btn" aria-label="关闭历史" @click="closeHistory"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭历史" @click="closeHistory()"><OpusIcon name="x" /></button>
           </header>
           <div class="sp-history-filters" role="group" aria-label="历史筛选">
             <button
@@ -1762,17 +2517,64 @@ onUnmounted(() => {
           </div>
           <ul v-if="filteredHistory.length" class="sp-history-list">
             <li v-for="entry in filteredHistory.slice(0, 100)" :key="entry.key">
-              <button
-                type="button" class="sp-history-row"
-                :aria-expanded="entry.run ? expandedHistoryRunId === entry.run.id : undefined"
-                @click="entry.run ? toggleHistoryRun(entry.run) : fleet.openNotifiedSession(entry.key)"
+              <div class="sp-history-head" :class="{ 'is-expanded': entry.run && expandedHistoryRunId === entry.run.id }">
+                <button
+                  type="button" class="sp-history-row"
+                  :aria-expanded="entry.run ? expandedHistoryRunId === entry.run.id : undefined"
+                  @click="entry.run ? toggleHistoryRun(entry.run) : fleet.openNotifiedSession(entry.key)"
+                >
+                  <span class="sp-history-title">
+                    <span
+                      v-if="entry.run && hasPendingGate(entry.run)"
+                      class="sp-dot sp-history-gate-dot"
+                      :title="`待审批 (${entry.run.pendingGates?.length || 1})`"
+                      aria-label="有待审批项"
+                    />
+                    <span class="sp-title" :title="entry.title">{{ entry.title }}</span>
+                  </span>
+                  <span
+                    class="sp-run-status"
+                    :class="{
+                      'is-warn': entry.run && hasPendingGate(entry.run),
+                      'is-ok': entry.run?.status === 'succeeded' && !hasPendingGate(entry.run),
+                      'is-failed': entry.run?.status === 'failed' && !hasPendingGate(entry.run),
+                    }"
+                  >
+                    {{ entry.run ? (hasPendingGate(entry.run) ? '等待审批' : orchStatusLabels[entry.run.status]) : '—' }}
+                  </span>
+                  <span class="sp-history-time">{{ formatHistoryTime(entry.activityAt) }}</span>
+                </button>
+                <div
+                  v-if="entry.run && (isActiveRun(entry.run) || cancelingRuns.has(entry.run.id))"
+                  class="sp-history-cancel"
+                >
+                  <button
+                    v-if="cancelingRuns.has(entry.run.id)"
+                    type="button"
+                    class="sp-btn sp-btn--danger sp-btn--xs"
+                    disabled
+                  >取消中…</button>
+                  <button
+                    v-else-if="confirmingCancelRunId !== entry.run.id"
+                    type="button"
+                    class="sp-btn sp-btn--danger sp-btn--xs"
+                    @click="startCancelRun(entry.run.id)"
+                  >取消</button>
+                </div>
+              </div>
+              <div
+                v-if="entry.run && confirmingCancelRunId === entry.run.id && isActiveRun(entry.run)"
+                class="sp-history-confirm"
               >
-                <span class="sp-title" :title="entry.title">{{ entry.title }}</span>
-                <span class="sp-run-status" :class="{ 'is-ok': entry.run?.status === 'succeeded', 'is-failed': entry.run?.status === 'failed' }">
-                  {{ entry.run ? orchStatusLabels[entry.run.status] : '—' }}
-                </span>
-                <span class="sp-history-time">{{ formatHistoryTime(entry.activityAt) }}</span>
-              </button>
+                <span class="sp-cancel-confirm__label">确认取消该 Run？</span>
+                <div class="sp-gate__btns">
+                  <button type="button" class="sp-btn sp-btn--danger sp-btn--xs" @click="submitCancelRun(entry.run.id)">确认取消</button>
+                  <button type="button" class="sp-btn sp-btn--xs" @click="cancelCancelConfirm">返回</button>
+                </div>
+              </div>
+              <div v-if="entry.run && cancelRunErrors.get(entry.run.id)" class="sp-inline-error sp-history-error" role="alert">
+                {{ cancelRunErrors.get(entry.run.id) }}
+              </div>
               <div v-if="entry.run && expandedHistoryRunId === entry.run.id" class="sp-history-details">
                 <div v-if="!runHasDetails(entry.run)" class="sp-sub" aria-live="polite">
                   <template v-if="failedRunDetails.has(entry.run.id)">
@@ -1780,16 +2582,52 @@ onUnmounted(() => {
                   </template>
                   <template v-else>加载任务…</template>
                 </div>
-                <ul v-else-if="entry.run.tasks.length" class="sp-run-tasks sp-history-tasks">
-                  <li v-for="task in entry.run.tasks" :key="task.key" class="sp-run-task__row">
-                    <span class="sp-run-task__key" :title="task.key">{{ task.title || task.key }}</span>
-                    <span class="sp-run-status" :class="{ 'is-ok': task.status === 'succeeded', 'is-failed': task.status === 'failed' }">
-                      {{ orchStatusLabels[task.status] ?? task.status }}
+                <ul v-else-if="expandedHistoryRunRows.length" class="sp-run-tasks sp-history-tasks">
+                  <li v-for="row in expandedHistoryRunRows" :key="row.key" class="sp-run-task__row">
+                    <span class="sp-run-task__key" :title="row.tooltip">{{ row.title }}</span>
+                    <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">等待审批</span>
+                    <span v-else-if="row.task" class="sp-run-status" :class="{ 'is-ok': row.task.status === 'succeeded', 'is-failed': row.task.status === 'failed' }">
+                      {{ orchStatusLabels[row.task.status] ?? row.task.status }}
                     </span>
-                    <button type="button" class="sp-btn" :disabled="openingSession || !task.sessionId" @click="openRunSession(task)">打开会话</button>
+                    <button v-if="row.task" type="button" class="sp-btn" :disabled="openingSession || !row.task.sessionId" @click="openRunSession(row.task)">打开会话</button>
+                    <button
+                      v-if="row.task && isRetryableTask(row.task)"
+                      type="button"
+                      class="sp-btn sp-btn--xs"
+                      :disabled="retryingTasks.has(row.task.id!) || retryingRuns.has(entry.run.id)"
+                      @click="submitRetryTask(entry.run.id, row.task.id!)"
+                    >{{ retryingTasks.has(row.task.id!) ? '重跑中…' : '重跑' }}</button>
+                    <div v-if="row.gate" class="sp-gate__btns">
+                      <button
+                        type="button"
+                        class="sp-btn sp-btn--primary"
+                        :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)"
+                        @click="resolveRunGate(entry.run.id, row.gate.id, 'approve')"
+                      >批准</button>
+                      <button
+                        type="button"
+                        class="sp-btn"
+                        :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)"
+                        @click="resolveRunGate(entry.run.id, row.gate.id, 'deny')"
+                      >拒绝</button>
+                    </div>
                   </li>
                 </ul>
                 <div v-else class="sp-sub">暂无任务详情</div>
+                <div
+                  v-if="runHasDetails(entry.run) && (hasRetryableTasks(entry.run) || retryingRuns.has(entry.run.id))"
+                  class="sp-run-actions"
+                >
+                  <button
+                    type="button"
+                    class="sp-btn sp-btn--primary sp-btn--xs"
+                    :disabled="retryingRuns.has(entry.run.id) || cancelingRuns.has(entry.run.id)"
+                    @click="submitRetryRun(entry.run.id)"
+                  >{{ retryingRuns.has(entry.run.id) ? '重跑中…' : '重跑失败任务' }}</button>
+                </div>
+                <div v-if="retryRunErrors.get(entry.run.id)" class="sp-inline-error" role="alert">
+                  {{ retryRunErrors.get(entry.run.id) }}
+                </div>
               </div>
             </li>
           </ul>
@@ -1806,7 +2644,7 @@ onUnmounted(() => {
             <span class="sp-run-status" :class="{ 'is-warn': activePlanet.status === 'gate' }">
               {{ activePlanet.status === 'gate' ? '等待审批' : orchStatusLabels[activeRun.status] }}
             </span>
-            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
 
           <div v-if="!activeRunHasDetails" class="sp-sub" aria-live="polite">
@@ -1818,32 +2656,79 @@ onUnmounted(() => {
           <div v-else-if="activeRun.tasks.length" class="sp-sub">任务 {{ activeRun.tasks.length }} 个 · 尝试 {{ activeRunAttempts }} 次</div>
           <div v-else class="sp-sub">暂无任务详情</div>
           <ul v-if="activeRunRows.length" class="sp-run-tasks">
-            <li v-for="row in activeRunRows" :key="row.key" class="sp-run-task__row">
+            <li
+              v-for="row in activeRunRows"
+              :key="row.key"
+              class="sp-run-task__row"
+              :class="{ 'is-highlighted': Boolean(row.task && highlightedTaskKey === row.task.key) }"
+              :data-task-key="row.task?.key"
+            >
               <span class="sp-run-task__key" :title="row.task?.title">{{ row.title }}</span>
               <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">等待审批</span>
               <span v-else-if="row.task" class="sp-run-status" :class="{ 'is-ok': row.task.status === 'succeeded', 'is-failed': row.task.status === 'failed' }">
                 {{ orchStatusLabels[row.task.status] ?? row.task.status }}
               </span>
               <button v-if="row.task?.sessionId" type="button" class="sp-btn" :disabled="openingSession" @click="openRunSession(row.task)">打开会话</button>
+              <button
+                v-if="row.task && isRetryableTask(row.task)"
+                type="button"
+                class="sp-btn sp-btn--xs"
+                :disabled="retryingTasks.has(row.task.id!) || retryingRuns.has(activeRun.id)"
+                @click="submitRetryTask(activeRun.id, row.task.id!)"
+              >{{ retryingTasks.has(row.task.id!) ? '重跑中…' : '重跑' }}</button>
               <div v-if="row.gate" class="sp-gate__btns">
                 <button type="button" class="sp-btn sp-btn--primary" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'approve')">批准</button>
                 <button type="button" class="sp-btn" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'deny')">拒绝</button>
               </div>
             </li>
           </ul>
+          <div
+            v-if="isActiveRun(activeRun) || cancelingRuns.has(activeRun.id) || hasRetryableTasks(activeRun) || retryingRuns.has(activeRun.id)"
+            class="sp-run-actions"
+          >
+            <button
+              v-if="hasRetryableTasks(activeRun) || retryingRuns.has(activeRun.id)"
+              type="button"
+              class="sp-btn sp-btn--primary"
+              :disabled="retryingRuns.has(activeRun.id) || cancelingRuns.has(activeRun.id)"
+              @click="submitRetryRun(activeRun.id)"
+            >{{ retryingRuns.has(activeRun.id) ? '重跑中…' : '重跑失败任务' }}</button>
+            <template v-if="isActiveRun(activeRun) || cancelingRuns.has(activeRun.id)">
+              <template v-if="confirmingCancelRunId === activeRun.id && !cancelingRuns.has(activeRun.id)">
+                <span class="sp-cancel-confirm__label">确认取消该 Run？</span>
+                <div class="sp-gate__btns">
+                  <button type="button" class="sp-btn sp-btn--danger" @click="submitCancelRun(activeRun.id)">确认取消</button>
+                  <button type="button" class="sp-btn" @click="cancelCancelConfirm">返回</button>
+                </div>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="sp-btn sp-btn--danger"
+                :disabled="cancelingRuns.has(activeRun.id)"
+                @click="startCancelRun(activeRun.id)"
+              >{{ cancelingRuns.has(activeRun.id) ? '取消中…' : '取消' }}</button>
+            </template>
+          </div>
+          <div v-if="retryRunErrors.get(activeRun.id)" class="sp-inline-error" role="alert">
+            {{ retryRunErrors.get(activeRun.id) }}
+          </div>
+          <div v-if="cancelRunErrors.get(activeRun.id)" class="sp-inline-error" role="alert">
+            {{ cancelRunErrors.get(activeRun.id) }}
+          </div>
         </template>
 
         <template v-else-if="selectedType === 'planet' && activePlanet && activeStar">
           <header class="sp-head">
-            <span class="sp-dot" :style="{ background: activeOrbit?.colorHex || 'var(--accent)' }" />
+            <span class="sp-dot" :style="{ background: providerColor(activePlanet.provider) }" />
             <div class="sp-head__copy">
-              <div class="sp-title" :title="activePlanet.title">{{ activePlanet.title }}</div>
+              <div class="sp-title" :title="activePlanet.title || activePlanet.name">{{ activePlanet.title || activePlanet.name }}</div>
               <div class="sp-sub">{{ activePlanet.name }}<template v-if="activePlanet.status === 'running'"> · 运行中</template> · {{ activeStar.name }} · {{ activeOrbit?.requests ?? 0 }} req</div>
             </div>
-            <button type="button" class="sp-icon-btn" title="进入 Agent 对话页" aria-label="进入 Agent 对话页" @click="openInRealChat">
+            <button v-if="activePlanet.realSessionKey" type="button" class="sp-icon-btn" title="进入 Agent 对话页" aria-label="进入 Agent 对话页" @click="openInRealChat">
               <OpusIcon name="external" />
             </button>
-            <button type="button" class="sp-icon-btn" title="关闭" aria-label="关闭" @click="closePopover">
+            <button type="button" class="sp-icon-btn" title="关闭" aria-label="关闭" @click="closePopover()">
               <OpusIcon name="x" />
             </button>
           </header>
@@ -1852,35 +2737,89 @@ onUnmounted(() => {
             <div v-for="gate in activePlanet.gates" :key="gate.id" class="sp-gate">
               <div class="sp-gate__title">⚠ {{ gate.label }}</div>
               <div class="sp-gate__cmd">{{ gate.command }}</div>
-              <div v-if="gate.id === activePlanet.gate.id" class="sp-gate__btns">
-                <button type="button" class="sp-btn sp-btn--primary" @click="resolveGate(gate.id, true)">批准放行</button>
-                <button type="button" class="sp-btn" @click="resolveGate(gate.id, false)">拒绝</button>
-              </div>
+              <template v-if="gate.id === activePlanet.gate.id">
+                <div
+                  v-if="sessionGateStates.has(gate.id)"
+                  class="sp-gate__status"
+                  :class="{ 'is-pending': isSessionGateSubmitting(gate.id), 'is-error': !isSessionGateSubmitting(gate.id) }"
+                  aria-live="polite"
+                >
+                  <span v-if="isSessionGateSubmitting(gate.id)" class="sp-spinner" aria-hidden="true" />
+                  <span>{{ sessionGateStatusText(gate.id) }}</span>
+                </div>
+                <div class="sp-gate__btns">
+                  <button
+                    type="button"
+                    class="sp-btn sp-btn--primary"
+                    :disabled="isSessionGateSubmitting(gate.id)"
+                    @click="resolveGate(gate.id, true)"
+                  >批准放行</button>
+                  <button
+                    type="button"
+                    class="sp-btn"
+                    :disabled="isSessionGateSubmitting(gate.id)"
+                    @click="resolveGate(gate.id, false)"
+                  >拒绝</button>
+                </div>
+              </template>
             </div>
           </div>
 
           <div v-else class="sp-summary">
-            <span v-if="!latestMessages.length" class="sp-summary__text">暂无消息历史</span>
+            <span v-if="!latestMessages.length" class="sp-summary__text">{{ activePlanet.realSessionKey ? '暂无消息历史' : '该 Agent 暂无会话' }}</span>
             <div v-for="(msg, i) in latestMessages" :key="i" class="sp-summary__line">
               <span class="sp-summary__role">{{ msg.role === 'user' ? '你' : (msg.tool || 'Agent') }}</span>
               <span class="sp-summary__text">{{ msg.text }}</span>
             </div>
           </div>
 
-          <form class="sp-composer" @submit.prevent="handleSubmitMessage">
-            <input ref="msgInputEl" v-model="draftMessage" type="text" placeholder="发送指令…" />
-            <button type="submit" class="sp-btn sp-btn--primary" aria-label="发送">↑</button>
+          <div
+            v-if="activePlanet.realSessionKey && activeSendState?.status === 'pending'"
+            class="sp-send-status is-pending"
+            aria-live="polite"
+          >
+            <span class="sp-spinner" aria-hidden="true" />
+            <span>已发送，等待节点确认</span>
+          </div>
+          <div
+            v-else-if="activePlanet.realSessionKey && activeSendState?.status === 'failed'"
+            ref="sendErrorEl"
+            tabindex="-1"
+            class="sp-send-status is-error"
+            role="alert"
+          >
+            <div class="sp-send-status__msg">{{ activeSendState.message }}</div>
+            <div class="sp-gate__btns">
+              <button type="button" class="sp-btn sp-btn--primary sp-btn--xs" @click="retrySessionSend(activePlanet)">重发</button>
+              <button type="button" class="sp-btn sp-btn--xs" @click="restoreSessionSendDraft(activePlanet.realSessionKey)">恢复草稿</button>
+            </div>
+          </div>
+
+          <form v-if="activePlanet.realSessionKey" class="sp-composer" @submit.prevent="handleSubmitMessage">
+            <input
+              ref="msgInputEl"
+              v-model="draftMessage"
+              type="text"
+              placeholder="发送指令…"
+              :disabled="activeSendState?.status === 'pending'"
+            />
+            <button
+              type="submit"
+              class="sp-btn sp-btn--primary"
+              aria-label="发送"
+              :disabled="activeSendState?.status === 'pending' || !draftMessage.trim()"
+            >↑</button>
           </form>
         </template>
 
         <template v-else-if="selectedType === 'moon' && activePlanet && activeMoon">
           <header class="sp-head">
-            <span class="sp-dot" :style="{ background: PROVIDER_COLORS[activeMoon.provider]?.hex || '#3b82f6' }" />
+            <span class="sp-dot" :style="{ background: providerColor(activeMoon.provider) }" />
             <div class="sp-head__copy">
               <div class="sp-title">{{ activeMoon.name }} · {{ activeMoon.role }}</div>
               <div class="sp-sub">隶属 {{ activePlanet.name }} · {{ activeMoon.status === 'running' ? '运行中' : '待命' }}</div>
             </div>
-            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
           <div class="sp-row-btns">
             <button type="button" class="sp-btn sp-btn--primary" @click="recallMoon(activePlanet, activeMoon.id)">召回子代理</button>
@@ -1894,9 +2833,9 @@ onUnmounted(() => {
               <div class="sp-title">{{ activeStar.fullName }}</div>
               <div class="sp-sub">{{ activeStar.online ? '节点在线' : '节点离线' }}</div>
             </div>
-            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
-          <div class="sp-orbits">
+          <div v-if="sortedActiveOrbits.length" class="sp-orbits">
             <button
               v-for="(orb, idx) in sortedActiveOrbits"
               :key="orb.provider"
@@ -1904,7 +2843,7 @@ onUnmounted(() => {
               class="sp-orbit-row sp-orbit-row--btn"
               @click="focusOrbitPlanet(activeStar.id, orb.provider)"
             >
-              <span class="sp-dot" :style="{ background: orb.colorHex }" />
+              <span class="sp-dot" :style="{ background: providerColor(orb.provider) }" />
               <span class="sp-orbit-name">{{ idx + 1 }}. {{ orb.label }}</span>
               <span class="sp-orbit-stat">{{ orb.requests }} req · {{ countPeersOnOrbit(activeStar.id, orb.provider) }} 会话</span>
             </button>
@@ -1922,7 +2861,7 @@ onUnmounted(() => {
               <div class="sp-title">Studiolo Core</div>
               <div class="sp-sub">在线 {{ stars.filter(s => s.online).length }}/{{ stars.length }} 节点{{ openGates.length ? ` · ${openGates.length} 待批` : '' }}</div>
             </div>
-            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
           <div class="sp-orbits">
             <button
@@ -1949,7 +2888,7 @@ onUnmounted(() => {
               <div class="sp-title">Client</div>
               <div class="sp-sub">已连 {{ stars.filter(s => s.online).length }}/{{ stars.length }} 节点</div>
             </div>
-            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover"><OpusIcon name="x" /></button>
+            <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
           <div class="sp-row-btns">
             <button type="button" class="sp-btn" @click="focusCamera('overview'); closePopover()">全景视野</button>
@@ -2170,6 +3109,23 @@ onUnmounted(() => {
   bottom: calc(88px + env(safe-area-inset-bottom));
 }
 
+.planet-send-tooltip {
+  position: absolute;
+  z-index: 24;
+  max-width: min(260px, calc(100vw - 24px));
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 45%, var(--line-strong));
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  color: var(--danger, #dc2626);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+  font-size: calc(11px * var(--fs, 1));
+  line-height: 1.35;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+
 .star-popover {
   position: absolute;
   z-index: 25;
@@ -2246,12 +3202,22 @@ onUnmounted(() => {
 
 .sp-history-list > li { border-bottom: 1px solid var(--line); }
 
+.sp-history-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sp-history-head:hover,
+.sp-history-head.is-expanded { background: var(--surface-3); }
+
 .sp-history-row {
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 8px;
-  width: 100%;
   padding: 8px 4px;
   border: 0;
   background: transparent;
@@ -2261,8 +3227,34 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
-.sp-history-row:hover,
-.sp-history-row[aria-expanded="true"] { background: var(--surface-3); }
+.sp-history-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-history-gate-dot {
+  background: var(--warn, #d97706);
+  box-shadow: 0 0 0 2px var(--warn-soft, rgba(217, 119, 6, 0.22));
+}
+
+.sp-history-cancel {
+  flex-shrink: 0;
+  padding-right: 4px;
+}
+
+.sp-history-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 6px 12px;
+}
+
+.sp-history-error {
+  padding: 0 8px 6px 12px;
+}
 
 .sp-history-time {
   min-width: 5.6em;
@@ -2296,6 +3288,19 @@ onUnmounted(() => {
   gap: 6px;
   padding: 6px 0;
   border-bottom: 1px solid var(--line);
+}
+
+.sp-run-task__row.is-highlighted {
+  border-radius: 6px;
+  padding-inline: 6px;
+  margin-inline: -6px;
+  animation: sp-task-highlight 1.2s ease-out forwards;
+}
+
+@keyframes sp-task-highlight {
+  0% { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+  25% { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  100% { background: transparent; }
 }
 
 .sp-run-task__key {
@@ -2407,6 +3412,97 @@ onUnmounted(() => {
   color: var(--text);
 }
 
+.sp-gate__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11px * var(--fs, 1));
+  line-height: 1.35;
+}
+
+.sp-gate__status.is-pending {
+  color: var(--text-2);
+}
+
+.sp-gate__status.is-error {
+  color: var(--danger, #dc2626);
+}
+
+.sp-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--warn, #d97706) 28%, transparent);
+  border-top-color: var(--warn, #d97706);
+  animation: sp-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes sp-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-spinner { animation: none; }
+  .sp-run-task__row.is-highlighted {
+    animation: none;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+}
+
+.sp-send-status {
+  display: grid;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  font-size: calc(11px * var(--fs, 1));
+  line-height: 1.35;
+}
+
+.sp-send-status.is-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.sp-send-status.is-error {
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 40%, var(--line-strong));
+  background: color-mix(in srgb, var(--danger, #dc2626) 8%, var(--surface));
+  color: var(--danger, #dc2626);
+}
+
+.sp-send-status.is-error:focus {
+  outline: 2px solid color-mix(in srgb, var(--danger, #dc2626) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.sp-send-status__msg {
+  overflow-wrap: anywhere;
+}
+
+.sp-run-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.sp-cancel-confirm__label {
+  font-size: calc(11px * var(--fs, 1));
+  color: var(--text-2);
+}
+
+.sp-inline-error {
+  font-size: calc(11px * var(--fs, 1));
+  color: var(--danger, #dc2626);
+  line-height: 1.35;
+}
+
 .sp-gate__btns,
 .sp-row-btns {
   display: flex;
@@ -2445,8 +3541,27 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.sp-btn:hover {
+.sp-btn:hover:not(:disabled) {
   background: var(--surface-2);
+}
+
+.sp-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sp-btn--xs {
+  padding: 2px 7px;
+  font-size: calc(11px * var(--fs, 1));
+}
+
+.sp-btn--danger {
+  color: var(--danger, #dc2626);
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 40%, var(--line-strong));
+}
+
+.sp-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, var(--surface));
 }
 
 .sp-btn--primary {
@@ -2456,7 +3571,7 @@ onUnmounted(() => {
   font-weight: 500;
 }
 
-.sp-btn--primary:hover {
+.sp-btn--primary:hover:not(:disabled) {
   opacity: 0.9;
   background: var(--accent);
 }

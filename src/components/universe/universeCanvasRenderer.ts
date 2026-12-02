@@ -14,9 +14,9 @@
 import {
   MOON_RADIUS,
   RUN_RING_COLOR,
-  PROVIDER_COLORS,
   getMoonPosition,
   getPlanetPosition,
+  getProviderColor,
   getRunOrbitRadius,
   truncateTitle,
   type ClientBeacon,
@@ -64,6 +64,69 @@ export interface PointerFieldState {
   strength: number
 }
 
+export interface PlanetSendIndicator {
+  status: 'pending' | 'failed'
+  message?: string
+}
+
+export const PLANET_TITLE_ZOOM_CLOSE = 1.15
+export const PLANET_TITLE_ZOOM_FAR = 0.85
+export const PLANET_TITLE_MAX_CHARS = 14
+export const PLANET_TITLE_FADE_MS = 200
+
+export function shouldShowPlanetTitle(
+  zoom: number,
+  flags: { selected: boolean; hovered: boolean; running: boolean; gate: boolean },
+): boolean {
+  if (zoom < PLANET_TITLE_ZOOM_FAR) return false
+  if (zoom >= PLANET_TITLE_ZOOM_CLOSE) return true
+  return flags.selected || flags.hovered || flags.running || flags.gate
+}
+
+export function stepPlanetTitleVisibility(
+  visibilityMap: Map<string, number>,
+  stars: readonly UniverseStar[],
+  planets: readonly UniversePlanet[],
+  zoom: number,
+  selection: RenderSelection,
+  hovered: RenderSelection | null,
+  dtMs: number,
+  immediate = false,
+): void {
+  const starById = new Map(stars.map(star => [star.id, star]))
+  const activeIds = new Set<string>()
+  const delta = Math.max(0, dtMs) / PLANET_TITLE_FADE_MS
+
+  for (const planet of planets) {
+    if (planet.kind === 'run' || !planet.title) continue
+    const star = starById.get(planet.starId)
+    if (!star) continue
+    activeIds.add(planet.id)
+
+    const isActiveGate = star.online && planet.status === 'gate' && (!planet.gate || planet.gate.state === 'open')
+    const isRunning = star.online && planet.status === 'running' && !isActiveGate
+    const visible = shouldShowPlanetTitle(zoom, {
+      selected: selection.type === 'planet' && selection.id === planet.id,
+      hovered: hovered?.type === 'planet' && hovered.id === planet.id,
+      running: isRunning,
+      gate: isActiveGate,
+    })
+
+    const current = visibilityMap.get(planet.id)
+    if (current === undefined || immediate) {
+      visibilityMap.set(planet.id, visible ? 1 : 0)
+    } else if (visible) {
+      visibilityMap.set(planet.id, Math.min(1, current + delta))
+    } else {
+      visibilityMap.set(planet.id, Math.max(0, current - delta))
+    }
+  }
+
+  for (const id of visibilityMap.keys()) {
+    if (!activeIds.has(id)) visibilityMap.delete(id)
+  }
+}
+
 const AGENT_PATHS: Record<Exclude<UniverseProvider, 'hermes'>, Path2D[]> = {
   codex: [
     new Path2D('M8.086.457a6.105 6.105 0 0 1 3.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 0 0 .107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 0 1-.18 1.631.167.167 0 0 0 .04.155 5.982 5.982 0 0 1 1.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 0 1-2.934 1.851.162.162 0 0 0-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 0 0-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 0 1-2.595-.622 6.058 6.058 0 0 1-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 0 1-.495-1.283 6.11 6.11 0 0 1-.017-3.064.166.166 0 0 0 .008-.074.115.115 0 0 0-.037-.064 5.958 5.958 0 0 1-1.38-2.202 5.196 5.196 0 0 1-.333-1.589 6.915 6.915 0 0 1 .188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 0 0 .087-.087A6.016 6.016 0 0 1 5.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 0 0-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 0 0 1.46.864l1.94-3.272a.849.849 0 0 0 .007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 0 0 0 1.695h4.848a.849.849 0 0 0 0-1.696h-4.848z'),
@@ -85,9 +148,52 @@ const hermesAvatar = new Image()
 hermesAvatar.src = '/hermes-agent.png'
 const OFFLINE_GRAY = '#808080'
 const OFFLINE_ALPHA = 0.6
+const LIGHT_ORBIT_BASE_ALPHA = 0.22
+const DARK_ORBIT_BASE_ALPHA = 0.2
+const LIGHT_OFFLINE_ORBIT_MAX_ALPHA = 0.14
+const DARK_OFFLINE_ORBIT_MAX_ALPHA = 0.15
+const ORBIT_PROVIDER_TINT_ALPHA = 0.1
+const ORBIT_PROVIDER_TINT_HIGHLIGHT_ALPHA = 0.12
 const grayscaleColors = new Map<string, string>()
 let colorSampleContext: CanvasRenderingContext2D | null = null
 let grayscaleHermesAvatar: HTMLCanvasElement | undefined
+
+function adjustRgbaAlpha(color: string, transform: (alpha: number) => number): string {
+  const trimmed = color.trim()
+  const commaMatch = trimmed.match(
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d*\.?\d+)(%?))?\s*\)$/i,
+  )
+  if (commaMatch) {
+    const [, r, g, b, rawA, pct] = commaMatch
+    const current = rawA !== undefined ? (pct ? Number(rawA) / 100 : Number(rawA)) : 1
+    if (Number.isFinite(current)) {
+      const next = Math.max(0, Math.min(1, transform(current)))
+      return `rgba(${r}, ${g}, ${b}, ${Number(next.toFixed(4))})`
+    }
+  }
+  const slashMatch = trimmed.match(
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*\/\s*(\d*\.?\d+)(%?))?\s*\)$/i,
+  )
+  if (slashMatch) {
+    const [, r, g, b, rawA, pct] = slashMatch
+    const current = rawA !== undefined ? (pct ? Number(rawA) / 100 : Number(rawA)) : 1
+    if (Number.isFinite(current)) {
+      const next = Math.max(0, Math.min(1, transform(current)))
+      return `rgba(${r}, ${g}, ${b}, ${Number(next.toFixed(4))})`
+    }
+  }
+  return color
+}
+
+function strengthenLineStrong(color: string, dark: boolean): string {
+  const target = dark ? DARK_ORBIT_BASE_ALPHA : LIGHT_ORBIT_BASE_ALPHA
+  return adjustRgbaAlpha(color, alpha => Math.max(alpha, target))
+}
+
+function softenOfflineLineStrong(color: string, dark: boolean): string {
+  const maxAlpha = dark ? DARK_OFFLINE_ORBIT_MAX_ALPHA : LIGHT_OFFLINE_ORBIT_MAX_ALPHA
+  return adjustRgbaAlpha(color, alpha => Math.min(alpha, maxAlpha))
+}
 
 function luminance(red: number, green: number, blue: number): number {
   return Math.round(red * 0.2126 + green * 0.7152 + blue * 0.0722)
@@ -179,11 +285,15 @@ export function readStudioloPalette(): UniversePalette {
   const bg = get('--bg', '#fdfdfe')
   const lum = parseHexLuminance(bg)
   const isDark = lum !== null ? lum < 128 : document.documentElement.dataset.mode === 'dark'
+  const rawLineStrong = get(
+    '--line-strong',
+    isDark ? 'rgba(240, 246, 252, 0.2)' : 'rgba(15, 23, 42, 0.22)',
+  )
   return {
     bg,
     surface: get('--surface', '#ffffff'),
     line: get('--line', 'rgba(15, 23, 42, 0.09)'),
-    lineStrong: get('--line-strong', 'rgba(15, 23, 42, 0.16)'),
+    lineStrong: strengthenLineStrong(rawLineStrong, isDark),
     text: get('--text', '#121317'),
     textMuted: get('--text-3', '#7c8490'),
     accent: get('--accent', '#121317'),
@@ -312,7 +422,7 @@ interface GravityWell {
   fade: number
 }
 
-/** 深色 #0d1117 与浅色 #fdfdfe 两套主题下的行星三态（running / gate / idle）视觉标定 */
+/** 深色 #0d1117 与浅色 #fdfdfe 两套主题下的行星三态（running / gate / idle）与轨道锚点视觉标定 */
 const STATUS_THEME = {
   dark: {
     // 运行中：高频细密波场（深空贴体辐射）
@@ -321,7 +431,7 @@ const STATUS_THEME = {
     runRimAlpha: [0.34, 0.56] as const,
     runRingColor: RUN_RING_COLOR,
     runRingActiveAlpha: 1.0,
-    runRingIdleAlpha: 0.40,
+    runRingIdleAlpha: 0.9,
     runAdditive: true,
 
     // 待审批：余光告警信标（高明度琥珀金）
@@ -333,9 +443,11 @@ const STATUS_THEME = {
     gateWaveAlpha: 0.92,
     gateBracketAlpha: [0.82, 1.0] as const,
 
-    // 空闲：静默退后
-    idleBodyAlpha: 0.44,
-    idleLabelAlpha: 0.56,
+    // 在线空闲（含锚点）：满饱和 + 0.9 主体不透明度，靠有无波场/信标区分运行与空闲
+    idleBodyAlpha: 0.9,
+    idleLabelAlpha: 0.88,
+    anchorIdleBodyAlpha: 0.9,
+    anchorIdleLabelAlpha: 0.88,
     activeLabelAlpha: 0.94,
     hermesIdleFilter: 'grayscale(0.86) brightness(0.78)',
   },
@@ -344,9 +456,9 @@ const STATUS_THEME = {
     runGlowAlpha: [0.11, 0.18] as const,
     runWaveAlpha: 0.82,
     runRimAlpha: [0.36, 0.58] as const,
-    runRingColor: '#10b981',
+    runRingColor: '#047857',
     runRingActiveAlpha: 0.96,
-    runRingIdleAlpha: 0.44,
+    runRingIdleAlpha: 0.9,
     runAdditive: false,
 
     // 待审批：余光告警信标（白底高对比朱琥珀）
@@ -358,9 +470,11 @@ const STATUS_THEME = {
     gateWaveAlpha: 0.88,
     gateBracketAlpha: [0.86, 1.0] as const,
 
-    // 空闲：静默退后
-    idleBodyAlpha: 0.48,
-    idleLabelAlpha: 0.58,
+    // 在线空闲（含锚点）：满饱和 + 0.9 主体不透明度，靠有无波场/信标区分运行与空闲
+    idleBodyAlpha: 0.9,
+    idleLabelAlpha: 0.88,
+    anchorIdleBodyAlpha: 0.9,
+    anchorIdleLabelAlpha: 0.88,
     activeLabelAlpha: 0.94,
     hermesIdleFilter: 'grayscale(0.84) brightness(1.06)',
   },
@@ -616,6 +730,65 @@ function drawGateOverlay(
   ctx.restore()
 }
 
+/**
+ * 绘制行星外圈发送状态轻量弧：
+ * - 发送中（pending）：1.5px 细进度弧，以 1 秒/圈旋转
+ * - 发送失败（failed）：1.5px 红色细弧，悬停时轻微提亮
+ */
+function drawPlanetSendIndicator(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  status: PlanetSendIndicator['status'],
+  color: string,
+  dangerColor: string,
+  clock: number,
+  camZoom: number,
+  dimFactor: number,
+  hovered: boolean,
+): void {
+  const zoomNorm = Math.max(0.6, camZoom)
+  ctx.save()
+  ctx.lineCap = 'round'
+
+  if (status === 'pending') {
+    ctx.beginPath()
+    ctx.arc(x, y, radius, 0, Math.PI * 2)
+    ctx.strokeStyle = color
+    ctx.globalAlpha = 0.16 * dimFactor
+    ctx.lineWidth = 1.0 / zoomNorm
+    ctx.stroke()
+
+    const startAngle = -Math.PI / 2 + clock * Math.PI * 2
+    const arcSpan = Math.PI * 0.72
+    ctx.beginPath()
+    ctx.arc(x, y, radius, startAngle, startAngle + arcSpan)
+    ctx.strokeStyle = color
+    ctx.globalAlpha = 0.9 * dimFactor
+    ctx.lineWidth = 1.5 / zoomNorm
+    ctx.stroke()
+  } else {
+    ctx.beginPath()
+    ctx.arc(x, y, radius, 0, Math.PI * 2)
+    ctx.strokeStyle = dangerColor
+    ctx.globalAlpha = (hovered ? 0.28 : 0.2) * dimFactor
+    ctx.lineWidth = 1.0 / zoomNorm
+    ctx.stroke()
+
+    const startAngle = -Math.PI * 0.72
+    const arcSpan = Math.PI * 1.44
+    ctx.beginPath()
+    ctx.arc(x, y, radius, startAngle, startAngle + arcSpan)
+    ctx.strokeStyle = dangerColor
+    ctx.globalAlpha = (hovered ? 1 : 0.92) * dimFactor
+    ctx.lineWidth = (hovered ? 1.8 : 1.5) / zoomNorm
+    ctx.stroke()
+  }
+
+  ctx.restore()
+}
+
 /** 绘制选中体的柔光晕（无硬边，衬托头像与星体立体悬浮感） */
 function drawSelectionAura(
   ctx: CanvasRenderingContext2D,
@@ -747,6 +920,8 @@ export function renderUniverseFrame(
   pointerField?: PointerFieldState,
   selectionAnim = 1,
   debrisArc?: ArcGeometry,
+  planetSendStates?: ReadonlyMap<string, PlanetSendIndicator>,
+  planetTitleVisibility?: ReadonlyMap<string, number>,
 ): void {
   ctx.save()
   ctx.scale(dpr, dpr)
@@ -869,12 +1044,12 @@ export function renderUniverseFrame(
   }
 
   const selectedPlanet = selection.type === 'planet'
-    ? planets.find(p => p.id === selection.id && p.sessionTier !== 'plain')
+    ? planets.find(p => p.id === selection.id)
     : selection.type === 'moon'
       ? planets.find(p => p.moons.some(m => m.id === selection.id))
       : undefined
   const hoveredPlanet = hovered?.type === 'planet'
-    ? planets.find(p => p.id === hovered.id && p.sessionTier !== 'plain')
+    ? planets.find(p => p.id === hovered.id)
     : hovered?.type === 'moon'
       ? planets.find(p => p.moons.some(m => m.id === hovered.id))
       : undefined
@@ -925,7 +1100,15 @@ export function renderUniverseFrame(
     ctx.restore()
   }
 
+  const dark = isDarkMode(palette)
+  const statusTheme = dark ? STATUS_THEME.dark : STATUS_THEME.light
+
   // 2. 宿主机恒星与 Agent 专属轨道（带换轨光扫与上线冷启动波）
+  const occupiedOrbits = new Set<string>()
+  for (const planet of planets) {
+    if (planet.kind !== 'run') occupiedOrbits.add(`${planet.starId}::${planet.provider}`)
+  }
+
   for (const star of stars) {
     const isSelStar = selection.type === 'star' && selection.id === star.id
     const dimFactor = focusStarId && focusStarId !== star.id ? 0.8 : 1
@@ -942,18 +1125,45 @@ export function renderUniverseFrame(
       ctx.stroke()
     }
 
+    const zoomNorm = Math.max(0.8, cam.zoom)
+    const onlineOrbitBaseColor = strengthenLineStrong(palette.lineStrong, dark)
+    const offlineOrbitBaseColor = grayscaleColor(softenOfflineLineStrong(palette.lineStrong, dark))
+
     for (const orb of star.agentOrbits) {
+      if (!occupiedOrbits.has(`${star.id}::${orb.provider}`)) continue
       const isSelOrbit = selectedPlanet?.kind !== 'run' && selectedPlanet?.starId === star.id && selectedPlanet?.provider === orb.provider
       const isHovOrbit = hoveredPlanet?.kind !== 'run' && hoveredPlanet?.starId === star.id && hoveredPlanet?.provider === orb.provider
-      const highlight = isSelOrbit || isHovOrbit || isSelStar
+      const isFocusedOrbit = isSelOrbit || isHovOrbit
+      const highlight = isFocusedOrbit || isSelStar
+      const providerColor = getProviderColor(orb.provider, dark)
 
-      ctx.beginPath()
-      ctx.arc(star.x, star.y, orb.r, 0, Math.PI * 2)
-      const orbitColor = isSelOrbit || isHovOrbit ? orb.colorHex : palette.lineStrong
-      ctx.strokeStyle = star.online ? orbitColor : grayscaleColor(orbitColor)
-      ctx.globalAlpha = (highlight ? 0.68 : 0.56) * dimFactor * (star.online ? 1 : OFFLINE_ALPHA)
-      ctx.lineWidth = ((isSelOrbit || isHovOrbit) ? 1.35 : 0.82) / Math.max(0.8, cam.zoom)
-      ctx.stroke()
+      if (star.online) {
+        const orbitLineWidth = (isFocusedOrbit ? 1.6 : 1.05) / zoomNorm
+        ctx.beginPath()
+        ctx.arc(star.x, star.y, orb.r, 0, Math.PI * 2)
+        ctx.strokeStyle = isFocusedOrbit ? providerColor : onlineOrbitBaseColor
+        ctx.globalAlpha = (highlight ? 0.92 : 0.78) * dimFactor
+        ctx.lineWidth = orbitLineWidth
+        ctx.stroke()
+
+        // 极淡 provider 色叠层：一眼区分四条轨道归属，同时远弱于行星本体
+        if (!isFocusedOrbit) {
+          ctx.beginPath()
+          ctx.arc(star.x, star.y, orb.r, 0, Math.PI * 2)
+          ctx.strokeStyle = providerColor
+          ctx.globalAlpha = (isSelStar ? ORBIT_PROVIDER_TINT_HIGHLIGHT_ALPHA : ORBIT_PROVIDER_TINT_ALPHA) * dimFactor
+          ctx.lineWidth = orbitLineWidth
+          ctx.stroke()
+        }
+      } else {
+        // 离线节点保持灰度与原有低亮度细线，避免因在线轨道提亮而发亮
+        ctx.beginPath()
+        ctx.arc(star.x, star.y, orb.r, 0, Math.PI * 2)
+        ctx.strokeStyle = isFocusedOrbit ? grayscaleColor(providerColor) : offlineOrbitBaseColor
+        ctx.globalAlpha = (highlight ? 0.68 : 0.56) * dimFactor * OFFLINE_ALPHA
+        ctx.lineWidth = (isFocusedOrbit ? 1.35 : 0.82) / zoomNorm
+        ctx.stroke()
+      }
 
       // 换轨晋升扫描高亮光弧
       if (star.online && orb.sweep > 0 && orb.sweep < 1) {
@@ -961,9 +1171,9 @@ export function renderUniverseFrame(
         const arcLen = Math.PI * 0.65 * (1 - orb.sweep * 0.4)
         ctx.beginPath()
         ctx.arc(star.x, star.y, orb.r, startA - arcLen, startA)
-        ctx.strokeStyle = orb.colorHex
+        ctx.strokeStyle = providerColor
         ctx.globalAlpha = Math.sin(orb.sweep * Math.PI) * 0.85
-        ctx.lineWidth = 2.0 / Math.max(0.8, cam.zoom)
+        ctx.lineWidth = 2.0 / zoomNorm
         ctx.lineCap = 'round'
         ctx.stroke()
       }
@@ -974,7 +1184,7 @@ export function renderUniverseFrame(
         || (hoveredPlanet?.kind === 'run' && hoveredPlanet.starId === star.id)
       ctx.beginPath()
       ctx.arc(star.x, star.y, getRunOrbitRadius(star), 0, Math.PI * 2)
-      ctx.strokeStyle = RUN_RING_COLOR
+      ctx.strokeStyle = statusTheme.runRingColor
       ctx.globalAlpha = (highlighted ? 0.42 : 0.23) * dimFactor
       ctx.lineWidth = 0.9 / Math.max(0.8, cam.zoom)
       ctx.stroke()
@@ -992,7 +1202,7 @@ export function renderUniverseFrame(
     ctx.fillStyle = star.online ? palette.text : grayscaleColor(palette.text)
     ctx.fill()
     ctx.lineWidth = 1.4
-    ctx.strokeStyle = star.online ? palette.lineStrong : grayscaleColor(palette.lineStrong)
+    ctx.strokeStyle = star.online ? palette.lineStrong : offlineOrbitBaseColor
     ctx.stroke()
     ctx.setLineDash([])
 
@@ -1115,8 +1325,6 @@ export function renderUniverseFrame(
   }
 
   // 4. 行星三态底层场（待审批单次粗声呐大波 / 运行中高频细密波场）+ 行星本体 + 前景锁定框（待审批）
-  const dark = isDarkMode(palette)
-  const statusTheme = dark ? STATUS_THEME.dark : STATUS_THEME.light
   const fontScaleId = document.documentElement.dataset.fontSize
   const fontScale = FONT_SCALE_OPTIONS.find(option => option.id === fontScaleId)?.factor ?? 1
   const sessionFont = `500 ${0.6875 * fontScale / cam.zoom}rem system-ui, sans-serif`
@@ -1127,6 +1335,7 @@ export function renderUniverseFrame(
     orb: UniverseStar['agentOrbits'][number] | undefined
     pp: { x: number; y: number }
     isRun: boolean
+    isAnchor: boolean
     isSel: boolean
     dimFactor: number
     offlineSession: boolean
@@ -1146,18 +1355,9 @@ export function renderUniverseFrame(
     const star = stars.find(s => s.id === planet.starId)
     if (!star) continue
     const pp = getPlanetPosition(stars, planet)
-    if (planet.sessionTier === 'plain') {
-      ctx.save()
-      ctx.globalAlpha = 0.42 * (star.online ? 1 : OFFLINE_ALPHA)
-      ctx.fillStyle = OFFLINE_GRAY
-      ctx.beginPath()
-      ctx.arc(pp.x, pp.y, planet.radius, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.restore()
-      continue
-    }
     const orb = star.agentOrbits.find(o => o.provider === planet.provider)
     const isRun = planet.kind === 'run'
+    const isAnchor = planet.sessionTier === 'anchor'
     const isSel = selection.type === 'planet' && selection.id === planet.id
     const dimFactor = focusStarId && focusStarId !== star.id ? 0.84 : 1
     const offlineSession = !star.online && !isRun
@@ -1176,7 +1376,7 @@ export function renderUniverseFrame(
     // 闲置行星收敛至 0.88x，与活跃/待审批行星拉开静默与主角层级
     const drawRad = isIdle ? rad * 0.88 : rad
     const bodyEdge = isRun ? drawRad + 3.4 : drawRad + 0.55
-    const signalColor = isRun ? statusTheme.runRingColor : orb?.colorHex || palette.text
+    const signalColor = isRun ? statusTheme.runRingColor : getProviderColor(planet.provider, dark)
     const onlineIconColor = isActiveGate
       ? statusTheme.gateHot
       : signalColor
@@ -1188,6 +1388,7 @@ export function renderUniverseFrame(
       orb,
       pp,
       isRun,
+      isAnchor,
       isSel,
       dimFactor,
       offlineSession,
@@ -1240,7 +1441,7 @@ export function renderUniverseFrame(
   // 4.1 行星本体（运行中带微幅高频内震）+ 前景状态层（待审批菱形锁定框与角灯）
   for (const item of resolvedPlanets) {
     const {
-      planet, star, orb, pp, isRun, isSel, dimFactor, offlineSession,
+      planet, star, orb, pp, isRun, isAnchor, isSel, dimFactor, offlineSession,
       isActiveGate, isRunning, isIdle, rad, drawRad, bodyEdge, seed, signalColor, iconColor,
     } = item
 
@@ -1286,7 +1487,7 @@ export function renderUniverseFrame(
       : !star.online && isRun && !isActiveGate
         ? 0.38
         : isIdle
-          ? statusTheme.idleBodyAlpha
+          ? (isAnchor ? statusTheme.anchorIdleBodyAlpha : statusTheme.idleBodyAlpha)
           : 1) * dimFactor
     ctx.globalAlpha = planetBaseAlpha
 
@@ -1298,10 +1499,14 @@ export function renderUniverseFrame(
     const bodyHumScale = isRunning ? 1 + Math.sin(clock * 12.0 + seed * Math.PI * 2) * 0.026 : 1
     const bodyDrawRad = drawRad * bodyHumScale
 
+    // 底层背景遮罩，防止轨道线穿透行星图标
+    ctx.save()
+    ctx.globalAlpha = 1
     ctx.beginPath()
     ctx.arc(pp.x, pp.y, drawRad + 0.8, 0, Math.PI * 2)
-    ctx.fillStyle = offlineSession ? grayscaleColor(palette.bg) : palette.bg
+    ctx.fillStyle = palette.bg
     ctx.fill()
+    ctx.restore()
 
     if (isRun) {
       const runRingAlpha = isActiveGate
@@ -1347,24 +1552,58 @@ export function renderUniverseFrame(
       )
     }
 
-    if (!isRun) {
-      // 使用最大峰值静态偏移，确保标题在待审批脉动时纹丝不动且不与菱形下顶点重叠
-      const maxGateTip = bodyEdge + 5.15
-      const labelY = isActiveGate
-        ? pp.y + Math.max(drawRad + 4 / cam.zoom, maxGateTip + 2.2 / cam.zoom)
-        : isRunning
-          ? pp.y + Math.max(drawRad + 4 / cam.zoom, bodyEdge + 3.4 + 2.0 / cam.zoom)
-          : pp.y + drawRad + 4 / cam.zoom
-      ctx.font = sessionFont
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'top'
-      ctx.fillStyle = offlineSession ? grayscaleColor(palette.text) : palette.text
-      ctx.globalAlpha = (offlineSession
-        ? 0.85 * OFFLINE_ALPHA
-        : isIdle
-          ? statusTheme.idleLabelAlpha
-          : statusTheme.activeLabelAlpha) * dimFactor
-      ctx.fillText(truncateTitle(planet.title, 13), pp.x, labelY)
+    const sendIndicator = !isRun && planet.realSessionKey
+      ? planetSendStates?.get(planet.realSessionKey)
+      : undefined
+    if (sendIndicator) {
+      const isHovPlanet = hovered?.type === 'planet' && hovered.id === planet.id
+      drawPlanetSendIndicator(
+        ctx,
+        pp.x,
+        pp.y,
+        bodyEdge + 2.2,
+        sendIndicator.status,
+        offlineSession ? palette.warn : signalColor,
+        palette.danger,
+        clock,
+        cam.zoom,
+        dimFactor,
+        isHovPlanet,
+      )
+    }
+
+    if (!isRun && planet.title) {
+      const isHovPlanet = hovered?.type === 'planet' && hovered.id === planet.id
+      const targetVisible = shouldShowPlanetTitle(cam.zoom, {
+        selected: isSel,
+        hovered: isHovPlanet,
+        running: isRunning,
+        gate: isActiveGate,
+      })
+      const rawFade = planetTitleVisibility?.get(planet.id) ?? (targetVisible ? 1 : 0)
+      const clampedFade = Math.max(0, Math.min(1, rawFade))
+      const titleFade = clampedFade * clampedFade * (3 - 2 * clampedFade)
+      if (titleFade > 0.005) {
+        // 使用最大峰值静态偏移，确保标题在待审批脉动时纹丝不动且不与菱形下顶点重叠
+        const maxGateTip = bodyEdge + 5.15
+        const sendRingBottom = sendIndicator ? bodyEdge + 2.2 + 2.2 / cam.zoom : 0
+        const baseLabelOffset = isActiveGate
+          ? Math.max(drawRad + 4 / cam.zoom, maxGateTip + 2.2 / cam.zoom)
+          : isRunning
+            ? Math.max(drawRad + 4 / cam.zoom, bodyEdge + 3.4 + 2.0 / cam.zoom)
+            : drawRad + 4 / cam.zoom
+        const labelY = pp.y + Math.max(baseLabelOffset, sendRingBottom)
+        ctx.font = sessionFont
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'top'
+        ctx.fillStyle = offlineSession ? grayscaleColor(palette.text) : palette.text
+        ctx.globalAlpha = (offlineSession
+          ? 0.85 * OFFLINE_ALPHA
+          : isIdle
+            ? (isAnchor ? statusTheme.anchorIdleLabelAlpha : statusTheme.idleLabelAlpha)
+            : statusTheme.activeLabelAlpha) * dimFactor * titleFade
+        ctx.fillText(truncateTitle(planet.title, PLANET_TITLE_MAX_CHARS), pp.x, labelY)
+      }
     }
 
     ctx.restore()
@@ -1412,7 +1651,7 @@ export function renderUniverseFrame(
       const mWork = moon.status === 'running'
       const mActive = star.online && mWork && !moon.returning
       const mProvider = moon.provider || planet.provider
-      const mAccent = PROVIDER_COLORS[mProvider]?.hex || palette.moonBlue
+      const mAccent = getProviderColor(mProvider, dark) || palette.moonBlue
       const mIconColor = {
         running: mAccent,
         idle: palette.textMuted,
@@ -1473,7 +1712,7 @@ export function renderUniverseFrame(
 
       // 闲置卫星靠半透明拉开与运行态差距，仅节点离线时灰度
       ctx.globalAlpha = (mWork && star.online ? 1 : 0.52) * retAlpha * dimFactor
-      drawAgentPlanetIcon(ctx, mProvider, mp.x, mp.y, mRad * 2.1, mIconColor, false, !star.online)
+      drawAgentPlanetIcon(ctx, mProvider, mp.x, mp.y, mRad * 2.1, star.online ? mIconColor : grayscaleColor(mIconColor), false, !star.online)
 
       ctx.restore()
     }

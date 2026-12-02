@@ -26,6 +26,20 @@ export interface ArcGeometry {
   hover: number
 }
 
+export interface ArcViewportBounds {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+export interface ArcPillRect {
+  cx: number
+  cy: number
+  width: number
+  height: number
+}
+
 const TAU = Math.PI * 2
 const TEXTURE_SCALE = 0.78
 const LABEL_DPR = 2
@@ -922,7 +936,11 @@ const labelCache = new WeakMap<CanvasRenderingContext2D, {
   historyLabel: HTMLCanvasElement
   historyW: number
   historyH: number
+  pillInnerW: number
+  pillInnerH: number
 }>()
+
+const pillRectCache = new WeakMap<CanvasRenderingContext2D, ArcPillRect>()
 
 function labelsFor(ctx: CanvasRenderingContext2D, count: number, light: boolean) {
   const fontScaleId = document.documentElement.dataset.fontSize
@@ -1019,6 +1037,8 @@ function labelsFor(ctx: CanvasRenderingContext2D, count: number, light: boolean)
     historyLabel,
     historyW,
     historyH,
+    pillInnerW,
+    pillInnerH,
   }
   labelCache.set(ctx, labels)
   return labels
@@ -1026,18 +1046,23 @@ function labelsFor(ctx: CanvasRenderingContext2D, count: number, light: boolean)
 
 const labelOffsets = [0, -0.17, 0.17, -0.32, 0.32, -0.43, 0.43]
 
-function drawArcLabels(ctx: CanvasRenderingContext2D, g: ArcGeometry, span: number, light: boolean) {
-  const labels = labelsFor(ctx, g.count, light)
-  if (!labels) return
-  const { countLabel, countW, countH, historyLabel, historyW, historyH } = labels
-  const transform = ctx.getTransform()
-  const left = -transform.e / transform.a
-  const top = -transform.f / transform.d
-  const right = (ctx.canvas.width - transform.e) / transform.a
-  const bottom = (ctx.canvas.height - transform.f) / transform.d
+export function computeArcPillPlacement(
+  g: ArcGeometry,
+  bounds: ArcViewportBounds,
+  dims: {
+    countW: number
+    countH: number
+    historyW: number
+    historyH: number
+    pillInnerW: number
+    pillInnerH: number
+  },
+): { anchorX: number; anchorY: number; pill: ArcPillRect } | null {
+  const span = arcSpan(g)
+  if (g.count <= 0 || span <= 0) return null
   const labelRadius = g.radius + g.width * 0.02
-  const padX = countW / 2
-  const padY = countH / 2
+  const padX = dims.countW / 2
+  const padY = dims.countH / 2
   const centerAngle = g.startAngle + span / 2 - 0.03
 
   // Prefer the midpoint. When the camera crops it, find the next visible part of the band.
@@ -1047,12 +1072,55 @@ function drawArcLabels(ctx: CanvasRenderingContext2D, g: ArcGeometry, span: numb
     const angle = centerAngle + span * fraction
     const x = g.cx + Math.cos(angle) * labelRadius
     const y = g.cy + Math.sin(angle) * labelRadius
-    if (x < left + padX || x > right - padX || y < top + padY || y > bottom - padY) continue
+    if (x < bounds.left + padX || x > bounds.right - padX || y < bounds.top + padY || y > bounds.bottom - padY) continue
     anchorX = x
     anchorY = y
     break
   }
-  if (anchorX === null || anchorY === null) return
+  if (anchorX === null || anchorY === null) return null
+
+  const pillPadX = dims.historyW / 2
+  const pillPadY = dims.historyH / 2
+  const px = clamp(anchorX, bounds.left + pillPadX, bounds.right - pillPadX)
+  const py = clamp(anchorY, bounds.top + pillPadY, bounds.bottom - pillPadY)
+  return {
+    anchorX,
+    anchorY,
+    pill: {
+      cx: px,
+      cy: py,
+      width: dims.pillInnerW,
+      height: dims.pillInnerH,
+    },
+  }
+}
+
+export function getDebrisArcPillRect(ctx: CanvasRenderingContext2D): ArcPillRect | null {
+  return pillRectCache.get(ctx) ?? null
+}
+
+function drawArcLabels(ctx: CanvasRenderingContext2D, g: ArcGeometry, _span: number, light: boolean) {
+  const labels = labelsFor(ctx, g.count, light)
+  if (!labels) {
+    pillRectCache.delete(ctx)
+    return
+  }
+  const { countLabel, countW, countH, historyLabel, historyW, historyH } = labels
+  const transform = ctx.getTransform()
+  const bounds: ArcViewportBounds = {
+    left: -transform.e / transform.a,
+    top: -transform.f / transform.d,
+    right: (ctx.canvas.width - transform.e) / transform.a,
+    bottom: (ctx.canvas.height - transform.f) / transform.d,
+  }
+  const placement = computeArcPillPlacement(g, bounds, labels)
+  if (!placement) {
+    pillRectCache.delete(ctx)
+    return
+  }
+  const { anchorX, anchorY, pill } = placement
+  const padX = countW / 2
+  const padY = countH / 2
 
   // Smooth cross-fade: resting numeric count unfolds into the interactive hover pill in place.
   const restAlpha = 1 - g.hover
@@ -1062,23 +1130,27 @@ function drawArcLabels(ctx: CanvasRenderingContext2D, g: ArcGeometry, span: numb
   }
 
   if (g.hover > 0.01) {
+    pillRectCache.set(ctx, pill)
     const pillPadX = historyW / 2
     const pillPadY = historyH / 2
-    const px = clamp(anchorX, left + pillPadX, right - pillPadX)
-    const py = clamp(anchorY, top + pillPadY, bottom - pillPadY)
     const scaleAnim = 0.94 + 0.06 * g.hover
     ctx.save()
-    ctx.translate(px, py)
+    ctx.translate(pill.cx, pill.cy)
     ctx.scale(scaleAnim, scaleAnim)
     ctx.globalAlpha = g.hover
     ctx.drawImage(historyLabel, -pillPadX, -pillPadY, historyW, historyH)
     ctx.restore()
+  } else {
+    pillRectCache.delete(ctx)
   }
 }
 
 export function drawDebrisArc(ctx: CanvasRenderingContext2D, g: ArcGeometry, time: number): void {
   const span = arcSpan(g)
-  if (g.count <= 0 || span <= 0) return
+  if (g.count <= 0 || span <= 0) {
+    pillRectCache.delete(ctx)
+    return
+  }
   const light = document.documentElement.dataset.mode === 'light'
   const { tier, cfg, layers } = texturesFor(ctx, g, span, light)
   if (!layers) return
@@ -1158,8 +1230,23 @@ export function drawDebrisArc(ctx: CanvasRenderingContext2D, g: ArcGeometry, tim
   ctx.restore()
 }
 
-export function hitDebrisArc(x: number, y: number, g: ArcGeometry): boolean {
+export function hitDebrisArcPill(x: number, y: number, pill?: ArcPillRect | null): boolean {
+  if (!pill || pill.width <= 0 || pill.height <= 0) return false
+  const halfW = pill.width / 2
+  const halfH = pill.height / 2
+  const dx = Math.abs(x - pill.cx)
+  const dy = Math.abs(y - pill.cy)
+  if (dx > halfW || dy > halfH) return false
+  const r = Math.min(halfW, halfH)
+  const innerX = halfW - r
+  if (dx <= innerX) return true
+  const cx = dx - innerX
+  return cx * cx + dy * dy <= r * r
+}
+
+export function hitDebrisArc(x: number, y: number, g: ArcGeometry, pill?: ArcPillRect | null): boolean {
   if (g.count <= 0) return false
+  if (pill && hitDebrisArcPill(x, y, pill)) return true
   const dx = x - g.cx
   const dy = y - g.cy
   if (Math.abs(Math.hypot(dx, dy) - g.radius) > g.width * 0.52 + 8) return false
