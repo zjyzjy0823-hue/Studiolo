@@ -8,18 +8,18 @@ from .models import OrchDispatch, OrchGate, OrchRun, OrchTask
 RUN_TRANSITIONS = {
     "queued": {"running", "canceled"},
     "running": {"succeeded", "failed", "canceled"},
-    "succeeded": set(),
-    "failed": set(),
-    "canceled": set(),
+    "succeeded": {"running"},
+    "failed": {"running"},
+    "canceled": {"running"},
 }
 TASK_TRANSITIONS = {
     "pending": {"ready", "skipped", "canceled"},
     "ready": {"dispatched", "canceled"},
     "dispatched": {"running", "failed", "canceled"},  # A lease can expire before execution starts.
     "running": {"succeeded", "failed", "canceled"},
-    "failed": {"ready"},
+    "failed": {"pending", "ready"},
     "succeeded": set(),
-    "skipped": set(),
+    "skipped": {"pending"},
     "canceled": set(),
 }
 DISPATCH_TRANSITIONS = {
@@ -45,9 +45,13 @@ LEASED_DISPATCHES = {"leased", "running"}
 LEASE_EXPIRED = "lease_expired"
 
 
+class InvalidTransition(ValueError):
+    pass
+
+
 def _transition(item, allowed: dict[str, set[str]], status: str, at: datetime, reason: str) -> None:
-    if status not in allowed[item.status]:
-        raise ValueError(f"Invalid {type(item).__name__} transition: {item.status} -> {status}")
+    if status not in allowed.get(item.status, ()):
+        raise InvalidTransition(f"Invalid {type(item).__name__} transition: {item.status} -> {status}")
     item.status = status
     item.updated_at = at
     item.result_json = {**(item.result_json or {}), "reason": reason}
@@ -55,19 +59,18 @@ def _transition(item, allowed: dict[str, set[str]], status: str, at: datetime, r
 
 def transition_run(run: OrchRun, status: str, at: datetime, reason: str) -> None:
     _transition(run, RUN_TRANSITIONS, status, at, reason)
-    if status in TERMINAL_RUNS:
-        run.finished_at = at
+    run.finished_at = at if status in TERMINAL_RUNS else None
 
 
 def transition_task(task: OrchTask, status: str, at: datetime, reason: str) -> None:
     if task.status == "failed" and status == "ready" and task.attempts >= task.max_attempts:
-        raise ValueError("Task has exhausted its attempts")
+        raise InvalidTransition("Task has exhausted its attempts")
     if task.status == "dispatched" and status == "failed" and reason != LEASE_EXPIRED:
-        raise ValueError("A dispatched task can fail before running only on lease expiry")
+        raise InvalidTransition("A dispatched task can fail before running only on lease expiry")
     _transition(task, TASK_TRANSITIONS, status, at, reason)
     if status in TERMINAL_TASKS:
         task.finished_at = at
-    elif status == "ready":
+    elif status in {"pending", "ready"}:
         task.finished_at = None
     if status == "failed":
         task.error_code = reason

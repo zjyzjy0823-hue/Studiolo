@@ -161,3 +161,9 @@ class RunTree(_Output):
 class CancelRunResult(_Output):
     run: RunOut
     changed: bool
+
+
+class RetryResult(_Output):
+    changed: bool
+    run_id: str
+    task_ids: list[str]

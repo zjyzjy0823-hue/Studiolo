@@ -14,7 +14,7 @@ from .dispatcher import lock_dispatch_visibility
 from .models import OrchDispatch, OrchGate, OrchRun, OrchTask
 from .schemas import DispatchReport, RunInput
 from .state import (
-    ACTIVE_DISPATCHES, LEASED_DISPATCHES, TERMINAL_RUNS, TERMINAL_TASKS,
+    ACTIVE_DISPATCHES, LEASED_DISPATCHES, TASK_TRANSITIONS, TERMINAL_RUNS, TERMINAL_TASKS, InvalidTransition,
     transition_dispatch, transition_run, transition_task,
 )
 
@@ -104,6 +104,24 @@ def _finish_run(run: OrchRun, tasks: list[OrchTask], status: str, now: datetime,
     run.summary_json = {**(run.summary_json or {}), "taskCounts": dict(Counter(task.status for task in tasks))}
 
 
+def _advance_pending_task(
+    task: OrchTask, by_key: dict[str, OrchTask], now: datetime, *, skip_blocked: bool = True,
+) -> None:
+    dependencies = [by_key[key] for key in task.depends_on_json]
+    if all(dependency.status == "succeeded" for dependency in dependencies):
+        transition_task(task, "ready", now, "dependencies_succeeded")
+    elif skip_blocked and any(dependency.status in {"failed", "canceled", "skipped"} for dependency in dependencies):
+        transition_task(task, "skipped", now, "dependency_unsuccessful")
+
+
+def _has_unfinished_retries(run: OrchRun, tasks: list[OrchTask]) -> bool:
+    retries = (run.result_json or {}).get("manualRetries")
+    if not retries:
+        return False
+    unfinished = {task.id for task in tasks if task.status not in TERMINAL_TASKS}
+    return any(not unfinished.isdisjoint(retry["previousTaskStatuses"]) for retry in retries)
+
+
 def evaluate_run(db: Session, run: OrchRun, *, now: datetime | None = None) -> None:
     """Settle task readiness and the run outcome. The caller owns the run's write lock."""
     if run.status in TERMINAL_RUNS:
@@ -119,11 +137,7 @@ def evaluate_run(db: Session, run: OrchRun, *, now: datetime | None = None) -> N
         if _can_retry(task):
             transition_task(task, "ready", now, "retry_available")
         elif task.status == "pending":
-            dependencies = [by_key[key] for key in task.depends_on_json]
-            if all(dependency.status == "succeeded" for dependency in dependencies):
-                transition_task(task, "ready", now, "dependencies_succeeded")
-            elif any(dependency.status in {"failed", "canceled", "skipped"} for dependency in dependencies):
-                transition_task(task, "skipped", now, "dependency_unsuccessful")
+            _advance_pending_task(task, by_key, now)
 
     failed = any(task.status == "failed" for task in tasks)
     settled = all(task.status in TERMINAL_TASKS for task in tasks)
@@ -132,10 +146,61 @@ def evaluate_run(db: Session, run: OrchRun, *, now: datetime | None = None) -> N
             transition_run(run, "running", now, "tasks_ready")
         elif failed or settled:
             transition_run(run, "running", now, "tasks_evaluated")
-    if failed:
+    # A retry can leave other exhausted tasks behind. Let requeued work settle
+    # before closing the run on account of those failures.
+    if failed and (settled or not _has_unfinished_retries(run, tasks)):
         _finish_run(run, tasks, "failed", now, "task_failed")
     elif settled:
         _finish_run(run, tasks, "succeeded", now, "tasks_settled")
+
+
+def retry_tasks(db: Session, run: OrchRun, user_id: int, *, task_id: str | None = None) -> list[str]:
+    """Requeue failed or skipped tasks under the caller's run lock."""
+    tasks = tasks_for_run(db, run)
+    retryable = []
+    for task in tasks:
+        if task_id is not None and task.id != task_id:
+            continue
+        if task.status not in TASK_TRANSITIONS:
+            raise InvalidTransition(f"Invalid task status for retry: {task.status}")
+        if task.status in {"failed", "skipped"}:
+            retryable.append(task)
+    if not retryable:
+        return []
+
+    previous_status = run.status
+    now = utcnow()
+    if run.status in TERMINAL_RUNS:
+        transition_run(run, "running", now, "manual_retry")
+    elif run.status != "running":
+        raise InvalidTransition(f"Cannot retry tasks while run is {run.status}")
+
+    previous_task_statuses = {task.id: task.status for task in retryable}
+    by_key = {task.task_key: task for task in tasks}
+    for task in retryable:
+        transition_task(task, "pending", now, "manual_retry")
+        _advance_pending_task(task, by_key, now, skip_blocked=False)
+        task.attempts = 0
+        task.result_json = None
+        task.error_code = None
+        task.session_id = None
+
+    if run.summary_json and "taskCounts" in run.summary_json:
+        run.summary_json = {key: value for key, value in run.summary_json.items() if key != "taskCounts"} or None
+    run.updated_at = now
+    audit = {
+        "at": now.isoformat(),
+        "userId": user_id,
+        "previousRunStatus": previous_status,
+        "previousTaskStatuses": previous_task_statuses,
+    }
+    result = run.result_json or {}
+    run.result_json = {
+        **result,
+        "reason": "manual_retry",
+        "manualRetries": [*result.get("manualRetries", []), audit],
+    }
+    return list(previous_task_statuses)
 
 
 def record_dispatch_report(

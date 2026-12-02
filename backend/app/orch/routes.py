@@ -17,12 +17,12 @@ from ..tenancy import apply_workspace_scope, workspace_scope
 from ..workspaces import get_personal_workspace
 from . import service
 from .dispatcher import dispatch_ready_tasks
-from .models import OrchDispatch, OrchGate, OrchRun
+from .models import OrchDispatch, OrchGate, OrchRun, OrchTask
 from .schemas import (
-    CancelRunResult, DispatchOut, DispatchReport, GateDecision, GateOut, RunInput, RunList, RunOut, RunStatus, RunTree,
-    TaskOut,
+    CancelRunResult, DispatchOut, DispatchReport, GateDecision, GateOut, RetryResult, RunInput, RunList, RunOut,
+    RunStatus, RunTree, TaskOut,
 )
-from .state import transition_gate
+from .state import InvalidTransition, transition_gate
 
 
 router = APIRouter(prefix="/api/v1/fleet/orch", tags=["orchestration"], dependencies=[Depends(require_core_mode)])
@@ -125,6 +125,38 @@ def cancel_run(run_id: str, user: User = Depends(current_user), db: Session = De
         if changed:
             db.commit()
         return CancelRunResult(run=RunOut.model_validate(run), changed=changed)
+
+
+def _retry_tasks(db: Session, run: OrchRun, user_id: int, *, task_id: str | None = None) -> RetryResult:
+    try:
+        task_ids = service.retry_tasks(db, run, user_id, task_id=task_id)
+    except InvalidTransition as exc:
+        raise HTTPException(409, str(exc)) from exc
+    result = RetryResult(changed=bool(task_ids), run_id=run.id, task_ids=task_ids)
+    if task_ids:
+        db.commit()
+    return result
+
+
+@router.post("/runs/{run_id}/retry", response_model=RetryResult)
+def retry_run(run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        run = service.get_run(db, workspace_id, run_id, lock=True)
+        if run is None:
+            raise HTTPException(404, "Run not found")
+        return _retry_tasks(db, run, user.id)
+
+
+@router.post("/tasks/{task_id}/retry", response_model=RetryResult)
+def retry_task(task_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as workspace_id:
+        run_id = db.scalar(select(OrchTask.run_id).where(OrchTask.workspace_id == workspace_id, OrchTask.id == task_id))
+        if run_id is None:
+            raise HTTPException(404, "Task not found")
+        run = service.get_run(db, workspace_id, run_id, lock=True)
+        if run is None:
+            raise HTTPException(404, "Task not found")
+        return _retry_tasks(db, run, user.id, task_id=task_id)
 
 
 @router.post("/gates/{gate_id}/decide", response_model=GateOut)
