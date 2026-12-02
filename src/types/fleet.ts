@@ -289,6 +289,7 @@ export interface ChatSession {
   model?: string
   currentModel?: string
   currentEffort?: string | null
+  lastTurnAt?: string | number
   updatedAt?: string | number
   hasDiff?: boolean
   todoCount?: number
@@ -510,6 +511,7 @@ export interface ChatMessage {
   turnOutputTokens?: number
   modelLabel?: string
   systemEvents?: ChatSystemEvent[]
+  inferredCreatedAt?: true
   createdAt: number
 }
 
@@ -607,7 +609,7 @@ export interface FleetWsEvent {
   data?: string
   exitCode?: number
   nodes?: AgentNode[]
-  sessions?: Array<Pick<ChatSession, 'sessionId' | 'provider' | 'worktreePath' | 'branch' | 'model' | 'updatedAt' | 'projectKey' | 'projectName' | 'projectDirectory'> & { title?: string; cwd?: string }>
+  sessions?: Array<Pick<ChatSession, 'sessionId' | 'provider' | 'worktreePath' | 'branch' | 'model' | 'lastTurnAt' | 'updatedAt' | 'projectKey' | 'projectName' | 'projectDirectory'> & { title?: string; cwd?: string }>
   messages?: Array<{
     id?: string
     role: string

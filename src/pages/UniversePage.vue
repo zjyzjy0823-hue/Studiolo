@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { ApiError } from '../api/client'
 import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
@@ -7,15 +7,26 @@ import { desktopPlatform } from '../desktop/platform'
 import { decideGate, getRun, listRuns, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
 import { sessionKey, useFleetStore } from '../stores/fleet'
 import type { AdapterProvider } from '../types/fleet'
+import { hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
 import {
+  PLAIN_ORBIT_SPEED,
   PROVIDER_COLORS,
+  RUN_WINDOW,
+  SESSION_WINDOW,
   buildLiveFleetUniverse,
   bulletEase,
   getMoonPosition,
   getPlanetPosition,
+  getRunOrbitRadius,
+  hasPendingGate,
+  isActiveRun,
   parabolaPoint,
+  planRunDetailRefresh,
   projectOrchRun,
   projectRunPlanets,
+  selectVisibleRuns,
+  selectVisibleSessions,
+  sessionActivityAt,
   shortestAngleDelta,
   syncEqualSpacing,
   syncOrbitRanks,
@@ -52,6 +63,8 @@ const fleet = useFleetStore()
 
 const motionPaused = ref(Boolean(props.reducedMotion))
 const popoverOpen = ref(false)
+const historyOpen = ref(false)
+const panelOpen = computed(() => popoverOpen.value || historyOpen.value)
 const draftMessage = ref('')
 const hoveringEntity = ref(false)
 const activeCameraId = ref<'overview' | string>('overview')
@@ -63,15 +76,16 @@ const msgInputEl = ref<HTMLInputElement | null>(null)
 
 const stars = ref<UniverseStar[]>([])
 const planets = ref<UniversePlanet[]>([])
-const orchRuns = shallowRef<OrchRunProjection[]>([])
-const runDetails = new Map<string, OrchRunDetail>()
+const listedRuns = shallowRef<OrchRun[]>([])
+const activityClock = ref(0)
+let expiryTimer: number | undefined
+const runDetails = shallowReactive(new Map<string, OrchRunDetail>())
 const runDetailReads = new Map<string, { signal: AbortSignal; promise: Promise<OrchRunDetail> }>()
 const loadingRunDetails = new Map<string, AbortController>()
 const failedRunDetails = reactive(new Set<string>())
 const decidingGates = reactive(new Set<string>())
 const submittedGates = reactive(new Set<string>())
 const openingSession = ref(false)
-const runIcons = new Map<string, HTMLElement>()
 let runPoll: number | undefined
 let runRead: AbortController | undefined
 let releaseSessionOpen: (() => void) | undefined
@@ -81,6 +95,16 @@ const orchStatusLabels: Record<string, string> = {
   queued: '排队中', running: '运行中', succeeded: '成功', failed: '失败', canceled: '已取消',
   pending: '待处理', ready: '就绪', dispatched: '运行中', skipped: '已跳过',
 }
+const historyFilters = [
+  { id: 'all', label: '全部' },
+  { id: 'succeeded', label: '成功' },
+  { id: 'failed', label: '失败' },
+  { id: 'canceled', label: '取消' },
+] as const
+const historyFilter = ref<(typeof historyFilters)[number]['id']>('all')
+const expandedHistoryRunId = ref('')
+let historyAnchor: { x: number; y: number } | null = null
+const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
 
 const client = ref<ClientBeacon>({
   id: 'client-beacon', name: 'Client', x: -405, y: 140, r: 14.5,
@@ -100,6 +124,7 @@ const selectedParentId = ref<string | null>(null)
 const uiTick = ref(0)
 
 let hoveredRef: RenderSelection | null = null
+let arcHoverProgress = 0
 /** 选中锁焦动效进度（0 -> 1） */
 let selectionAnim = 1
 /** 浮窗展开瞬间锁定的外展方向，避免慢速公转跨过中轴线时卡片突然左右跳边 */
@@ -141,6 +166,70 @@ let rawPointerY = 0
 let pointerInside = false
 
 const hasNodes = computed(() => fleet.nodes.length >= 1)
+const orchRuns = computed(() => listedRuns.value.map(run => {
+  const detail = runDetails.get(run.id)
+  if (!detail) return projectOrchRun(run)
+  if (Date.parse(detail.run.updatedAt) >= Date.parse(run.updatedAt)) return projectOrchRun(detail.run, detail)
+  if (detail.run.status === run.status) return projectOrchRun(run, detail)
+  // A list row can observe completion before we receive a terminal detail. Keep the known node.
+  return { ...projectOrchRun(run), nodeId: projectOrchRun(detail.run, detail).nodeId }
+}))
+const sessionEntries = computed(() => Object.entries(fleet.sessionsByKey).map(([key, session]) => ({
+  key, session, activityAt: sessionActivityAt(session, fleet.messagesBySession[key]),
+})))
+const activityTime = computed(() => {
+  void activityClock.value
+  void sessionEntries.value
+  void orchRuns.value
+  return Date.now()
+})
+const sessionTiers = computed(() => {
+  const nodeIds = new Set(fleet.nodes.map(node => node.id))
+  const eligible = sessionEntries.value.filter(({ session }) => nodeIds.has(session.nodeId))
+  const tiers = selectVisibleSessions(eligible, activityTime.value)
+  return { ...tiers, archivedCount: tiers.archivedCount + sessionEntries.value.length - eligible.length }
+})
+const visibleRuns = computed(() => selectVisibleRuns(orchRuns.value, activityTime.value))
+
+function scheduleActivityExpiry() {
+  window.clearTimeout(expiryTimer)
+  const now = activityTime.value
+  let next = Math.min(...visibleRuns.value
+    .filter(run => !isActiveRun(run) && !hasPendingGate(run))
+    .map(run => run.activityAt + RUN_WINDOW))
+  // Recent sessions beyond the full tier can enter the plain tier as soon as they expire.
+  for (const { activityAt } of sessionEntries.value) {
+    if (activityAt > now) next = Math.min(next, activityAt)
+    else if (activityAt > now - SESSION_WINDOW) next = Math.min(next, activityAt + SESSION_WINDOW)
+  }
+  // A clock ahead of this client can make a completion temporarily ineligible.
+  for (const run of orchRuns.value) {
+    if (!isActiveRun(run) && !hasPendingGate(run) && run.activityAt > now) next = Math.min(next, run.activityAt)
+  }
+  if (Number.isFinite(next)) {
+    const delay = Math.max(0, Math.min(next - Date.now(), 2_147_483_647))
+    expiryTimer = window.setTimeout(() => { activityClock.value++ }, delay)
+  }
+}
+
+const debrisArc = computed<ArcGeometry>(() => {
+  const count = sessionTiers.value.archivedCount
+    + orchRuns.value.length - (hasNodes.value ? visibleRuns.value.length : 0)
+  let outerReach = 0
+  for (const star of stars.value) {
+    const outerOrbit = planets.value.some(p => p.starId === star.id && p.kind === 'run')
+      ? getRunOrbitRadius(star)
+      : Math.max(...star.agentOrbits.map(orbit => orbit.targetR))
+    const reach = stars.value.length === 1 ? outerOrbit : Math.hypot(star.x, star.y) + outerOrbit * 0.65
+    outerReach = Math.max(outerReach, reach)
+  }
+  const radius = Math.max(outerReach + 96, 340)
+  const arcLength = count < 50 ? 390 : count < 200 ? 520 : 660
+  const width = count < 50 ? 108 : count < 200 ? 124 : 138
+  const span = Math.min(arcLength / radius, Math.PI * 0.92)
+  const startAngle = -span / 2
+  return { cx: 0, cy: 0, radius, width, startAngle, endAngle: span / 2, count, hover: 0 }
+})
 
 function bumpUi() {
   uiTick.value++
@@ -182,22 +271,21 @@ function focusCamera(mode: 'overview' | string, immediate = false) {
   }
 }
 
-function buildUniverseData() {
-  return buildLiveFleetUniverse(
-    fleet.nodes,
-    fleet.sessionsByKey,
-    fleet.messagesBySession,
-    fleet.runningBySession,
-    fleet.pendingApprovalsList,
-    orchRuns.value,
+function loadUniverseData(resetCamera = false, immediateCam = false) {
+  const { full, plain } = sessionTiers.value
+  const sessions = Object.fromEntries(full.map(({ key, session }) => [key, session]))
+  const plainSessions = Object.fromEntries(plain.map(({ key, session }) => [key, session]))
+  const data = buildLiveFleetUniverse(
+    fleet.nodes, sessions, fleet.messagesBySession,
+    fleet.runningBySession, fleet.pendingApprovalsList, visibleRuns.value, plainSessions,
   )
-}
-
-function loadUniverseData(immediateCam = false) {
-  const data = buildUniverseData()
-  const keepPlanetOpen = popoverOpen.value && selectedType.value === 'planet'
-    && data.stars.length === stars.value.length
-    && data.planets.some(planet => planet.id === selectedId.value)
+  const keepSelection = !resetCamera || data.stars.length === stars.value.length
+  const selectedPlanetId = selectedType.value === 'moon' ? selectedParentId.value : selectedId.value
+  const selectionExists = selectedType.value === 'planet' || selectedType.value === 'moon'
+    ? data.planets.some(planet => planet.id === selectedPlanetId
+      && (selectedType.value !== 'moon' || planet.moons.some(moon => moon.id === selectedId.value)))
+    : selectedType.value !== 'star' || data.stars.some(star => star.id === selectedId.value)
+  const keepPopover = keepSelection && selectionExists && popoverOpen.value
   stars.value = data.stars
   planets.value = data.planets
   client.value = data.client
@@ -205,12 +293,12 @@ function loadUniverseData(immediateCam = false) {
   bullets.length = 0
   ripples.length = 0
   sparks.length = 0
-  if (!keepPlanetOpen) {
+  if (!keepPopover) {
     selectedType.value = data.planets.length ? 'planet' : 'star'
     selectedId.value = data.planets[0]?.id ?? data.stars[0]?.id ?? ''
     selectedParentId.value = null
     closePopover()
-    focusCamera('overview', immediateCam)
+    if (resetCamera && !historyOpen.value) focusCamera('overview', immediateCam)
   }
   bumpUi()
 }
@@ -219,7 +307,7 @@ function updateRunPlanets() {
   const previous = new Map(planets.value.filter(planet => planet.kind === 'run').map(planet => [planet.id, planet]))
   const newPlanets: UniversePlanet[] = []
   const newMoons: UniversePlanet['moons'] = []
-  const nextRuns = projectRunPlanets(stars.value, orchRuns.value).map(next => {
+  const nextRuns = projectRunPlanets(stars.value, visibleRuns.value).map(next => {
     const current = previous.get(next.id)
     if (!current || current.starId !== next.starId || current.provider !== next.provider) {
       newPlanets.push(next)
@@ -257,22 +345,20 @@ function updateRunPlanets() {
   bumpUi()
 }
 
-function applyRunSnapshots(runs: OrchRun[], fresh: Map<string, OrchRunDetail>) {
-  orchRuns.value = runs.map(run => {
-    const detail = fresh.get(run.id) ?? runDetails.get(run.id)
-    if (!detail) return projectOrchRun(run)
-    runDetails.set(run.id, detail)
-    const projection = projectOrchRun(detail.run, detail)
-    if (fresh.has(run.id) || detail.run.status === run.status
-      || Date.parse(detail.run.updatedAt) > Date.parse(run.updatedAt)) return projection
-    // A list row can observe completion before we receive a terminal detail. Keep the known node.
-    return { ...projectOrchRun(run), nodeId: projection.nodeId }
-  })
+function applyRunSnapshots(runs: OrchRun[]) {
+  listedRuns.value = runs
   const listedIds = new Set(runs.map(run => run.id))
   for (const id of runDetails.keys()) if (!listedIds.has(id)) runDetails.delete(id)
-  const pendingIds = new Set(orchRuns.value.flatMap(run => run.pendingGates?.map(gate => gate.id) ?? []))
-  for (const id of submittedGates) if (!pendingIds.has(id)) submittedGates.delete(id)
-  updateRunPlanets()
+  for (const id of failedRunDetails) if (!listedIds.has(id)) failedRunDetails.delete(id)
+}
+
+function saveRunDetail(detail: OrchRunDetail) {
+  const { id, updatedAt } = detail.run
+  if (!listedRuns.value.some(run => run.id === id)) return
+  const previous = runDetails.get(id)
+  if (previous && Date.parse(previous.run.updatedAt) > Date.parse(updatedAt)) return
+  runDetails.set(id, detail)
+  failedRunDetails.delete(id)
 }
 
 function readRunDetail(id: string, signal: AbortSignal) {
@@ -284,9 +370,9 @@ function readRunDetail(id: string, signal: AbortSignal) {
 }
 
 async function loadRunDetail(run: OrchRunProjection) {
-  const { id, status } = run
+  const { id } = run
   const route = fleet.coreWorkspaceRoute
-  if (!route || runDetails.get(id)?.run.status === status || loadingRunDetails.has(id)) return
+  if (!route || runHasDetails(run) || loadingRunDetails.has(id)) return
 
   const request = new AbortController()
   loadingRunDetails.set(id, request)
@@ -295,11 +381,7 @@ async function loadRunDetail(run: OrchRunProjection) {
   const isCurrent = () => !request.signal.aborted && fleet.coreWorkspaceRoute === route
   try {
     const detail = await read.promise
-    if (!isCurrent() || !orchRuns.value.some(item => item.id === id)) return
-    runDetails.set(id, detail)
-    const projection = projectOrchRun(detail.run, detail)
-    orchRuns.value = orchRuns.value.map(item => item.id === id ? projection : item)
-    updateRunPlanets()
+    if (isCurrent()) saveRunDetail(detail)
   } catch {
     if (isCurrent()) failedRunDetails.add(id)
   } finally {
@@ -312,6 +394,33 @@ function stopLoadingRunDetails() {
   for (const request of loadingRunDetails.values()) request.abort()
   loadingRunDetails.clear()
   failedRunDetails.clear()
+}
+
+const RUN_DETAIL_SCAN_CONCURRENCY = 4
+
+async function fetchRunDetailsBatch(
+  runIds: string[],
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+  concurrency = runIds.length,
+) {
+  if (!runIds.length) return
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(concurrency, runIds.length) }, async () => {
+    while (cursor < runIds.length && isCurrent()) {
+      const id = runIds[cursor++]
+      const read = readRunDetail(id, signal)
+      try {
+        const detail = await read.promise
+        if (isCurrent()) saveRunDetail(detail)
+      } catch {
+        // Retain the last server snapshot; the next poll retries transient failures.
+      } finally {
+        if (read.signal === signal && runDetailReads.get(id) === read) runDetailReads.delete(id)
+      }
+    }
+  })
+  await Promise.all(workers)
 }
 
 async function refreshRuns(priorityId?: string) {
@@ -329,19 +438,17 @@ async function refreshRuns(priorityId?: string) {
     const runs = await listRuns(50, request.signal)
     if (!isCurrent()) return
 
-    const running = runs.filter(run => run.status === 'running')
-    const selected = priorityId ?? activeRun.value?.id
-    const first = running.findIndex(run => run.id === selected)
-    if (first > 0) running.unshift(...running.splice(first, 1))
-    const fresh = new Map<string, OrchRunDetail>()
-    if (priorityId && first < 0) applyRunSnapshots(runs, fresh)
-    await Promise.allSettled(running.slice(0, 10).map(async run => {
-      const detail = await readRunDetail(run.id, request.signal).promise
-      if (!isCurrent()) return
-      fresh.set(run.id, detail)
-      if (run.id === priorityId) applyRunSnapshots(runs, fresh)
-    }))
-    if (isCurrent()) applyRunSnapshots(runs, fresh)
+    applyRunSnapshots(runs)
+    const { immediate, background } = planRunDetailRefresh(
+      runs,
+      orchRuns.value,
+      visibleRuns.value,
+      runDetails,
+      { priorityId, selectedId: popoverRun.value?.id },
+    )
+    await fetchRunDetailsBatch(immediate, request.signal, isCurrent)
+    if (!isCurrent()) return
+    await fetchRunDetailsBatch(background, request.signal, isCurrent, RUN_DETAIL_SCAN_CONCURRENCY)
   } catch {
     // Retain the last server snapshot while Core is unavailable. The next poll retries.
   } finally {
@@ -370,10 +477,40 @@ watch(() => props.reducedMotion, value => {
   motionPaused.value = Boolean(value)
 })
 
-watch(
-  [() => fleet.nodes.slice(), () => Object.keys(fleet.sessionsByKey), () => fleet.pendingApprovalsList.slice()],
-  () => loadUniverseData(),
-)
+watch(() => fleet.nodes.slice(), (nodes, previous) => {
+  if (nodes.length !== previous.length || nodes.some((node, i) =>
+    node.id !== previous[i].id || node.platform !== previous[i].platform
+    || node.adapters[0]?.provider !== previous[i].adapters[0]?.provider,
+  )) {
+    loadUniverseData(true)
+    return
+  }
+  for (const [i, star] of stars.value.entries()) {
+    star.online = nodes[i].status === 'online'
+    star.name = star.fullName = nodes[i].name
+  }
+})
+watch(() => fleet.pendingApprovalsList.slice(), () => loadUniverseData())
+watch(sessionTiers, (tiers, previous) => {
+  const changed = (['full', 'plain'] as const).some(tier => {
+    const keys = new Set(previous[tier].map(entry => entry.key))
+    return tiers[tier].length !== keys.size || tiers[tier].some(entry => !keys.has(entry.key))
+  })
+  if (changed) {
+    loadUniverseData()
+    return
+  }
+  for (const planet of planets.value) {
+    const session = fleet.sessionsByKey[planet.realSessionKey]
+    if (session) planet.title = session.title || session.sessionId
+  }
+})
+watch(visibleRuns, updateRunPlanets)
+watch([sessionTiers, visibleRuns], scheduleActivityExpiry)
+watch(orchRuns, runs => {
+  const pendingIds = new Set(runs.flatMap(run => run.pendingGates?.map(gate => gate.id) ?? []))
+  for (const id of submittedGates) if (!pendingIds.has(id)) submittedGates.delete(id)
+})
 
 watch(() => ({ ...fleet.runningBySession }), (running, previous) => {
   for (const planet of planets.value) {
@@ -398,14 +535,49 @@ const activeRun = computed(() => {
 
 const popoverRun = computed(() => popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon')
   ? activeRun.value : undefined)
-const activeRunHasDetails = computed(() => {
-  const run = activeRun.value
-  return Boolean(run && runDetails.get(run.id)?.run.status === run.status)
+const expandedHistoryRun = computed(() => historyOpen.value
+  ? orchRuns.value.find(run => run.id === expandedHistoryRunId.value) : undefined)
+
+function runHasDetails(run: OrchRunProjection): boolean {
+  return runDetails.get(run.id)?.run.status === run.status
+}
+
+const activeRunHasDetails = computed(() => Boolean(activeRun.value && runHasDetails(activeRun.value)))
+
+watch([
+  () => popoverRun.value?.id, () => popoverRun.value?.status,
+  () => expandedHistoryRun.value?.id, () => expandedHistoryRun.value?.status,
+], () => {
+  const run = expandedHistoryRun.value ?? popoverRun.value
+  if (run) void loadRunDetail(run)
 })
 
-watch([() => popoverRun.value?.id, () => popoverRun.value?.status], () => {
-  if (popoverRun.value) void loadRunDetail(popoverRun.value)
+const historyEntries = computed(() => {
+  const runs = orchRuns.value.map(run => ({
+    key: `run:${run.id}`, run, title: `Run · ${run.title}`, activityAt: run.activityAt,
+  }))
+  const sessions = sessionEntries.value.map(({ key, session, activityAt }) => ({
+    key, run: undefined, title: `会话 · ${session.title || session.sessionId}`, activityAt,
+  }))
+  return [...runs, ...sessions].sort((a, b) => b.activityAt - a.activityAt)
 })
+const filteredHistory = computed(() => historyFilter.value === 'all' ? historyEntries.value
+  : historyEntries.value.filter(entry => entry.run?.status === historyFilter.value))
+
+function formatHistoryTime(time: number) {
+  if (!time) return '—'
+  const age = Math.max(0, Date.now() - time)
+  const minute = 60_000
+  const hour = minute * 60
+  const day = hour * 24
+  if (age >= day) return relativeTime.format(-Math.floor(age / day), 'day')
+  if (age >= hour) return relativeTime.format(-Math.floor(age / hour), 'hour')
+  return age < minute ? '刚刚' : relativeTime.format(-Math.floor(age / minute), 'minute')
+}
+
+function toggleHistoryRun(run: OrchRunProjection) {
+  expandedHistoryRunId.value = expandedHistoryRunId.value === run.id ? '' : run.id
+}
 
 const activeRunAttempts = computed(() => activeRun.value?.tasks.reduce((sum, task) => sum + task.attempts, 0) ?? 0)
 const activeRunRows = computed(() => {
@@ -419,7 +591,6 @@ const activeRunRows = computed(() => {
   })
   return [...tasks, ...Array.from(gates.values(), gate => ({ key: `gate:${gate.id}`, title: gate.summary, task: undefined, gate }))]
 })
-const runPlanets = computed(() => planets.value.filter(planet => planet.kind === 'run'))
 
 const activeStar = computed<UniverseStar | undefined>(() => {
   void uiTick.value
@@ -448,7 +619,7 @@ const sortedActiveOrbits = computed(() => {
 
 const openGates = computed(() => {
   void uiTick.value
-  return planets.value.filter(p => p.status === 'gate' && p.gate?.state === 'open')
+  return planets.value.filter(p => p.sessionTier !== 'plain' && p.status === 'gate' && p.gate?.state === 'open')
 })
 
 const latestMessages = computed(() => {
@@ -459,29 +630,6 @@ const latestMessages = computed(() => {
 
 function worldToScreen(wx: number, wy: number) {
   return { x: (wx - cam.x) * cam.zoom + viewW / 2, y: (wy - cam.y) * cam.zoom + viewH / 2 }
-}
-
-function setRunIcon(id: string, el: unknown) {
-  if (el instanceof HTMLElement) runIcons.set(id, el)
-  else runIcons.delete(id)
-}
-
-// Place the Opus glyph over the avatar so the existing Canvas orbit and gate effects can stay in use.
-function updateRunIcons() {
-  for (const planet of runPlanets.value) {
-    const icon = runIcons.get(planet.id)
-    const star = stars.value.find(item => item.id === planet.starId)
-    if (!icon || !star) continue
-    const pos = getPlanetPosition(stars.value, planet)
-    const { x, y } = worldToScreen(pos.x, pos.y)
-    const idle = !star.online || planet.status === 'idle'
-    const scale = cam.zoom * planet.hoverScale * (1 + Math.sin(planet.hitPop * Math.PI) * 0.22) * (idle ? 0.93 : 1)
-    icon.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%) scale(${scale})`
-    icon.style.color = planet.status === 'gate' ? palette.warn
-      : planet.status === 'running' ? PROVIDER_COLORS[planet.provider].hex : palette.textMuted
-    icon.style.setProperty('--run-icon-opacity', star.online ? (idle ? '0.65' : '1') : '0.55')
-    icon.hidden = false
-  }
 }
 
 function screenToWorld(sx: number, sy: number) {
@@ -509,8 +657,8 @@ function getSelectedWorldAnchor(): { x: number; y: number } | null {
 
 /** 始终沿「恒星 → 行星」径向外侧方向展开轻卡片，并锁定外展方向防止慢速公转时左右跳边 */
 function updatePopoverPosition(recomputeSide = false) {
-  if (!popoverOpen.value || props.mobile) return
-  const anchor = getSelectedWorldAnchor()
+  if (!panelOpen.value || props.mobile) return
+  const anchor = historyOpen.value ? historyAnchor : getSelectedWorldAnchor()
   if (!anchor) return
   const sc = worldToScreen(anchor.x, anchor.y)
   const cardW = popoverEl.value?.offsetWidth || 268
@@ -520,7 +668,7 @@ function updatePopoverPosition(recomputeSide = false) {
 
   if (recomputeSide) {
     popoverPreferLeft = false
-    if ((selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
+    if (popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
       popoverPreferLeft = anchor.x < activeStar.value.x - 6
     }
   }
@@ -531,7 +679,7 @@ function updatePopoverPosition(recomputeSide = false) {
   left = Math.max(pad, Math.min(viewW - cardW - pad, left))
 
   let top = sc.y - cardH * 0.42
-  if ((selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
+  if (popoverOpen.value && (selectedType.value === 'planet' || selectedType.value === 'moon') && activeStar.value) {
     const dy = anchor.y - activeStar.value.y
     if (Math.abs(dy) > 20) top += dy > 0 ? 12 : -12
   }
@@ -543,6 +691,32 @@ function updatePopoverPosition(recomputeSide = false) {
 function closePopover() {
   popoverOpen.value = false
   draftMessage.value = ''
+}
+
+function closeHistory() {
+  historyOpen.value = false
+  expandedHistoryRunId.value = ''
+  historyAnchor = null
+}
+
+function openHistory(anchor: { x: number; y: number }) {
+  closePopover()
+  historyAnchor = anchor
+  historyFilter.value = 'all'
+  historyOpen.value = true
+  void nextTick(() => {
+    updatePopoverPosition(true)
+    popoverEl.value?.querySelector('button')?.focus({ preventScroll: true })
+  })
+}
+
+function setHistoryFilter(filter: typeof historyFilter.value) {
+  historyFilter.value = filter
+  expandedHistoryRunId.value = ''
+}
+
+function openHistoryFromKeyboard() {
+  if (debrisArc.value.count > 0) openHistory({ x: cam.x, y: cam.y })
 }
 
 function spawnRipple(x: number, y: number, color: string, maxR = 20) {
@@ -853,6 +1027,7 @@ function openRunSession(task: OrchRunProjection['tasks'][number]) {
 }
 
 function focusPlanetWithPopover(planet: UniversePlanet) {
+  closeHistory()
   const pp = getPlanetPosition(stars.value, planet)
   targetCam.x = pp.x
   targetCam.y = pp.y
@@ -863,7 +1038,9 @@ function focusPlanetWithPopover(planet: UniversePlanet) {
   selectedParentId.value = null
   selectionAnim = 0
   popoverOpen.value = true
-  spawnRipple(pp.x, pp.y, PROVIDER_COLORS[planet.provider]?.hex || palette.accent, 18)
+  if (planet.kind === 'run' || (planet.sessionTier !== 'plain' && activeStar.value?.online)) {
+    spawnRipple(pp.x, pp.y, PROVIDER_COLORS[planet.provider]?.hex || palette.accent, 18)
+  }
   bumpUi()
   void nextTick(() => updatePopoverPosition(true))
 }
@@ -904,22 +1081,37 @@ function resizeCanvas() {
 
 function hitTest(sx: number, sy: number): { type: RenderSelection['type']; id: string; parentId?: string; x: number; y: number } | null {
   const w = screenToWorld(sx, sy)
-  if (cam.zoom >= 0.72) {
-    for (const p of planets.value) {
-      for (const m of p.moons) {
-        const mp = getMoonPosition(stars.value, p, m)
-        if (Math.hypot(w.x - mp.x, w.y - mp.y) <= 7.5 / Math.max(0.8, cam.zoom)) {
-          return { type: 'moon', id: m.id, parentId: p.id, x: mp.x, y: mp.y }
-        }
+  for (const p of planets.value) {
+    if (p.kind !== 'run') continue
+    for (const m of p.moons) {
+      const mp = getMoonPosition(stars.value, p, m)
+      if (Math.hypot(w.x - mp.x, w.y - mp.y) <= 7.5 / Math.max(0.8, cam.zoom)) {
+        return { type: 'moon', id: m.id, parentId: p.id, x: mp.x, y: mp.y }
       }
     }
   }
+  let planetHit: ReturnType<typeof hitTest> = null
+  let planetDistance = Infinity
   for (const p of planets.value) {
+    if (p.sessionTier === 'plain') continue
     const pp = getPlanetPosition(stars.value, p)
-    if (Math.hypot(w.x - pp.x, w.y - pp.y) <= p.radius + 6) {
-      return { type: 'planet', id: p.id, x: pp.x, y: pp.y }
+    const distance = Math.hypot(w.x - pp.x, w.y - pp.y)
+    if (distance <= p.radius + 6) {
+      planetHit = { type: 'planet', id: p.id, x: pp.x, y: pp.y }
+      planetDistance = distance
+      break
     }
   }
+  for (const p of planets.value) {
+    if (p.sessionTier !== 'plain') continue
+    const pp = getPlanetPosition(stars.value, p)
+    const distance = Math.hypot(w.x - pp.x, w.y - pp.y)
+    if (distance <= p.radius + 6 && distance < planetDistance) {
+      planetHit = { type: 'planet', id: p.id, x: pp.x, y: pp.y }
+      planetDistance = distance
+    }
+  }
+  if (planetHit) return planetHit
   if (Math.hypot(w.x - core.value.x, w.y - core.value.y) <= core.value.r + 6) {
     return { type: 'core', id: core.value.id, x: core.value.x, y: core.value.y }
   }
@@ -937,6 +1129,8 @@ function hitTest(sx: number, sy: number): { type: RenderSelection['type']; id: s
 function onPointerDown(e: PointerEvent) {
   const canvas = canvasEl.value
   if (!canvas) return
+  hoveringEntity.value = false
+  hoveredRef = null
   canvas.setPointerCapture(e.pointerId)
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
 
@@ -996,13 +1190,13 @@ function onPointerMove(e: PointerEvent) {
     if (!dragging && e.pointerType === 'mouse') {
       const hit = hitTest(rawPointerX, rawPointerY)
       hoveredRef = hit ? { type: hit.type, id: hit.id } : null
-      hoveringEntity.value = Boolean(hit)
     }
   }
   if (!dragging) return
   const dx = e.clientX - dsX
   const dy = e.clientY - dsY
   if (Math.hypot(dx, dy) > 4) dragMoved = true
+  if (!dragMoved) return
   targetCam.x = csX - dx / cam.zoom
   targetCam.y = csY - dy / cam.zoom
 }
@@ -1040,32 +1234,46 @@ function onPointerUp(e: PointerEvent) {
   dragging = false
   if (dragMoved || !canvasEl.value) return
   const rect = canvasEl.value.getBoundingClientRect()
-  const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top)
+  const sx = e.clientX - rect.left
+  const sy = e.clientY - rect.top
+  const hit = hitTest(sx, sy)
   if (!hit) {
+    const point = screenToWorld(sx, sy)
+    if (hitDebrisArc(point.x, point.y, debrisArc.value)) {
+      openHistory(point)
+      return
+    }
     closePopover()
+    closeHistory()
     return
   }
+  closeHistory()
   selectedType.value = hit.type
   selectedId.value = hit.id
   selectedParentId.value = hit.parentId ?? null
   selectionAnim = 0
   popoverOpen.value = true
 
-  let selColor = palette.accent
+  let selColor: string | undefined = palette.accent
   if (hit.type === 'planet') {
     const p = planets.value.find(item => item.id === hit.id)
-    if (p) selColor = p.status === 'gate' ? palette.warn : (PROVIDER_COLORS[p.provider]?.hex || palette.accent)
+    if (p) {
+      const online = stars.value.find(star => star.id === p.starId)?.online
+      selColor = p.kind === 'run' || (p.sessionTier !== 'plain' && online)
+        ? p.status === 'gate' ? palette.warn : (PROVIDER_COLORS[p.provider]?.hex || palette.accent)
+        : undefined
+    }
   } else if (hit.type === 'moon') {
     const parent = planets.value.find(item => item.id === hit.parentId)
     const m = parent?.moons.find(item => item.id === hit.id)
     selColor = m ? (PROVIDER_COLORS[m.provider]?.hex || palette.moonBlue) : palette.moonBlue
   } else if (hit.type === 'star') {
     const st = stars.value.find(item => item.id === hit.id)
-    selColor = st?.online ? palette.text : palette.danger
+    selColor = st?.online ? palette.text : undefined
   } else if (hit.type === 'core') {
     selColor = core.value.online ? palette.text : palette.danger
   }
-  spawnRipple(hit.x, hit.y, selColor, hit.type === 'star' || hit.type === 'core' ? 28 : hit.type === 'moon' ? 12 : 18)
+  if (selColor) spawnRipple(hit.x, hit.y, selColor, hit.type === 'star' || hit.type === 'core' ? 28 : hit.type === 'moon' ? 12 : 18)
 
   bumpUi()
   void nextTick(() => {
@@ -1081,6 +1289,8 @@ function onDoubleClick(e: MouseEvent) {
   const rect = canvasEl.value.getBoundingClientRect()
   const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top)
   if (!hit) {
+    const point = screenToWorld(e.clientX - rect.left, e.clientY - rect.top)
+    if (hitDebrisArc(point.x, point.y, debrisArc.value)) return
     focusCamera('overview')
     return
   }
@@ -1103,13 +1313,12 @@ function onWheel(e: WheelEvent) {
 }
 
 function onKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && popoverOpen.value) {
-    closePopover()
-  }
+  if (e.key === 'Escape') handleMobileBack()
 }
 
 function tick(now: number) {
-  const dt = Math.min(0.05, (now - lastTs) / 1000)
+  const frameMs = now - lastTs
+  const dt = Math.min(0.05, frameMs / 1000)
   lastTs = now
   const anim = !motionPaused.value
   if (anim) {
@@ -1127,14 +1336,21 @@ function tick(now: number) {
 
   // 1. 恒星冷启动波、悬停缩放、以及 Agent 轨道弹簧换轨与极慢速选中公转
   for (const s of stars.value) {
-    if (s.bootWave > 0) {
+    if (s.online && s.bootWave > 0) {
       s.bootWave += dt * 1.45
       if (s.bootWave >= 1) s.bootWave = 0
     }
-    const sHoverTarget = hoveredRef?.type === 'star' && hoveredRef.id === s.id ? 1.1 : 1
-    s.hoverScale += (sHoverTarget - s.hoverScale) * Math.min(1, dt * 12)
+    if (s.online) {
+      const sHoverTarget = hoveredRef?.type === 'star' && hoveredRef.id === s.id ? 1.1 : 1
+      s.hoverScale += (sHoverTarget - s.hoverScale) * Math.min(1, dt * 12)
+    }
+    if (anim && s.online) {
+      const lockedRun = lockedPlanet?.kind === 'run' && lockedPlanet.starId === s.id
+      s.runPhase += 0.15 * (lockedRun ? 0.08 : 1) * dt
+    }
 
     for (const orb of s.agentOrbits) {
+      if (!s.online) continue
       const acc = (orb.targetR - orb.r) * 78 - orb.rVel * 12.5
       orb.rVel += acc * dt
       orb.r += orb.rVel * dt
@@ -1148,8 +1364,9 @@ function tick(now: number) {
         if (orb.sweep >= 1) orb.sweep = 0
       }
 
-      const isLockedOrbit = lockedPlanet && lockedPlanet.starId === s.id && lockedPlanet.provider === orb.provider
-      if (anim && s.online) {
+      const isLockedOrbit = lockedPlanet?.kind !== 'run' && lockedPlanet?.sessionTier !== 'plain'
+        && lockedPlanet?.starId === s.id && lockedPlanet.provider === orb.provider
+      if (anim) {
         const speedMul = isLockedOrbit ? 0.08 : 1
         orb.phase += orb.speed * speedMul * dt
       }
@@ -1160,6 +1377,14 @@ function tick(now: number) {
   syncEqualSpacing(stars.value, planets.value)
   for (const p of planets.value) {
     const star = stars.value.find(s => s.id === p.starId)
+    if (p.sessionTier === 'plain') {
+      if (anim && star?.online) {
+        p.angle += PLAIN_ORBIT_SPEED * dt
+        p.targetAngle = p.angle
+      }
+      continue
+    }
+    if (p.kind !== 'run' && !star?.online) continue
     const angDiff = shortestAngleDelta(p.angle, p.targetAngle)
     p.angleVel += (angDiff * 72 - p.angleVel * 13) * dt
     p.angle += p.angleVel * dt
@@ -1229,8 +1454,7 @@ function tick(now: number) {
   // 待批 Gate 定时脉冲弹（经 Core 中继至 Client）
   if (anim && gatePingTimer >= 3.4) {
     gatePingTimer = 0
-    const openG = planets.value.filter(p => p.status === 'gate' && p.gate?.state === 'open')
-    openG.forEach((gp, idx) => {
+    openGates.value.forEach((gp, idx) => {
       window.setTimeout(() => {
         if (gp.status === 'gate' && gp.gate?.state === 'open') {
           fireBullet({
@@ -1337,7 +1561,17 @@ function tick(now: number) {
   pointerField.x += (rawPointerX - pointerField.x) * Math.min(1, dt * 11)
   pointerField.y += (rawPointerY - pointerField.y) * Math.min(1, dt * 11)
 
-  const ctx = hasNodes.value ? canvasEl.value?.getContext('2d') : null
+  const arc = debrisArc.value
+  let hoveringArc = false
+  if (pointerInside && !dragging && !pinching && !hoveredRef) {
+    const point = screenToWorld(rawPointerX, rawPointerY)
+    hoveringArc = hitDebrisArc(point.x, point.y, arc)
+  }
+  hoveringEntity.value = Boolean(hoveredRef) || hoveringArc
+  const hoverStep = frameMs / 200
+  arcHoverProgress = Math.max(0, Math.min(1, arcHoverProgress + (hoveringArc ? hoverStep : -hoverStep)))
+  const hover = arcHoverProgress * arcHoverProgress * (3 - 2 * arcHoverProgress)
+  const ctx = hasNodes.value || arc.count > 0 ? canvasEl.value?.getContext('2d') : null
   if (ctx) {
     renderUniverseFrame(
       ctx,
@@ -1358,11 +1592,11 @@ function tick(now: number) {
       hoveredRef,
       pointerField,
       selectionAnim,
+      arc.count > 0 ? { ...arc, hover } : undefined,
     )
-    updateRunIcons()
   }
 
-  if (popoverOpen.value) {
+  if (panelOpen.value) {
     updatePopoverPosition()
   }
 
@@ -1373,7 +1607,8 @@ onMounted(() => {
   mounted = true
   palette = readStudioloPalette()
   resizeCanvas()
-  loadUniverseData(true)
+  loadUniverseData(true, true)
+  scheduleActivityExpiry()
   document.addEventListener('visibilitychange', syncRunPolling)
   syncRunPolling()
   if (desktopPlatform() === 'web') {
@@ -1401,19 +1636,20 @@ onMounted(() => {
 watch(() => fleet.coreWorkspaceRoute, () => {
   stopLoadingRunDetails()
   runDetails.clear()
-  orchRuns.value = []
+  listedRuns.value = []
+  closeHistory()
   decidingGates.clear()
   submittedGates.clear()
   releaseSessionOpen?.()
   if (mounted) {
-    updateRunPlanets()
     syncRunPolling()
   }
 })
 
 function handleMobileBack(): boolean {
-  if (!popoverOpen.value) return false
+  if (!panelOpen.value) return false
   closePopover()
+  closeHistory()
   return true
 }
 
@@ -1424,6 +1660,7 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', syncRunPolling)
   stopRunPolling()
   stopLoadingRunDetails()
+  window.clearTimeout(expiryTimer)
   releaseSessionOpen?.()
   cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
@@ -1435,10 +1672,12 @@ onUnmounted(() => {
 <template>
   <div ref="viewportEl" class="universe-stage" :class="{ 'is-mobile': mobile }">
     <canvas
-      v-show="hasNodes"
+      v-show="hasNodes || debrisArc.count > 0"
       ref="canvasEl"
       class="universe-canvas"
       :class="{ 'is-pointer': hoveringEntity }"
+      :tabindex="debrisArc.count > 0 ? 0 : undefined"
+      :aria-label="debrisArc.count > 0 ? `空间视图，打开历史 · ${debrisArc.count}` : '空间视图'"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
@@ -1446,16 +1685,9 @@ onUnmounted(() => {
       @pointerleave="onPointerLeave"
       @dblclick="onDoubleClick"
       @wheel.prevent="onWheel"
+      @keydown.enter.prevent="openHistoryFromKeyboard"
+      @keydown.space.prevent="openHistoryFromKeyboard"
     />
-    <span
-      v-for="planet in runPlanets"
-      :key="planet.id"
-      :ref="el => setRunIcon(planet.id, el)"
-      class="run-orbit-glyph"
-      aria-hidden="true"
-      hidden
-    ><OpusIcon name="branch" /></span>
-
     <div v-if="!hasNodes" class="universe-empty">
       <p>还没有接入任何节点</p>
       <button type="button" class="sp-btn sp-btn--primary" @click="emit('navigate', 'Devices')">前往设备页接入节点</button>
@@ -1469,7 +1701,7 @@ onUnmounted(() => {
           v-for="s in stars"
           :key="s.id"
           type="button"
-          :class="{ active: activeCameraId === s.id }"
+          :class="{ active: activeCameraId === s.id, 'is-offline': !s.online }"
           @click="focusCamera(s.id)"
         >
           {{ s.name }}
@@ -1478,7 +1710,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 左下角极简缩放与动效开关（手机端打开底卡时避让） -->
-    <div v-if="hasNodes && !(mobile && popoverOpen)" class="hud-bl">
+    <div v-if="hasNodes && !(mobile && panelOpen)" class="hud-bl">
       <div class="hud-pill">
         <button type="button" aria-label="缩小" @click="targetCam.zoom = Math.max(mobile ? 0.4 : 0.52, targetCam.zoom * 0.82)">−</button>
         <button type="button" aria-label="全景居中" @click="focusCamera('overview')">◎</button>
@@ -1492,7 +1724,7 @@ onUnmounted(() => {
 
     <!-- 右下角待批 Gate 定位点（仅存在待批项且未遮挡手机底卡时出现） -->
     <button
-      v-if="openGates.length > 0 && !(mobile && popoverOpen)"
+      v-if="openGates.length > 0 && !(mobile && panelOpen)"
       type="button"
       class="hud-br-gate is-warn"
       :title="`定位待批 Gate (${openGates.length})`"
@@ -1505,16 +1737,67 @@ onUnmounted(() => {
     <!-- 点选星体就地轻卡片（桌面端沿径向外侧弹性浮现；手机端贴底部 TabBar 上方滑出） -->
     <Transition :name="mobile ? 'sp-sheet' : 'sp-pop'">
       <section
-        v-if="popoverOpen"
+        v-if="panelOpen"
         ref="popoverEl"
         class="star-popover"
-        :class="{ 'is-mobile': mobile }"
+        :class="{ 'is-mobile': mobile, 'star-popover--history': historyOpen }"
         :style="mobile ? undefined : popoverStyle"
         role="dialog"
-        aria-label="星体详情"
+        :aria-label="historyOpen ? '历史' : '星体详情'"
         @pointerdown.stop
       >
-        <template v-if="activeRun && activePlanet && (selectedType === 'planet' || selectedType === 'moon')">
+        <template v-if="historyOpen">
+          <header class="sp-head">
+            <div class="sp-head__copy sp-title">历史 · {{ historyEntries.length }}</div>
+            <button type="button" class="sp-icon-btn" aria-label="关闭历史" @click="closeHistory"><OpusIcon name="x" /></button>
+          </header>
+          <div class="sp-history-filters" role="group" aria-label="历史筛选">
+            <button
+              v-for="filter in historyFilters" :key="filter.id"
+              type="button" class="sp-btn"
+              :class="{ 'sp-btn--primary': historyFilter === filter.id }"
+              :aria-pressed="historyFilter === filter.id"
+              @click="setHistoryFilter(filter.id)"
+            >{{ filter.label }}</button>
+          </div>
+          <ul v-if="filteredHistory.length" class="sp-history-list">
+            <li v-for="entry in filteredHistory.slice(0, 100)" :key="entry.key">
+              <button
+                type="button" class="sp-history-row"
+                :aria-expanded="entry.run ? expandedHistoryRunId === entry.run.id : undefined"
+                @click="entry.run ? toggleHistoryRun(entry.run) : fleet.openNotifiedSession(entry.key)"
+              >
+                <span class="sp-title" :title="entry.title">{{ entry.title }}</span>
+                <span class="sp-run-status" :class="{ 'is-ok': entry.run?.status === 'succeeded', 'is-failed': entry.run?.status === 'failed' }">
+                  {{ entry.run ? orchStatusLabels[entry.run.status] : '—' }}
+                </span>
+                <span class="sp-history-time">{{ formatHistoryTime(entry.activityAt) }}</span>
+              </button>
+              <div v-if="entry.run && expandedHistoryRunId === entry.run.id" class="sp-history-details">
+                <div v-if="!runHasDetails(entry.run)" class="sp-sub" aria-live="polite">
+                  <template v-if="failedRunDetails.has(entry.run.id)">
+                    加载任务失败 <button type="button" class="sp-btn" @click="loadRunDetail(entry.run)">重试</button>
+                  </template>
+                  <template v-else>加载任务…</template>
+                </div>
+                <ul v-else-if="entry.run.tasks.length" class="sp-run-tasks sp-history-tasks">
+                  <li v-for="task in entry.run.tasks" :key="task.key" class="sp-run-task__row">
+                    <span class="sp-run-task__key" :title="task.key">{{ task.title || task.key }}</span>
+                    <span class="sp-run-status" :class="{ 'is-ok': task.status === 'succeeded', 'is-failed': task.status === 'failed' }">
+                      {{ orchStatusLabels[task.status] ?? task.status }}
+                    </span>
+                    <button type="button" class="sp-btn" :disabled="openingSession || !task.sessionId" @click="openRunSession(task)">打开会话</button>
+                  </li>
+                </ul>
+                <div v-else class="sp-sub">暂无任务详情</div>
+              </div>
+            </li>
+          </ul>
+          <div v-else class="sp-sub">没有符合筛选条件的记录</div>
+          <div v-if="filteredHistory.length > 100" class="sp-sub">仅显示最近 100 条</div>
+        </template>
+
+        <template v-else-if="activeRun && activePlanet && (selectedType === 'planet' || selectedType === 'moon')">
           <header class="sp-head">
             <span class="sp-run-glyph"><OpusIcon name="branch" /></span>
             <div class="sp-head__copy">
@@ -1705,28 +1988,6 @@ onUnmounted(() => {
   cursor: grabbing;
 }
 
-.run-orbit-glyph {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--bg);
-  pointer-events: none;
-}
-
-.run-orbit-glyph :deep(svg) {
-  display: block;
-  width: 100%;
-  height: 100%;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2.6;
-  stroke-linecap: round;
-  opacity: var(--run-icon-opacity, 1);
-}
-
 .universe-empty {
   position: absolute;
   inset: 0;
@@ -1735,7 +1996,10 @@ onUnmounted(() => {
   justify-items: center;
   gap: 12px;
   text-align: center;
+  pointer-events: none;
 }
+
+.universe-empty button { pointer-events: auto; }
 
 .universe-empty p {
   margin: 0;
@@ -1793,6 +2057,11 @@ onUnmounted(() => {
   background: var(--surface-3);
   color: var(--text);
   font-weight: 600;
+}
+
+.hud-pill--cams button.is-offline {
+  filter: grayscale(1);
+  opacity: 0.6;
 }
 
 .hud-pill__sep {
@@ -1952,6 +2221,64 @@ onUnmounted(() => {
 .sp-run-status.is-warn { color: var(--warn); }
 .sp-run-status.is-ok { color: var(--ok); }
 .sp-run-status.is-failed { color: var(--danger); }
+
+.star-popover--history {
+  width: min(360px, calc(100% - 28px));
+  box-sizing: border-box;
+}
+
+.sp-history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sp-history-filters .sp-btn { border-radius: 999px; }
+
+.sp-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(44vh, 340px);
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+
+.sp-history-list > li { border-bottom: 1px solid var(--line); }
+
+.sp-history-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.sp-history-row:hover,
+.sp-history-row[aria-expanded="true"] { background: var(--surface-3); }
+
+.sp-history-time {
+  min-width: 5.6em;
+  text-align: end;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
+.sp-history-details {
+  padding: 0 8px 6px 12px;
+}
+
+.sp-history-tasks {
+  max-height: none;
+  overflow: visible;
+}
 
 .sp-run-tasks {
   list-style: none;

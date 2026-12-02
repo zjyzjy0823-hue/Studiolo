@@ -2478,6 +2478,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           projectDirectory: s.projectDirectory || next[k]?.projectDirectory,
           branch: s.branch || next[k]?.branch,
           model: s.model || next[k]?.model,
+          lastTurnAt: s.lastTurnAt ?? next[k]?.lastTurnAt,
           updatedAt: s.updatedAt ?? next[k]?.updatedAt,
         }
         added.push({ k, p })
@@ -2509,7 +2510,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           branch: frame.branch,
           currentModel: frame.currentModel ?? existing?.currentModel,
           currentEffort: frame.currentEffort,
-          updatedAt: existing?.updatedAt ?? Date.now(),
+          lastTurnAt: existing?.lastTurnAt,
+          updatedAt: existing?.updatedAt,
         },
       }
       if (!messagesBySession.value[k]) {
@@ -2656,6 +2658,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...(mappedParts?.length ? { parts: mappedParts } : {}),
           ...(combinedMedia.length ? { media: combinedMedia } : {}),
           streaming: Boolean(m.runId && m.role === 'assistant' && m.runId === liveRunId),
+          ...(m.createdAt == null ? { inferredCreatedAt: true as const } : {}),
           createdAt: m.createdAt ?? Date.now(),
         }
       })

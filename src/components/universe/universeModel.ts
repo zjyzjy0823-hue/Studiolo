@@ -13,6 +13,7 @@ import type { AdapterProvider, AgentNode, ChatMessage, ChatSession, PermissionRe
 
 export type StarPlatformIcon = 'apple' | 'ubuntu' | 'windows' | 'client'
 export type PlanetStatus = 'running' | 'gate' | 'idle'
+export type SessionPlanetTier = 'full' | 'plain'
 export type MoonStatus = 'running' | 'idle' | 'failed' | 'done'
 export type UniverseProvider = 'hermes' | 'codex' | 'opencode' | 'claude' | 'antigravity' | 'mock'
 
@@ -20,6 +21,7 @@ export interface OrchRunProjection {
   id: string
   title: string
   status: OrchRun['status']
+  activityAt: number
   nodeId: string | null
   tasks: Array<{
     key: string
@@ -62,6 +64,7 @@ export interface UniverseStar {
   bootWave: number
   coreR: number
   hoverScale: number
+  runPhase: number
   agentOrbits: AgentOrbit[]
 }
 
@@ -106,6 +109,7 @@ export interface UniverseMessage {
 export interface UniversePlanet {
   id: string
   kind?: 'session' | 'run'
+  sessionTier?: SessionPlanetTier
   starId: string
   provider: UniverseProvider
   name: string
@@ -220,7 +224,137 @@ export interface UniverseSpark {
 }
 
 export const ORBIT_SLOTS = [48, 84, 120, 156] as const
+export const PLAIN_ORBIT_SPEED = Math.PI / 180 / 3.5
+export const PLAIN_PLANET_RADIUS = 5.5 * 0.8 * 0.9
 export const MOON_RADIUS = { running: 14.5, idle: 21.5 } as const
+export const RUN_RING_COLOR = '#34ee9f'
+export const SESSION_WINDOW = 24 * 60 * 60 * 1000
+export const RUN_WINDOW = 30 * 60 * 1000
+
+function timeInMilliseconds(value: number | string | undefined): number {
+  if (value === undefined) return 0
+  const numeric = Number(value)
+  if (Number.isFinite(numeric)) return numeric < 1e12 ? numeric * 1000 : numeric
+  return Date.parse(String(value)) || 0
+}
+
+export function sessionActivityAt(session: ChatSession, messages: ChatMessage[] | undefined): number {
+  let lastTurn = timeInMilliseconds(session.lastTurnAt)
+  for (const message of messages ?? []) {
+    if (message.role === 'system' || message.delivery === 'failed' || message.inferredCreatedAt) continue
+    lastTurn = Math.max(lastTurn, timeInMilliseconds(message.createdAt))
+  }
+  return lastTurn || timeInMilliseconds(session.updatedAt)
+}
+
+export function isActiveRun(run: Pick<OrchRun, 'status'>): boolean {
+  return run.status === 'running' || run.status === 'queued'
+}
+
+export function hasPendingGate(run: Pick<OrchRunProjection, 'pendingGates' | 'tasks'>): boolean {
+  return run.pendingGates !== undefined
+    ? run.pendingGates.length > 0
+    : run.tasks.some(task => Boolean(task.gateId))
+}
+
+function sessionOrbitKey(item: {
+  nodeId?: string
+  provider?: AdapterProvider | UniverseProvider
+  session?: Pick<ChatSession, 'nodeId' | 'provider'>
+}): string {
+  const nodeId = item.session?.nodeId ?? item.nodeId ?? ''
+  const rawProvider = item.session?.provider ?? item.provider
+  const provider = rawProvider ? mapProvider(rawProvider) : ''
+  return `${nodeId}::${provider}`
+}
+
+export function selectVisibleSessions<
+  T extends {
+    activityAt: number
+    nodeId?: string
+    provider?: AdapterProvider | UniverseProvider
+    session?: Pick<ChatSession, 'nodeId' | 'provider'>
+  },
+>(sessions: T[], now: number) {
+  const full: T[] = []
+  const plain: T[] = []
+  const activeOrbits = new Set<string>()
+  const plainOrbits = new Set<string>()
+  const cutoff = now - SESSION_WINDOW
+  for (const session of [...sessions].sort((a, b) => b.activityAt - a.activityAt)) {
+    if (session.activityAt > now) continue
+    const orbitKey = sessionOrbitKey(session)
+    if (session.activityAt > cutoff && session.activityAt > 0) {
+      if (full.length < 6) {
+        full.push(session)
+        activeOrbits.add(orbitKey)
+      }
+    } else if (!activeOrbits.has(orbitKey) && !plainOrbits.has(orbitKey)) {
+      plain.push(session)
+      plainOrbits.add(orbitKey)
+    }
+  }
+  return { full, plain, archivedCount: sessions.length - full.length - plain.length }
+}
+
+export function selectVisibleRuns(runs: OrchRunProjection[], now: number): OrchRunProjection[] {
+  return runs
+    .filter(run => hasPendingGate(run) || isActiveRun(run) || (run.activityAt > now - RUN_WINDOW && run.activityAt <= now))
+    .sort((a, b) =>
+      Number(hasPendingGate(b)) - Number(hasPendingGate(a))
+      || Number(isActiveRun(b)) - Number(isActiveRun(a))
+      || b.activityAt - a.activityAt,
+    )
+    .slice(0, 3)
+}
+
+export function isRunDetailFresh(run: Pick<OrchRun, 'id' | 'status' | 'updatedAt'>, detail?: OrchRunDetail): boolean {
+  if (!detail || detail.run.status !== run.status) return false
+  const detailUpdated = Date.parse(detail.run.updatedAt)
+  const listUpdated = Date.parse(run.updatedAt)
+  if (Number.isFinite(detailUpdated) && Number.isFinite(listUpdated)) {
+    return detailUpdated >= listUpdated
+  }
+  return true
+}
+
+export function planRunDetailRefresh(
+  listedRuns: Pick<OrchRun, 'id' | 'status' | 'updatedAt'>[],
+  projectedRuns: OrchRunProjection[],
+  visibleRuns: OrchRunProjection[],
+  cachedDetails: ReadonlyMap<string, OrchRunDetail>,
+  options: { priorityId?: string; selectedId?: string } = {},
+): { immediate: string[]; background: string[] } {
+  const listedById = new Map(listedRuns.map(run => [run.id, run]))
+  const visibleIds = new Set(visibleRuns.map(run => run.id))
+  const needsDetail = (run: OrchRunProjection) => {
+    const listed = listedById.get(run.id)
+    return !listed || !isRunDetailFresh(listed, cachedDetails.get(run.id))
+  }
+
+  const immediate: string[] = []
+  const background: string[] = []
+  for (const run of projectedRuns) {
+    const refreshNeeded = isActiveRun(run) || hasPendingGate(run) || needsDetail(run)
+    if (run.id === options.priorityId
+      || ((visibleIds.has(run.id) || run.id === options.selectedId) && refreshNeeded)) {
+      immediate.push(run.id)
+    } else if (refreshNeeded) {
+      background.push(run.id)
+    }
+  }
+  return { immediate, background }
+}
+
+function getMaxAgentOrbitRadius(star: UniverseStar): number {
+  return star.agentOrbits.length > 0
+    ? Math.max(...star.agentOrbits.map(orbit => orbit.targetR))
+    : ORBIT_SLOTS[0]
+}
+
+export function getRunOrbitRadius(star: UniverseStar): number {
+  return getMaxAgentOrbitRadius(star) + 48
+}
 
 export const PROVIDER_COLORS: Record<UniverseProvider, { label: string; hex: string }> = {
   hermes: { label: 'Hermes', hex: '#8b5cf6' },
@@ -258,12 +392,17 @@ export function syncEqualSpacing(stars: UniverseStar[], planets: UniversePlanet[
   for (const star of stars) {
     syncOrbitRanks(star)
     for (const orb of star.agentOrbits) {
-      const peers = planets.filter(p => p.starId === star.id && p.provider === orb.provider)
+      const peers = planets.filter(p => p.kind !== 'run' && p.sessionTier !== 'plain'
+        && p.starId === star.id && p.provider === orb.provider)
       const count = Math.max(1, peers.length)
       peers.forEach((planet, idx) => {
         planet.targetAngle = orb.phase + (idx / count) * Math.PI * 2
       })
     }
+    const runs = planets.filter(p => p.kind === 'run' && p.starId === star.id)
+    runs.forEach((run, idx) => {
+      run.targetAngle = star.runPhase + (idx / runs.length) * Math.PI * 2
+    })
   }
   for (const planet of planets) {
     for (const st of ['running', 'idle'] as const) {
@@ -305,7 +444,9 @@ export function getPlanetPosition(stars: UniverseStar[], planet: UniversePlanet)
   const star = stars.find(s => s.id === planet.starId)
   if (!star) return { x: 0, y: 0 }
   const orb = star.agentOrbits.find(o => o.provider === planet.provider)
-  const r = orb ? orb.r : 46
+  const r = planet.kind === 'run'
+    ? getRunOrbitRadius(star)
+    : orb?.r ?? 46
   return {
     x: star.x + Math.cos(planet.angle) * r + planet.recoilX,
     y: star.y + Math.sin(planet.angle) * r + planet.recoilY,
@@ -342,8 +483,8 @@ function mapPlatformIcon(platform: string | null | undefined): StarPlatformIcon 
   return 'ubuntu'
 }
 
-function mapProvider(provider: AdapterProvider): UniverseProvider {
-  if (provider === 'dsh') return 'claude'
+function mapProvider(provider: AdapterProvider | UniverseProvider): UniverseProvider {
+  if (provider === 'dsh' || provider === 'claude') return 'claude'
   if (provider === 'openclaw') return 'hermes'
   if (provider === 'hermes' || provider === 'codex' || provider === 'opencode' || provider === 'antigravity' || provider === 'mock') {
     return provider
@@ -372,6 +513,7 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
     id: run.id,
     title: run.title,
     status: run.status,
+    activityAt: timeInMilliseconds(run.finishedAt ?? run.updatedAt),
     nodeId: dispatches[0]?.nodeId ?? null,
     pendingGates,
     tasks: tasks.map(task => {
@@ -390,7 +532,7 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
   }
 }
 
-function truncateTitle(title: string, limit: number): string {
+export function truncateTitle(title: string, limit: number): string {
   const chars = Array.from(title)
   return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : title
 }
@@ -470,6 +612,7 @@ export function buildLiveFleetUniverse(
   runningBySession: Record<string, string>,
   pendingApprovals: PermissionRequestCard[],
   runs: OrchRunProjection[],
+  plainSessionsByKey: Record<string, ChatSession>,
 ): { stars: UniverseStar[]; planets: UniversePlanet[]; client: ClientBeacon; core: CoreHub } {
   const layouts = [
     { x: -135, y: -18 },
@@ -485,7 +628,9 @@ export function buildLiveFleetUniverse(
       ? { x: 0, y: 0 }
       : layouts[idx] ?? { x: (idx % 3 - 1) * 260, y: Math.floor(idx / 3) * 210 - 30 }
     const nodeSessions = Object.entries(sessionsByKey).filter(([, s]) => s.nodeId === node.id)
+    const nodePlainSessions = Object.entries(plainSessionsByKey).filter(([, s]) => s.nodeId === node.id)
     const providerBuckets = new Map<UniverseProvider, Array<[string, ChatSession]>>()
+    const plainByProvider = new Map<UniverseProvider, [string, ChatSession]>()
 
     for (const [sKey, session] of nodeSessions) {
       const prov = mapProvider(session.provider)
@@ -494,74 +639,97 @@ export function buildLiveFleetUniverse(
       providerBuckets.set(prov, list)
     }
 
+    for (const [sKey, session] of nodePlainSessions) {
+      const prov = mapProvider(session.provider)
+      if (providerBuckets.has(prov) || plainByProvider.has(prov)) continue
+      providerBuckets.set(prov, [])
+      plainByProvider.set(prov, [sKey, session])
+    }
+
     if (providerBuckets.size === 0) {
       const fallbackProv: UniverseProvider = node.adapters[0] ? mapProvider(node.adapters[0].provider) : 'hermes'
       providerBuckets.set(fallbackProv, [])
     }
 
     const agentOrbits: AgentOrbit[] = []
+    function addSessionPlanet(
+      sKey: string, session: ChatSession, prov: UniverseProvider,
+      ordinal: number, sessionTier: SessionPlanetTier, angle = 0,
+    ) {
+      const meta = PROVIDER_COLORS[prov]
+      const gates = pendingApprovals
+        .filter(a => a.nodeId === node.id && a.provider === session.provider && a.sessionId === session.sessionId)
+        .map<UniverseGate>(approval => ({
+          id: approval.callId,
+          label: approval.title || '待审批命令',
+          command: approval.command,
+          state: 'open',
+        }))
+      const gate = gates[0]
+      const isRunning = Boolean(runningBySession[sKey])
+      const status: PlanetStatus = gate ? 'gate' : isRunning ? 'running' : 'idle'
+      const sessMessages = messagesBySession[sKey] ?? []
+      const recentMsgs: UniverseMessage[] = sessMessages.slice(-6).map(m => ({
+        role: m.role === 'user' ? 'user' : 'assistant',
+        text: m.text || (m.toolCalls?.length ? `调用了 ${m.toolCalls.length} 个工具` : '（事件帧）'),
+      }))
+      planets.push({
+        id: `live-${sKey}`,
+        kind: 'session',
+        sessionTier,
+        realSessionKey: sKey,
+        starId: node.id,
+        provider: prov,
+        name: `${meta.label} #${ordinal}`,
+        title: session.title || session.sessionId,
+        worktree: session.worktreePath ? session.worktreePath.split(/[\\/]/).pop() || 'wt' : 'main',
+        status,
+        angle,
+        targetAngle: angle,
+        angleVel: 0,
+        radius: sessionTier === 'plain' ? PLAIN_PLANET_RADIUS : 5.5,
+        birth: 1,
+        hitPop: 0,
+        recoilX: 0,
+        recoilY: 0,
+        hoverScale: 1,
+        moonPhaseRun: 0.4,
+        moonPhaseIdle: 2.5,
+        gate,
+        gates,
+        messages: recentMsgs,
+        moons: [],
+      })
+    }
+
     let oIdx = 0
     for (const [prov, sessList] of providerBuckets.entries()) {
       const reqCount = Math.max(1, sessList.reduce((acc, [k]) => acc + Math.max(2, (messagesBySession[k] ?? []).length), 0))
       const meta = PROVIDER_COLORS[prov]
+      const slotR = ORBIT_SLOTS[oIdx] ?? (ORBIT_SLOTS[ORBIT_SLOTS.length - 1] + (oIdx - ORBIT_SLOTS.length + 1) * 36)
+      const phase = -1.8 + oIdx * 1.4
       agentOrbits.push({
         provider: prov,
         label: meta.label,
         colorHex: meta.hex,
         requests: reqCount,
-        phase: -1.8 + oIdx * 1.4,
-        r: ORBIT_SLOTS[oIdx] ?? 156,
-        targetR: ORBIT_SLOTS[oIdx] ?? 156,
+        phase,
+        r: slotR,
+        targetR: slotR,
         rVel: 0,
         sweep: 0,
-        speed: node.status === 'online' ? Math.max(0.08, 0.22 - oIdx * 0.04) : 0,
+        speed: Math.max(0.08, 0.22 - oIdx * 0.04),
         rank: oIdx,
       })
       oIdx++
-
-      sessList.forEach(([sKey, session], pIdx) => {
-        const gates = pendingApprovals
-          .filter(a => a.nodeId === node.id && a.provider === session.provider && a.sessionId === session.sessionId)
-          .map<UniverseGate>(approval => ({
-            id: approval.callId,
-            label: approval.title || '待审批命令',
-            command: approval.command,
-            state: 'open',
-          }))
-        const gate = gates[0]
-        const isRunning = Boolean(runningBySession[sKey])
-        const status: PlanetStatus = gate ? 'gate' : isRunning ? 'running' : 'idle'
-        const sessMessages = messagesBySession[sKey] ?? []
-        const recentMsgs: UniverseMessage[] = sessMessages.slice(-6).map(m => ({
-          role: m.role === 'user' ? 'user' : 'assistant',
-          text: m.text || (m.toolCalls?.length ? `调用了 ${m.toolCalls.length} 个工具` : '（事件帧）'),
-        }))
-        planets.push({
-          id: `live-${sKey}`,
-          realSessionKey: sKey,
-          starId: node.id,
-          provider: prov,
-          name: `${meta.label} #${pIdx + 1}`,
-          title: session.title || session.sessionId,
-          worktree: session.worktreePath ? session.worktreePath.split(/[\\/]/).pop() || 'wt' : 'main',
-          status,
-          angle: 0,
-          targetAngle: 0,
-          angleVel: 0,
-          radius: 5.5,
-          birth: 1,
-          hitPop: 0,
-          recoilX: 0,
-          recoilY: 0,
-          hoverScale: 1,
-          moonPhaseRun: 0.4,
-          moonPhaseIdle: 2.5,
-          gate,
-          gates,
-          messages: recentMsgs,
-          moons: [],
-        })
-      })
+      if (sessList.length > 0) {
+        sessList.forEach(([key, session], pIdx) => addSessionPlanet(key, session, prov, pIdx + 1, 'full'))
+      } else {
+        const plainEntry = plainByProvider.get(prov)
+        if (plainEntry) {
+          addSessionPlanet(plainEntry[0], plainEntry[1], prov, 1, 'plain', phase)
+        }
+      }
     }
 
     stars.push({
@@ -575,12 +743,20 @@ export function buildLiveFleetUniverse(
       bootWave: 0,
       coreR: 16.5,
       hoverScale: 1,
+      runPhase: -0.61,
       agentOrbits,
     })
   })
 
   planets.push(...projectRunPlanets(stars, runs))
   syncEqualSpacing(stars, planets)
+  for (const star of stars) {
+    if (star.online) continue
+    for (const orbit of star.agentOrbits) {
+      orbit.r = orbit.targetR
+      orbit.sweep = 0
+    }
+  }
   for (const planet of planets) {
     planet.angle = planet.targetAngle
     for (const moon of planet.moons) moon.angle = moon.targetAngle

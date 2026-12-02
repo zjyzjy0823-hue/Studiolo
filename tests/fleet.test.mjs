@@ -76,6 +76,22 @@ import {
   systemEventLabel,
   switchMessageBranch,
 } from '../src/services/chatHelpers.ts'
+import {
+  ORBIT_SLOTS,
+  PLAIN_ORBIT_SPEED,
+  PLAIN_PLANET_RADIUS,
+  RUN_WINDOW,
+  SESSION_WINDOW,
+  buildLiveFleetUniverse,
+  getPlanetPosition,
+  getRunOrbitRadius,
+  hasPendingGate,
+  planRunDetailRefresh,
+  projectOrchRun,
+  projectRunPlanets,
+  selectVisibleRuns,
+  selectVisibleSessions,
+} from '../src/components/universe/universeModel.ts'
 
 test('a delivery receipt advances only for the current user turn with actual reply content', () => {
   const messages = [
@@ -2688,4 +2704,276 @@ test('历史消息内容指纹匹配角色、正文与工具调用顺序', async
     await t.test(name, () => assert.equal(sameTurnContent(left, right), expected))
   }
 })
+
+test('空间视图待审批 Run 永远可见、优先占位，且首屏补拉详情后不重复轮询已结束无 Gate 的 Run', () => {
+  const now = Date.parse('2026-12-02T12:00:00Z')
+  const iso = ms => new Date(ms).toISOString()
+  const makeRun = (id, status, activityAt) => ({
+    id,
+    workspaceId: 'ws-1',
+    createdAt: iso(activityAt - 60_000),
+    updatedAt: iso(activityAt),
+    initiatorUserId: 1,
+    title: `Run ${id}`,
+    clientRunKey: null,
+    projectKey: null,
+    status,
+    budget: null,
+    summary: null,
+    result: null,
+    finishedAt: status === 'running' || status === 'queued' ? null : iso(activityAt),
+  })
+  const makeDetail = (run, pendingGateIds = []) => ({
+    run,
+    tasks: [],
+    gates: pendingGateIds.map(gateId => ({
+      id: gateId,
+      workspaceId: 'ws-1',
+      createdAt: run.updatedAt,
+      updatedAt: run.updatedAt,
+      runId: run.id,
+      taskId: null,
+      kind: 'approval',
+      risk: 'high',
+      summary: `Approve ${gateId}`,
+      payload: null,
+      status: 'pending',
+      decisionBy: null,
+      decisionNote: null,
+      expiresAt: null,
+      decidedAt: null,
+      result: null,
+    })),
+  })
+
+  // 1. 很久以前已结束的 Run 只要带 pending gate 就永远可见，且优先于 running / queued 占位（上限 3 颗）
+  const oldEndedGated = projectOrchRun(
+    makeRun('old-gated', 'succeeded', now - 7 * 24 * 60 * 60 * 1000),
+    makeDetail(makeRun('old-gated', 'succeeded', now - 7 * 24 * 60 * 60 * 1000), ['g-old']),
+  )
+  const recentEndedGated = projectOrchRun(
+    makeRun('recent-gated', 'failed', now - 5 * 60 * 1000),
+    makeDetail(makeRun('recent-gated', 'failed', now - 5 * 60 * 1000), ['g-recent']),
+  )
+  const running1 = projectOrchRun(makeRun('run-1', 'running', now - 10_000))
+  const running2 = projectOrchRun(makeRun('run-2', 'running', now - 20_000))
+  const queued = projectOrchRun(makeRun('queued-1', 'queued', now - 5_000))
+  const recentEndedPlain = projectOrchRun(makeRun('recent-plain', 'succeeded', now - 2 * 60 * 1000))
+  const oldEndedPlain = projectOrchRun(makeRun('old-plain', 'succeeded', now - RUN_WINDOW - 10_000))
+
+  assert.equal(hasPendingGate(oldEndedGated), true)
+  assert.equal(hasPendingGate(oldEndedPlain), false)
+  assert.equal(hasPendingGate({ tasks: [{ key: 't1', title: 't1', status: 'pending', attempts: 0, sessionId: null, gateId: 'g-task', nodeId: null }] }), true)
+
+  const visibleWithGates = selectVisibleRuns(
+    [oldEndedPlain, recentEndedPlain, running2, running1, queued, oldEndedGated, recentEndedGated],
+    now,
+  )
+  assert.deepEqual(visibleWithGates.map(r => r.id), ['recent-gated', 'old-gated', 'queued-1'])
+
+  // 3 个带 pending gate 的已结束 Run 直接占满 3 个名额，优先于正在运行的 Run
+  const thirdGatedRun = makeRun('third-gated', 'canceled', now - 48 * 60 * 60 * 1000)
+  const thirdGated = projectOrchRun(thirdGatedRun, makeDetail(thirdGatedRun, ['g-third']))
+  const threeGated = selectVisibleRuns([running1, running2, oldEndedGated, thirdGated, recentEndedGated], now)
+  assert.deepEqual(threeGated.map(r => r.id), ['recent-gated', 'third-gated', 'old-gated'])
+
+  // 投影为行星时，已结束但有 pending gate 的 Run 状态必须为 gate（橙色 + 菱形框 + 波纹）
+  const star = {
+    id: 'star-1', icon: 'apple', name: 'Mac', fullName: 'Mac', x: 0, y: 0, online: true,
+    bootWave: 0, coreR: 16.5, hoverScale: 1, runPhase: 0,
+    agentOrbits: [{ provider: 'codex', label: 'Codex', colorHex: '#10b981', requests: 1, phase: 0, r: 48, targetR: 48, rVel: 0, sweep: 0, speed: 0.2, rank: 0 }],
+  }
+  const [gatedPlanet] = projectRunPlanets([star], [oldEndedGated])
+  assert.equal(gatedPlanet.status, 'gate')
+  assert.equal(gatedPlanet.gate?.state, 'open')
+  assert.equal(gatedPlanet.gates.length, 1)
+
+  // 2. 首屏补拉详情计划：已结束但在首屏可见的 Run 直接进 immediate；超 30 分钟未拉过详情的进 background 以发现待审批 gate
+  const rawRecentEnded = makeRun('recent-ended', 'succeeded', now - 5 * 60 * 1000)
+  const rawOldEnded = makeRun('old-ended', 'succeeded', now - 2 * 60 * 60 * 1000)
+  const rawRunning = makeRun('active-run', 'running', now - 10_000)
+  const listed = [rawRunning, rawRecentEnded, rawOldEnded]
+  const details = new Map()
+  const projectAll = () => listed.map(run => projectOrchRun(run, details.get(run.id)))
+
+  const firstProjected = projectAll()
+  const firstVisible = selectVisibleRuns(firstProjected, now)
+  assert.deepEqual(firstVisible.map(r => r.id), ['active-run', 'recent-ended'])
+  const firstPlan = planRunDetailRefresh(listed, firstProjected, firstVisible, details)
+  assert.deepEqual(firstPlan.immediate, ['active-run', 'recent-ended'])
+  assert.deepEqual(firstPlan.background, ['old-ended'])
+
+  // 详情回来后：old-ended 发现有 pending gate，recent-ended 无 gate
+  details.set(rawRunning.id, makeDetail(rawRunning, []))
+  details.set(rawRecentEnded.id, makeDetail(rawRecentEnded, []))
+  details.set(rawOldEnded.id, makeDetail(rawOldEnded, ['gate-old']))
+
+  const secondProjected = projectAll()
+  const secondVisible = selectVisibleRuns(secondProjected, now)
+  assert.deepEqual(secondVisible.map(r => r.id), ['old-ended', 'active-run', 'recent-ended'])
+
+  // 下一轮轮询：已缓存且无 pending gate 的已结束 Run 不再重复拉；有 pending gate 与 running 的继续刷新
+  const secondPlan = planRunDetailRefresh(listed, secondProjected, secondVisible, details)
+  assert.deepEqual(secondPlan.immediate, ['active-run', 'old-ended'])
+  assert.deepEqual(secondPlan.background, [])
+
+  // 显式 priorityId（例如刚点审批）即便已缓存也会立即刷新
+  const priorityPlan = planRunDetailRefresh(listed, secondProjected, secondVisible, details, { priorityId: 'recent-ended' })
+  assert.deepEqual(priorityPlan.immediate, ['active-run', 'recent-ended', 'old-ended'])
+})
+
+test('空间视图休眠素球留在各自 provider 轨道占位：有活跃不画休眠，无活跃每轨仅 1 颗最近素球', () => {
+  const now = Date.parse('2026-12-02T12:00:00Z')
+  const makeEntry = (id, nodeId, provider, activityAt) => ({
+    id,
+    activityAt,
+    session: { nodeId, provider, sessionId: id, title: id },
+  })
+
+  // 1. 同一轨道有活跃会话时，其余休眠会话一律不画（计入 archivedCount）；
+  //    无活跃会话的轨道，只取最近 1 条休眠会话作素球占位；
+  //    alias（openclaw -> hermes，dsh -> claude）与对应主 provider 共用同一轨道；
+  //    多节点之间按 (nodeId, provider) 隔离，不再受全局 8 颗上限限制。
+  const sessions = [
+    // node-1: hermes 有 2 条活跃 + 2 条休眠（含 openclaw 别名）→ 休眠全不画
+    makeEntry('n1-hermes-active-1', 'node-1', 'hermes', now - 10 * 60_000),
+    makeEntry('n1-openclaw-active-2', 'node-1', 'openclaw', now - 20 * 60_000),
+    makeEntry('n1-hermes-dormant-1', 'node-1', 'hermes', now - SESSION_WINDOW - 10_000),
+    makeEntry('n1-openclaw-dormant-2', 'node-1', 'openclaw', now - SESSION_WINDOW - 20_000),
+    // node-1: codex 有 1 条活跃 + 1 条休眠 → 休眠不画
+    makeEntry('n1-codex-active-1', 'node-1', 'codex', now - 30 * 60_000),
+    makeEntry('n1-codex-dormant-1', 'node-1', 'codex', now - SESSION_WINDOW - 30_000),
+    // node-1: opencode 无活跃 + 3 条休眠 → 仅最近 1 条作素球
+    makeEntry('n1-opencode-dormant-old', 'node-1', 'opencode', now - SESSION_WINDOW - 300_000),
+    makeEntry('n1-opencode-dormant-newest', 'node-1', 'opencode', now - SESSION_WINDOW - 60_000),
+    makeEntry('n1-opencode-dormant-mid', 'node-1', 'opencode', now - SESSION_WINDOW - 120_000),
+    // node-1: dsh/claude 无活跃 + 2 条休眠 → 仅最近 1 条作素球
+    makeEntry('n1-dsh-dormant-old', 'node-1', 'dsh', now - SESSION_WINDOW - 500_000),
+    makeEntry('n1-dsh-dormant-newest', 'node-1', 'dsh', now - SESSION_WINDOW - 90_000),
+    // node-2: 4 条轨道全部休眠（不受 node-1 活跃影响）→ 4 条轨道各 1 颗素球
+    makeEntry('n2-hermes-dormant', 'node-2', 'hermes', now - SESSION_WINDOW - 10_000),
+    makeEntry('n2-codex-dormant', 'node-2', 'codex', now - SESSION_WINDOW - 20_000),
+    makeEntry('n2-opencode-dormant', 'node-2', 'opencode', now - SESSION_WINDOW - 30_000),
+    makeEntry('n2-dsh-dormant', 'node-2', 'dsh', now - SESSION_WINDOW - 40_000),
+    // node-3: 再补 4 条休眠轨道，验证不再被旧的“最多 8 颗”全局上限截断（共 2 + 4 + 4 = 10 颗）
+    makeEntry('n3-hermes-dormant', 'node-3', 'hermes', now - SESSION_WINDOW - 50_000),
+    makeEntry('n3-codex-dormant', 'node-3', 'codex', now - SESSION_WINDOW - 60_000),
+    makeEntry('n3-opencode-dormant', 'node-3', 'opencode', now - SESSION_WINDOW - 70_000),
+    makeEntry('n3-dsh-dormant', 'node-3', 'dsh', now - SESSION_WINDOW - 80_000),
+  ]
+
+  const tiers = selectVisibleSessions(sessions, now)
+  assert.deepEqual(
+    tiers.full.map(s => s.id),
+    ['n1-hermes-active-1', 'n1-openclaw-active-2', 'n1-codex-active-1'],
+  )
+  assert.deepEqual(
+    new Set(tiers.plain.map(s => s.id)),
+    new Set([
+      'n1-opencode-dormant-newest',
+      'n1-dsh-dormant-newest',
+      'n2-hermes-dormant',
+      'n2-codex-dormant',
+      'n2-opencode-dormant',
+      'n2-dsh-dormant',
+      'n3-hermes-dormant',
+      'n3-codex-dormant',
+      'n3-opencode-dormant',
+      'n3-dsh-dormant',
+    ]),
+  )
+  assert.equal(tiers.plain.length, 10)
+  assert.equal(tiers.archivedCount, sessions.length - tiers.full.length - tiers.plain.length)
+
+  // 验证 3~4 秒转 1° 的极慢角速度与素球半径
+  const degPerSec = PLAIN_ORBIT_SPEED * (180 / Math.PI)
+  assert.ok(degPerSec >= 1 / 4 && degPerSec <= 1 / 3)
+  assert.ok(Math.abs(PLAIN_PLANET_RADIUS - 5.5 * 0.8 * 0.9) < 1e-9)
+
+  // 2. buildLiveFleetUniverse：素球留在各自的 provider 轨道上，有活跃的轨道不画素球
+  const node = {
+    id: 'node-1',
+    name: 'Mac-Mini',
+    platform: 'darwin',
+    status: 'online',
+    adapters: [{ provider: 'hermes' }, { provider: 'codex' }, { provider: 'opencode' }, { provider: 'dsh' }],
+  }
+  const fullSessionsByKey = {
+    'node-1::hermes::s-full-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 's-full-1', title: 'Hermes Full' },
+    'node-1::codex::s-full-2': { nodeId: 'node-1', provider: 'codex', sessionId: 's-full-2', title: 'Codex Full' },
+  }
+  const plainSessionsByKey = {
+    // 这两条所在轨道已有活跃会话，应被忽略不画
+    'node-1::hermes::p-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'p-1', title: 'Plain Hermes' },
+    'node-1::codex::p-2': { nodeId: 'node-1', provider: 'codex', sessionId: 'p-2', title: 'Plain Codex' },
+    // 这两条所在轨道无活跃会话，每条轨道各放 1 颗素球；同轨多条休眠只取 1 颗
+    'node-1::opencode::p-3': { nodeId: 'node-1', provider: 'opencode', sessionId: 'p-3', title: 'Plain OpenCode 1' },
+    'node-1::opencode::p-3b': { nodeId: 'node-1', provider: 'opencode', sessionId: 'p-3b', title: 'Plain OpenCode 2' },
+    'node-1::dsh::p-4': { nodeId: 'node-1', provider: 'dsh', sessionId: 'p-4', title: 'Plain Claude' },
+  }
+
+  const { stars, planets } = buildLiveFleetUniverse(
+    [node],
+    fullSessionsByKey,
+    {},
+    {},
+    [],
+    [],
+    plainSessionsByKey,
+  )
+  const [star] = stars
+  assert.equal(star.agentOrbits.length, 4)
+  assert.deepEqual(star.agentOrbits.map(o => o.targetR).sort((a, b) => a - b), [...ORBIT_SLOTS])
+
+  const fullPlanets = planets.filter(p => p.sessionTier === 'full')
+  const plainPlanets = planets.filter(p => p.sessionTier === 'plain')
+  assert.equal(fullPlanets.length, 2)
+  assert.equal(plainPlanets.length, 2)
+  assert.deepEqual(new Set(plainPlanets.map(p => p.provider)), new Set(['opencode', 'claude']))
+
+  // 4 条轨道上每条都至少有 1 颗星体（无空轨），且每颗素球严格落在自己 provider 轨道半径上
+  for (const orbit of star.agentOrbits) {
+    const orbitPlanets = planets.filter(p => p.kind !== 'run' && p.starId === star.id && p.provider === orbit.provider)
+    assert.ok(orbitPlanets.length >= 1, `轨道 ${orbit.provider} 不应为空`)
+    for (const p of orbitPlanets) {
+      const pos = getPlanetPosition(stars, p)
+      const dist = Math.hypot(pos.x - star.x, pos.y - star.y)
+      assert.ok(Math.abs(dist - orbit.r) < 1e-6, `行星 ${p.id} 应落在自身轨道半径 ${orbit.r} 上，实际 ${dist}`)
+    }
+  }
+  for (const p of plainPlanets) {
+    assert.equal(p.radius, PLAIN_PLANET_RADIUS)
+  }
+
+  // Run 轨道仍在最外层 Agent 轨道之外（156 + 48 = 204）
+  assert.equal(getRunOrbitRadius(star), ORBIT_SLOTS[3] + 48)
+
+  // 3. 全部 4 条轨道均无活跃会话时，4 条轨道各自用 1 颗素球撑着
+  const allDormant = buildLiveFleetUniverse(
+    [node],
+    {},
+    {},
+    {},
+    [],
+    [],
+    {
+      'node-1::hermes::d-1': { nodeId: 'node-1', provider: 'hermes', sessionId: 'd-1', title: 'Dormant Hermes' },
+      'node-1::codex::d-2': { nodeId: 'node-1', provider: 'codex', sessionId: 'd-2', title: 'Dormant Codex' },
+      'node-1::opencode::d-3': { nodeId: 'node-1', provider: 'opencode', sessionId: 'd-3', title: 'Dormant OpenCode' },
+      'node-1::dsh::d-4': { nodeId: 'node-1', provider: 'dsh', sessionId: 'd-4', title: 'Dormant Claude' },
+    },
+  )
+  const [dormantStar] = allDormant.stars
+  assert.equal(dormantStar.agentOrbits.length, 4)
+  assert.equal(allDormant.planets.length, 4)
+  assert.ok(allDormant.planets.every(p => p.sessionTier === 'plain'))
+  for (const p of allDormant.planets) {
+    const orbit = dormantStar.agentOrbits.find(o => o.provider === p.provider)
+    assert.ok(orbit)
+    const pos = getPlanetPosition(allDormant.stars, p)
+    const dist = Math.hypot(pos.x - dormantStar.x, pos.y - dormantStar.y)
+    assert.ok(Math.abs(dist - orbit.r) < 1e-6)
+  }
+})
+
 

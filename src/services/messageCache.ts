@@ -4,7 +4,7 @@ import type { SyncMode } from './sessionSync'
 import type { ChatMessage, ToolCallBadge } from '../types/fleet'
 
 type CachedToolCall = Pick<ToolCallBadge, 'id' | 'name' | 'title' | 'toolKind' | 'status' | 'durationMs'>
-type CacheableMessage = Pick<ChatMessage, 'id' | 'role' | 'text' | 'thought' | 'toolCalls' | 'durationMs' | 'createdAt' | 'streaming'>
+type CacheableMessage = Pick<ChatMessage, 'id' | 'role' | 'text' | 'thought' | 'toolCalls' | 'durationMs' | 'createdAt' | 'inferredCreatedAt' | 'streaming'>
 
 export interface CachedMessage extends Omit<CacheableMessage, 'createdAt' | 'streaming' | 'toolCalls'> {
   at: number
@@ -61,6 +61,7 @@ function cacheMessage(message: CacheableMessage): CachedMessage {
     thought: message.streaming ? undefined : optionalText(message.thought),
     toolCalls: message.streaming ? undefined : message.toolCalls?.map(cacheTool),
     durationMs: Number.isFinite(message.durationMs) ? message.durationMs : undefined,
+    ...(message.inferredCreatedAt === true ? { inferredCreatedAt: true } : {}),
     at: Number.isFinite(message.createdAt) ? message.createdAt : 0, streaming: false,
   }
 }
