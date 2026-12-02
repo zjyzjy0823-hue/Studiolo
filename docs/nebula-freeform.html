@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>历史星云 · History Nebula</title>
+  <style>
+    :root {
+      --bg: #080b11;
+      --text-primary: #e6edf7;
+      --text-secondary: #8a99b2;
+      --text-muted: #55637a;
+      --hairline: rgba(148, 174, 212, 0.12);
+      --accent-soft: rgba(132, 184, 216, 0.22);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      font-size: 100%;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow-x: hidden;
+    }
+
+    .showcase {
+      width: 100%;
+      max-width: 87.5rem;
+      min-height: 32.5rem;
+      padding: 1rem 2.75rem 1.125rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1.5rem;
+      padding-bottom: 0.625rem;
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 0.875rem;
+    }
+
+    .title {
+      font-size: 1.0625rem;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      color: var(--text-primary);
+    }
+
+    .title-en {
+      font-size: 0.75rem;
+      font-weight: 400;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .subtitle {
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+      letter-spacing: 0.02em;
+    }
+
+    .stage {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.45fr 1fr 0.75fr;
+      align-items: center;
+      justify-items: center;
+      gap: 2rem;
+      padding: 0.25rem 0;
+    }
+
+    .specimen {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+    }
+
+    .nebula-slot {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 22.5rem; /* 360px unified vertical centerline across all 3 scales */
+    }
+
+    .nebula-trigger {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1), filter 0.55s ease;
+    }
+
+    .nebula-trigger:hover {
+      transform: scale(1.028);
+      filter: brightness(1.08);
+    }
+
+    .nebula-trigger::after {
+      content: "";
+      position: absolute;
+      inset: 6%;
+      border-radius: 50%;
+      border: 1px solid transparent;
+      transition: border-color 0.45s ease, transform 0.55s ease;
+      pointer-events: none;
+    }
+
+    .nebula-trigger:hover::after {
+      border-color: var(--accent-soft);
+      transform: scale(1.02);
+    }
+
+    .nebula-canvas {
+      display: block;
+      pointer-events: none;
+    }
+
+    .nebula-count {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-variant-numeric: tabular-nums;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      color: #f0f4fb;
+      pointer-events: none;
+      text-shadow:
+        0 0.0625rem 0.5rem rgba(4, 6, 12, 0.96),
+        0 0 1.25rem rgba(6, 9, 16, 0.92),
+        0 0 0.1875rem rgba(224, 194, 162, 0.25);
+    }
+
+    .specimen--lg .nebula-count {
+      font-size: 2.625rem;
+      font-weight: 400;
+      letter-spacing: -0.03em;
+    }
+
+    .specimen--md .nebula-count {
+      font-size: 1.4375rem;
+      font-weight: 500;
+    }
+
+    .specimen--sm .nebula-count {
+      font-size: 0.9375rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      text-shadow:
+        0 0.0625rem 0.375rem rgba(3, 5, 10, 1),
+        0 0 0.875rem rgba(5, 8, 14, 0.98);
+    }
+
+    .meta {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.2rem;
+    }
+
+    .meta-size {
+      font-size: 0.8125rem;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+      letter-spacing: 0.04em;
+    }
+
+    .meta-role {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      letter-spacing: 0.03em;
+    }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--hairline);
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 1.25rem;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4375rem;
+    }
+
+    .swatch {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .swatch--cool {
+      background: radial-gradient(circle, #8fc0da 0%, #315c7f 100%);
+    }
+
+    .swatch--warm {
+      background: radial-gradient(circle, #ecc69d 0%, #9b5944 100%);
+    }
+
+    .swatch--dust {
+      background: #101420;
+      border: 1px solid rgba(154, 180, 212, 0.32);
+    }
+  </style>
+</head>
+<body>
+  <main class="showcase">
+    <header class="header">
+      <div class="title-group">
+        <h1 class="title">历史星云</h1>
+        <span class="title-en">Archive Remnant Nebula</span>
+      </div>
+      <p class="subtitle">外圈归档星体 · 域扭曲流体云层 · 暗尘埃遮挡与光解亮缘 · 同期三尺度渲染</p>
+    </header>
+
+    <section class="stage" aria-label="同一历史星云三尺度对比">
+      <article class="specimen specimen--lg">
+        <div class="nebula-slot">
+          <div class="nebula-trigger" title="历史归档星云（20 条已结束 Run）">
+            <canvas class="nebula-canvas" data-size="360"></canvas>
+            <span class="nebula-count">20</span>
+          </div>
+        </div>
+        <div class="meta">
+          <span class="meta-size">360 × 360</span>
+          <span class="meta-role">细节检视</span>
+        </div>
+      </article>
+
+      <article class="specimen specimen--md">
+        <div class="nebula-slot">
+          <div class="nebula-trigger" title="历史归档星云（20 条已结束 Run）">
+            <canvas class="nebula-canvas" data-size="160"></canvas>
+            <span class="nebula-count">20</span>
+          </div>
+        </div>
+        <div class="meta">
+          <span class="meta-size">160 × 160</span>
+          <span class="meta-role">实际使用尺寸</span>
+        </div>
+      </article>
+
+      <article class="specimen specimen--sm">
+        <div class="nebula-slot">
+          <div class="nebula-trigger" title="历史归档星云（20 条已结束 Run）">
+            <canvas class="nebula-canvas" data-size="80"></canvas>
+            <span class="nebula-count">20</span>
+          </div>
+        </div>
+        <div class="meta">
+          <span class="meta-size">80 × 80</span>
+          <span class="meta-role">缩略 / 远景</span>
+        </div>
+      </article>
+    </section>
+
+    <footer class="footer">
+      <div class="legend">
+        <span class="legend-item"><i class="swatch swatch--cool"></i>星际电离青蓝气壳</span>
+        <span class="legend-item"><i class="swatch swatch--warm"></i>古铜暖尘内缘与余烬</span>
+        <span class="legend-item"><i class="swatch swatch--dust"></i>博克暗尘埃吸收带</span>
+      </div>
+      <span>Canvas 2D 纯程序化合成 · 多层视差缓动</span>
+    </footer>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* --------------------------------------------------------------------
+       * 1. Deterministic PRNG & Fast 2D Simplex Noise
+       * -------------------------------------------------------------------- */
+      function mulberry32(seed) {
+        let a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6d2b79f5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function createSimplex2D(seed) {
+        const rand = mulberry32(seed);
+        const p = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) p[i] = i;
+        for (let i = 255; i > 0; i--) {
+          const j = (rand() * (i + 1)) | 0;
+          const tmp = p[i];
+          p[i] = p[j];
+          p[j] = tmp;
+        }
+        const perm = new Uint8Array(512);
+        const permMod12 = new Uint8Array(512);
+        for (let i = 0; i < 512; i++) {
+          perm[i] = p[i & 255];
+          permMod12[i] = perm[i] % 12;
+        }
+
+        const grad3 = [
+          [1, 1], [-1, 1], [1, -1], [-1, -1],
+          [1, 0], [-1, 0], [1, 0], [-1, 0],
+          [0, 1], [0, -1], [0, 1], [0, -1]
+        ];
+        const F2 = 0.5 * (Math.sqrt(3) - 1);
+        const G2 = (3 - Math.sqrt(3)) / 6;
+
+        return function noise2D(xin, yin) {
+          let n0 = 0, n1 = 0, n2 = 0;
+          const s = (xin + yin) * F2;
+          const i = Math.floor(xin + s);
+          const j = Math.floor(yin + s);
+          const t = (i + j) * G2;
+          const x0 = xin - (i - t);
+          const y0 = yin - (j - t);
+
+          const i1 = x0 > y0 ? 1 : 0;
+          const j1 = x0 > y0 ? 0 : 1;
+
+          const x1 = x0 - i1 + G2;
+          const y1 = y0 - j1 + G2;
+          const x2 = x0 - 1 + 2 * G2;
+          const y2 = y0 - 1 + 2 * G2;
+
+          const ii = i & 255;
+          const jj = j & 255;
+
+          let t0 = 0.5 - x0 * x0 - y0 * y0;
+          if (t0 >= 0) {
+            const gi0 = permMod12[ii + perm[jj]];
+            t0 *= t0;
+            n0 = t0 * t0 * (grad3[gi0][0] * x0 + grad3[gi0][1] * y0);
+          }
+
+          let t1 = 0.5 - x1 * x1 - y1 * y1;
+          if (t1 >= 0) {
+            const gi1 = permMod12[ii + i1 + perm[jj + j1]];
+            t1 *= t1;
+            n1 = t1 * t1 * (grad3[gi1][0] * x1 + grad3[gi1][1] * y1);
+          }
+
+          let t2 = 0.5 - x2 * x2 - y2 * y2;
+          if (t2 >= 0) {
+            const gi2 = permMod12[ii + 1 + perm[jj + 1]];
+            t2 *= t2;
+            n2 = t2 * t2 * (grad3[gi2][0] * x2 + grad3[gi2][1] * y2);
+          }
+
+          return 70 * (n0 + n1 + n2);
+        };
+      }
+
+      const noise = createSimplex2D(20261142);
+
+      function clamp(v, lo, hi) {
+        return v < lo ? lo : v > hi ? hi : v;
+      }
+
+      function smoothstep(edge0, edge1, x) {
+        const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+        return t * t * (3 - 2 * t);
+      }
+
+      function fbm(x, y, octaves) {
+        let sum = 0;
+        let amp = 0.52;
+        let freq = 1;
+        let norm = 0;
+        for (let i = 0; i < octaves; i++) {
+          sum += amp * noise(x * freq, y * freq);
+          norm += amp;
+          // Slight domain rotation per octave removes any directional bias
+          const nx = x * 0.8 - y * 0.6;
+          const ny = x * 0.6 + y * 0.8;
+          x = nx;
+          y = ny;
+          freq *= 2.04;
+          amp *= 0.5;
+        }
+        return sum / norm; // roughly [-1, 1]
+      }
+
+      /* --------------------------------------------------------------------
+       * 2. Pre-bake High-Resolution Volumetric Nebula Layers (Canvas 2D)
+       *    Broad silky domain-warped cosmic gas lobes + soft sweeping dust
+       *    absorption veil + backlit warm dust glow + wispy outer tendrils.
+       * -------------------------------------------------------------------- */
+      const TEX_SIZE = 400;
+
+      function createOffscreen(size) {
+        const c = document.createElement("canvas");
+        c.width = size;
+        c.height = size;
+        return c;
+      }
+
+      function makeMip(src, size) {
+        const c = createOffscreen(size);
+        const ctx = c.getContext("2d");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(src, 0, 0, size, size);
+        return c;
+      }
+
+      function softRidge(x, y, octaves) {
+        let sum = 0;
+        let amp = 0.56;
+        let freq = 1;
+        let norm = 0;
+        for (let i = 0; i < octaves; i++) {
+          const n = 1 - Math.abs(noise(x * freq, y * freq));
+          sum += Math.pow(n, 1.55) * amp;
+          norm += amp;
+          const nx = x * 0.8 - y * 0.6;
+          const ny = x * 0.6 + y * 0.8;
+          x = nx;
+          y = ny;
+          freq *= 2.02;
+          amp *= 0.46;
+        }
+        return sum / norm;
+      }
+
+      function bakeNebulaLayers() {
+        const haloC = createOffscreen(TEX_SIZE);
+        const coolC = createOffscreen(TEX_SIZE);
+        const warmC = createOffscreen(TEX_SIZE);
+        const dustC = createOffscreen(TEX_SIZE);
+        const filC = createOffscreen(TEX_SIZE);
+
+        const haloCtx = haloC.getContext("2d");
+        const coolCtx = coolC.getContext("2d");
+        const warmCtx = warmC.getContext("2d");
+        const dustCtx = dustC.getContext("2d");
+        const filCtx = filC.getContext("2d");
+
+        const haloImg = haloCtx.createImageData(TEX_SIZE, TEX_SIZE);
+        const coolImg = coolCtx.createImageData(TEX_SIZE, TEX_SIZE);
+        const warmImg = warmCtx.createImageData(TEX_SIZE, TEX_SIZE);
+        const dustImg = dustCtx.createImageData(TEX_SIZE, TEX_SIZE);
+        const filImg = filCtx.createImageData(TEX_SIZE, TEX_SIZE);
+
+        const hd = haloImg.data;
+        const cd = coolImg.data;
+        const wd = warmImg.data;
+        const dd = dustImg.data;
+        const fd = filImg.data;
+
+        const tilt = -0.50; // ~ -28.6 deg natural astronomical inclination
+        const cosT = Math.cos(tilt);
+        const sinT = Math.sin(tilt);
+        const invHalf = 2 / (TEX_SIZE - 1);
+
+        for (let py = 0; py < TEX_SIZE; py++) {
+          const v = py * invHalf - 1;
+          for (let px = 0; px < TEX_SIZE; px++) {
+            const u = px * invHalf - 1;
+            const r = Math.hypot(u, v);
+            if (r >= 0.99) continue;
+
+            const idx = (py * TEX_SIZE + px) * 4;
+
+            // Rotated nebula-local coordinates
+            const x = u * cosT - v * sinT;
+            const y = u * sinT + v * cosT;
+
+            // Hard safety fade before square canvas boundary
+            const outerClip = smoothstep(0.98, 0.70, r);
+
+            // Low-frequency organic flow warp (produces broad, silky cosmic curtains)
+            const qx = fbm(x * 1.15 + 2.3, y * 1.15 + 6.7, 3);
+            const qy = fbm(x * 1.15 + 7.9, y * 1.15 - 1.4, 3);
+
+            // Subtle fluid shear along the nebula's diagonal axis
+            const wx = fbm(x * 1.48 + 0.95 * qx - 3.1, y * 1.48 + 0.95 * qy + 2.8, 3);
+            const wy = fbm(x * 1.48 + 0.95 * qx + 4.4, y * 1.48 + 0.95 * qy - 5.2, 3);
+
+            const sx = x + 0.28 * wx;
+            const sy = y + 0.28 * wy;
+
+            // Organic asymmetric silhouette formed by overlapping cosmic lobes
+            // Extended diagonal sweeping wings + tucked flanks (zero circular orb feel)
+            const ex = x * 0.80 + qx * 0.16;
+            const ey = y * 1.12 + qy * 0.16;
+            const ang = Math.atan2(ey, ex);
+            const lobeMod =
+              1.0 +
+              0.17 * Math.cos(ang + 0.30) +
+              0.13 * Math.sin(2 * ang - 0.85) +
+              0.07 * Math.cos(3 * ang + 1.45);
+
+            const rw = Math.hypot(ex, ey) / lobeMod;
+            const macroEnv = smoothstep(0.95, 0.12, rw) * outerClip;
+            if (macroEnv < 0.001) continue;
+
+            // Multi-scale silky + powdery interstellar cloud densities
+            const billowLarge = 0.5 + 0.5 * fbm(sx * 1.42 + 0.6, sy * 1.42 - 0.8, 4);
+            const billowMid = 0.5 + 0.5 * fbm(sx * 2.55 - 4.1, sy * 2.55 + 3.2, 4);
+            // Powdery fine cosmic dust grain breaks up any glossy/liquid sheen
+            const dustGrain = 0.5 + 0.5 * fbm(sx * 6.4 + 1.9, sy * 6.4 - 2.3, 3);
+            const silkVeil = softRidge(sx * 1.62 + 0.32 * wx, sy * 1.62 + 0.32 * wy, 3);
+
+            /* ---- Layer A: Deep Twilight Indigo & Dusty Violet Outer Mass ----
+             * Continuous, lush deep cosmic cloud giving unmistakable weight & presence.
+             */
+            const coreHeart = Math.exp(-rw * rw * 2.1);
+            const haloCloud = clamp(billowLarge * 0.68 + billowMid * 0.32 + dustGrain * 0.10, 0, 1);
+            const haloDensity =
+              Math.pow(haloCloud, 1.10) *
+              (0.46 * macroEnv + 0.66 * coreHeart * outerClip);
+
+            // Subtle twilight plum-violet on lower-left wing, deep midnight sapphire upper-right
+            const violetGrad = clamp(0.5 + 0.5 * (-x * 0.58 + y * 0.62 + 0.45 * qx), 0, 1);
+            const hR = 18 + violetGrad * 42 + haloDensity * 16;
+            const hG = 32 + (1 - violetGrad) * 30 + haloDensity * 20;
+            const hB = 72 + (1 - violetGrad) * 36 + violetGrad * 18 + haloDensity * 28;
+            const hA = clamp(haloDensity * 0.94, 0, 1);
+
+            hd[idx] = clamp(hR, 0, 255);
+            hd[idx + 1] = clamp(hG, 0, 255);
+            hd[idx + 2] = clamp(hB, 0, 255);
+            hd[idx + 3] = Math.round(hA * 255);
+
+            /* ---- Layer B: Sculpted Luminous Astral-Cerulean Gas Drapery ----
+             * Asymmetric billowing crests sweeping across upper-right and lower-left wings;
+             * calibrated luminance stays serene and quiet, never competing with active green runs.
+             */
+            const lobeUpper = Math.exp(-((sx - 0.16) * (sx - 0.16) * 2.8 + (sy + 0.24) * (sy + 0.24) * 3.5));
+            const lobeLeft = Math.exp(-((sx + 0.30) * (sx + 0.30) * 3.4 + (sy - 0.04) * (sy - 0.04) * 3.2));
+            const lobeLower = Math.exp(-((sx - 0.18) * (sx - 0.18) * 4.0 + (sy - 0.29) * (sy - 0.29) * 4.4));
+
+            // Soft natural calm near the heart so it never blows out behind "20"
+            const centerCalm = 0.50 + 0.50 * smoothstep(0.04, 0.34, rw);
+            const coolStructure = (0.30 + 0.76 * lobeUpper + 0.56 * lobeLeft + 0.44 * lobeLower) * macroEnv * centerCalm;
+
+            const coolBillow = Math.pow(clamp(billowLarge * 0.58 + billowMid * 0.38 + dustGrain * 0.12 - 0.08, 0, 1), 1.24);
+            const coolCurtain = Math.pow(clamp(silkVeil * 1.04 - 0.24, 0, 1), 1.95);
+
+            const coolVal = clamp((coolBillow * 0.78 + coolCurtain * 0.54) * coolStructure, 0, 1);
+            const crestHighlight = clamp(coolCurtain * coolStructure * 0.92, 0, 1);
+
+            // Deep sapphire -> muted astral cerulean -> restrained frost-blue mist on crests
+            const cR = 28 + coolVal * 56 + crestHighlight * 76;
+            const cG = 68 + coolVal * 88 + crestHighlight * 68;
+            const cB = 116 + coolVal * 86 + crestHighlight * 46;
+            const cA = clamp(coolVal * 0.88, 0, 1);
+
+            cd[idx] = clamp(cR, 0, 255);
+            cd[idx + 1] = clamp(cG, 0, 255);
+            cd[idx + 2] = clamp(cB, 0, 255);
+            cd[idx + 3] = Math.round(cA * 255);
+
+            /* ---- Layer D: Broad Sweeping Dark Dust Absorption Rift ----
+             * An organic S-curved cosmic dust lane gliding gracefully right through the
+             * nebula's heart (natural dark contrast cradle for "20" with zero donut artifact!).
+             */
+            const dustCurve = (y + 0.02) + 0.26 * Math.sin(x * 2.45 + 0.25) + 0.21 * qy - 0.13 * wx;
+            const mainRift = smoothstep(0.30, 0.01, Math.abs(dustCurve)) * smoothstep(0.78, 0.10, Math.abs(x + 0.04));
+            const upperPocket = Math.exp(-((x + 0.22 + 0.12 * qx) ** 2 * 6.5 + (y + 0.25 + 0.12 * qy) ** 2 * 7.5));
+
+            const dustTex = clamp(0.46 + 0.54 * fbm(sx * 2.2 + 5.3, sy * 2.2 - 3.7, 4), 0, 1);
+            const dustCloud =
+              smoothstep(0.24, 0.76, (mainRift * 0.96 + upperPocket * 0.64) * (0.50 + 0.82 * dustTex)) *
+              smoothstep(0.86, 0.22, rw) *
+              outerClip;
+
+            // Deep cosmic obsidian with whisper of dark plum-umber shadow
+            dd[idx] = 7;
+            dd[idx + 1] = 9;
+            dd[idx + 2] = 16;
+            dd[idx + 3] = Math.round(clamp(dustCloud * 0.82, 0, 1) * 255);
+
+            /* ---- Layer C: Warm Antique Amber / Dusty Rose-Gold Ember Clouds ----
+             * Soft volumetric warm clouds framing the flanks of the dark dust rift
+             * (gently parted around the center so the warm glow cradles "20" rather than washing it out).
+             */
+            const warmLobe1 = Math.exp(-((sx + 0.22) * (sx + 0.22) * 3.8 + (sy - 0.18) * (sy - 0.18) * 4.2));
+            const warmLobe2 = Math.exp(-((sx - 0.22) * (sx - 0.22) * 4.6 + (sy + 0.15) * (sy + 0.15) * 5.2));
+
+            // Soft backlit golden-copper glow hugging both edges of the sweeping dark dust rift
+            const backlitUpper = Math.exp(-Math.pow((dustCurve + 0.15) / 0.10, 2));
+            const backlitLower = Math.exp(-Math.pow((dustCurve - 0.16) / 0.11, 2)) * 0.72;
+            const backlitBand =
+              (backlitUpper + backlitLower) *
+              smoothstep(0.72, 0.14, rw) *
+              clamp(0.42 + 0.64 * billowMid + 0.12 * dustGrain, 0, 1);
+
+            const warmSilk = Math.pow(clamp(silkVeil * 1.02 - 0.28, 0, 1), 1.75);
+            const warmCenterSoft = 0.42 + 0.58 * smoothstep(0.06, 0.30, rw);
+            const warmVolume =
+              ((warmLobe1 * 0.84 + warmLobe2 * 0.58) * (0.40 + 0.66 * billowLarge) +
+                backlitBand * (0.50 + 0.56 * warmSilk)) *
+              macroEnv *
+              warmCenterSoft;
+
+            const warmVal = clamp(warmVolume * 0.84, 0, 1);
+            const warmPeak = clamp(backlitBand * warmSilk * 0.96, 0, 1);
+
+            // Dusty rose-mauve -> antique copper-amber -> muted pale champagne mist
+            const wR = 144 + warmVal * 68 + warmPeak * 30;
+            const wG = 76 + warmVal * 58 + warmPeak * 54;
+            const wB = 72 + warmVal * 28 + warmPeak * 48;
+            const wA = clamp(warmVal * 0.82, 0, 1);
+
+            wd[idx] = clamp(wR, 0, 255);
+            wd[idx + 1] = clamp(wG, 0, 255);
+            wd[idx + 2] = clamp(wB, 0, 255);
+            wd[idx + 3] = Math.round(wA * 255);
+
+            /* ---- Layer E: Delicate Sweeping Gossamer Wisps & Outer Stardust Trails ---- */
+            const wispA = softRidge(sx * 2.35 + 1.8, sy * 2.35 - 4.2, 3);
+            const wispB = 0.5 + 0.5 * fbm(sx * 3.2 - 3.6, sy * 3.2 + 2.9, 3);
+            const wispLine = Math.pow(clamp(wispA * (0.54 + 0.62 * wispB) - 0.30, 0, 1), 2.2);
+            const wispEnv = smoothstep(0.94, 0.24, rw) * smoothstep(0.10, 0.32, rw) * outerClip;
+            const wispVal = clamp(wispLine * wispEnv * 1.38, 0, 1);
+
+            const wispTint = clamp(0.5 + 0.5 * (-x * 0.55 + y * 0.55 + 0.35 * qy), 0, 1);
+            fd[idx] = clamp(132 + wispTint * 88, 0, 255);
+            fd[idx + 1] = clamp(178 + wispTint * 18, 0, 255);
+            fd[idx + 2] = clamp(218 - wispTint * 40, 0, 255);
+            fd[idx + 3] = Math.round(clamp(wispVal * 0.66, 0, 1) * 255);
+          }
+        }
+
+        haloCtx.putImageData(haloImg, 0, 0);
+        coolCtx.putImageData(coolImg, 0, 0);
+        warmCtx.putImageData(warmImg, 0, 0);
+        dustCtx.putImageData(dustImg, 0, 0);
+        filCtx.putImageData(filImg, 0, 0);
+
+        // Generate 200x200 mipmaps for silky anti-aliased downscaling on 80px & 160px
+        return {
+          full: { halo: haloC, cool: coolC, warm: warmC, dust: dustC, fil: filC },
+          mip: {
+            halo: makeMip(haloC, 200),
+            cool: makeMip(coolC, 200),
+            warm: makeMip(warmC, 200),
+            dust: makeMip(dustC, 200),
+            fil: makeMip(filC, 200)
+          }
+        };
+      }
+
+      /* --------------------------------------------------------------------
+       * 3. Embedded Fossil Archive Stars (20 Archived Runs + Micro Stardust)
+       * -------------------------------------------------------------------- */
+      function buildFossilStars() {
+        const rand = mulberry32(904289);
+        const stars = [];
+
+        const palette = [
+          [232, 242, 255], // crisp starlight white
+          [168, 210, 240], // pale ice cerulean
+          [242, 208, 172], // antique champagne amber
+          [228, 186, 202], // quiet dusty rose
+          [198, 222, 244]  // cool silver-blue
+        ];
+
+        // 20 primary "Archived Run" fossil embers nestled delicately across the cloud lobes
+        for (let i = 0; i < 20; i++) {
+          const baseAngle = i * 2.3999632 + (rand() - 0.5) * 0.45;
+          const dist = 0.22 + Math.pow(rand(), 0.76) * 0.52;
+          const lx = Math.cos(baseAngle) * dist * 1.08;
+          const ly = Math.sin(baseAngle) * dist * 0.90;
+          const tilt = -0.50;
+          const x = lx * Math.cos(tilt) - ly * Math.sin(tilt);
+          const y = lx * Math.sin(tilt) + ly * Math.cos(tilt);
+
+          const col = palette[(rand() * palette.length) | 0];
+          const isHero = i < 4;
+          stars.push({
+            x,
+            y,
+            r: isHero ? 0.92 + rand() * 0.35 : 0.55 + rand() * 0.42,
+            glow: isHero ? 4.8 + rand() * 2.6 : 2.3 + rand() * 1.9,
+            alpha: isHero ? 0.78 + rand() * 0.14 : 0.42 + rand() * 0.32,
+            color: col,
+            twinkleSpeed: 0.42 + rand() * 0.85,
+            twinklePhase: rand() * Math.PI * 2,
+            orbitSpeed: (0.011 + (1 - dist) * 0.014) * (rand() < 0.2 ? -0.55 : 1),
+            hasSpikes: isHero,
+            tier: isHero ? 2 : 1
+          });
+        }
+
+        // 42 whisper-faint background micro-stardust grains for deep-space richness
+        for (let i = 0; i < 42; i++) {
+          const ang = rand() * Math.PI * 2;
+          const dist = 0.16 + Math.sqrt(rand()) * 0.68;
+          const col = palette[(rand() * palette.length) | 0];
+          stars.push({
+            x: Math.cos(ang) * dist,
+            y: Math.sin(ang) * dist,
+            r: 0.36 + rand() * 0.34,
+            glow: 1.35 + rand() * 1.1,
+            alpha: 0.20 + rand() * 0.26,
+            color: col,
+            twinkleSpeed: 0.32 + rand() * 0.78,
+            twinklePhase: rand() * Math.PI * 2,
+            orbitSpeed: 0.007 + rand() * 0.011,
+            hasSpikes: false,
+            tier: 0
+          });
+        }
+
+        return stars;
+      }
+
+      /* --------------------------------------------------------------------
+       * 4. Multi-Scale Synchronized Renderer (360px / 160px / 80px + DPR)
+       * -------------------------------------------------------------------- */
+      const textures = bakeNebulaLayers();
+      const stars = buildFossilStars();
+
+      const canvasNodes = Array.from(document.querySelectorAll(".nebula-canvas"));
+      const instances = canvasNodes.map((canvas) => {
+        const size = Number(canvas.dataset.size);
+        const ctx = canvas.getContext("2d", { alpha: true });
+        return { canvas, ctx, size, dpr: 1 };
+      });
+
+      function syncDPR() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        for (const inst of instances) {
+          inst.dpr = dpr;
+          const pxSize = Math.round(inst.size * dpr);
+          if (inst.canvas.width !== pxSize || inst.canvas.height !== pxSize) {
+            inst.canvas.width = pxSize;
+            inst.canvas.height = pxSize;
+            inst.canvas.style.width = inst.size + "px";
+            inst.canvas.style.height = inst.size + "px";
+          }
+        }
+      }
+
+      syncDPR();
+      window.addEventListener("resize", syncDPR);
+
+      function drawRotatedLayer(ctx, img, cx, cy, drawSize, angle, dx, dy, alpha, composite) {
+        ctx.save();
+        ctx.globalCompositeOperation = composite;
+        ctx.globalAlpha = alpha;
+        ctx.translate(cx + dx, cy + dy);
+        ctx.rotate(angle);
+        ctx.drawImage(img, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
+        ctx.restore();
+      }
+
+      function renderInstance(inst, t) {
+        const { ctx, size, dpr } = inst;
+        const cx = size * 0.5;
+        const cy = size * 0.5;
+        const scaleRatio = size / 360;
+        const isSmall = size <= 96;
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, size, size);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+
+        // Pick full 448px or anti-aliased 224px mipmap depending on physical pixel target
+        const tex = size * dpr <= 240 ? textures.mip : textures.full;
+
+        // Calm, meditative differential motion (real 3D volumetric parallax)
+        const breath = 1 + 0.011 * Math.sin(t * 0.34);
+        const warmBreath = 0.90 + 0.10 * Math.sin(t * 0.52 + 0.6);
+        const filBreath = 0.54 + 0.10 * Math.sin(t * 0.41 + 2.1);
+
+        const angHalo = -t * 0.011;
+        const angCool = t * 0.017;
+        const angDust = t * 0.025;
+        const angWarm = t * 0.020;
+        const angFil = -t * 0.014;
+
+        // Subtle orbital libration on the dark dust lane enhances 3D parallax
+        const dustDx = Math.sin(t * 0.21) * size * 0.008;
+        const dustDy = Math.cos(t * 0.17) * size * 0.007;
+
+        // Slight contrast lift on 80px thumbnail so structure stays jewel-like, never muddy
+        const smallBoost = isSmall ? 1.07 : 1.0;
+
+        // 1. Deep Twilight Outer Halo (gives gravitational mass & quiet presence)
+        drawRotatedLayer(ctx, tex.halo, cx, cy, size * 1.02 * breath, angHalo, 0, 0, 0.95, "source-over");
+
+        // 2. Primary Sculpted Cool Ionized Gas (Astral Cerulean / Deep Sapphire)
+        drawRotatedLayer(ctx, tex.cool, cx, cy, size * 0.99, angCool, 0, 0, Math.min(1, 0.95 * smallBoost), "screen");
+
+        // 3. Dark Absorption Dust Lanes (Bok Globules carving 3D depth)
+        drawRotatedLayer(ctx, tex.dust, cx, cy, size * 0.98, angDust, dustDx, dustDy, isSmall ? 0.92 : 0.88, "source-over");
+
+        // 4. Warm Ionized Inner Rim & Backlit Dust Edges
+        drawRotatedLayer(ctx, tex.warm, cx, cy, size * 0.99, angWarm, dustDx * 0.45, dustDy * 0.45, Math.min(1, warmBreath * smallBoost * 0.92), "screen");
+        // Restrained additive ember sheen on warm ridges (keeps nebula quiet, never blows out)
+        drawRotatedLayer(ctx, tex.warm, cx, cy, size * 0.99, angWarm, dustDx * 0.45, dustDy * 0.45, isSmall ? 0.19 : 0.14, "lighter");
+
+        // 5. Ultra-Fine Gossamer Stardust Filaments
+        drawRotatedLayer(ctx, tex.fil, cx, cy, size * 1.01, angFil, 0, 0, isSmall ? filBreath * 0.85 : filBreath, "lighter");
+
+        // 6. Embedded Fossil Archive Stars (crisp native-DPR vector embers)
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          // Skip faintest micro-dust at 80px so the thumbnail stays crystal clean
+          if (isSmall && s.tier === 0) continue;
+
+          const a = t * s.orbitSpeed;
+          const ca = Math.cos(a);
+          const sa = Math.sin(a);
+          const rx = s.x * ca - s.y * sa;
+          const ry = s.x * sa + s.y * ca;
+
+          const sx = cx + rx * size * 0.47;
+          const sy = cy + ry * size * 0.47;
+
+          const twinkle = 0.72 + 0.28 * Math.sin(t * s.twinkleSpeed + s.twinklePhase);
+          const alpha = s.alpha * twinkle * (isSmall && s.tier === 1 ? 0.75 : 1);
+
+          // Scale-aware pinprick radius (never vanishes nor bloats)
+          const coreR = Math.max(0.45, s.r * Math.pow(scaleRatio, 0.62));
+          const glowR = Math.max(1.6, s.glow * Math.pow(scaleRatio, 0.72));
+          const [r, g, b] = s.color;
+
+          // Soft starlight halo
+          const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, glowR);
+          grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.85).toFixed(3)})`);
+          grad.addColorStop(0.32, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.28).toFixed(3)})`);
+          grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(sx, sy, glowR, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Crisp crystalline core
+          ctx.fillStyle = `rgba(248, 251, 255, ${Math.min(1, alpha * 1.1).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy, coreR, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Subtle 4-point diffraction cross only on the 5 hero fossil stars (360px & 160px)
+          if (s.hasSpikes && !isSmall) {
+            const spikeLen = glowR * 1.25;
+            ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(alpha * 0.28).toFixed(3)})`;
+            ctx.lineWidth = Math.max(0.55, 0.75 * scaleRatio);
+            ctx.beginPath();
+            ctx.moveTo(sx - spikeLen, sy);
+            ctx.lineTo(sx + spikeLen, sy);
+            ctx.moveTo(sx, sy - spikeLen);
+            ctx.lineTo(sx, sy + spikeLen);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+
+        // 7. Gentle Central Optical Well (subtle depth cushion, guarantees effortless "20" legibility with zero donut effect)
+        const wellR = size * (isSmall ? 0.30 : 0.24);
+        const wellGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, wellR);
+        wellGrad.addColorStop(0, `rgba(8, 11, 17, ${isSmall ? 0.38 : 0.28})`);
+        wellGrad.addColorStop(0.55, `rgba(8, 11, 17, ${isSmall ? 0.16 : 0.10})`);
+        wellGrad.addColorStop(1, "rgba(8, 11, 17, 0)");
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = wellGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, wellR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      /* --------------------------------------------------------------------
+       * 5. Animation Loop (Starts Immediately on Load)
+       * -------------------------------------------------------------------- */
+      let startTime = null;
+
+      function frame(now) {
+        if (startTime === null) startTime = now;
+        const t = (now - startTime) * 0.001;
+
+        for (let i = 0; i < instances.length; i++) {
+          renderInstance(instances[i], t);
+        }
+
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>历史星云 · 视觉风格样例</title>
+  <style>
+    :root {
+      --bg-space: #080b11;
+      --surface-subtle: rgba(15, 23, 42, 0.26);
+      --border-subtle: rgba(148, 163, 184, 0.1);
+      --text-primary: #e8eef9;
+      --text-secondary: #8c9bb4;
+      --text-muted: #5d6c85;
+      --accent-cyan: #38bdf8;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 100%;
+      min-height: 100vh;
+      background-color: var(--bg-space);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .stage {
+      width: 1480px;
+      max-width: 100%;
+      padding: 2rem 3.5rem 2.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.75rem;
+    }
+
+    .header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      padding-bottom: 0.9rem;
+    }
+
+    .title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 0.85rem;
+    }
+
+    .title {
+      font-size: 1.125rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--text-primary);
+    }
+
+    .subtitle {
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+      font-weight: 400;
+    }
+
+    .meta {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .meta-dot {
+      width: 0.35rem;
+      height: 0.35rem;
+      border-radius: 50%;
+      background: var(--accent-cyan);
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+      display: inline-block;
+    }
+
+    .samples-row {
+      display: flex;
+      flex-direction: row;
+      flex-wrap: nowrap;
+      justify-content: center;
+      align-items: flex-start;
+      gap: 40px;
+    }
+
+    .sample-card {
+      width: 240px;
+      flex: 0 0 240px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.9rem;
+    }
+
+    .canvas-frame {
+      width: 240px;
+      height: 240px;
+      border-radius: 16px;
+      background-color: var(--bg-space);
+      border: 1px solid var(--border-subtle);
+      box-shadow: inset 0 0 24px rgba(2, 6, 14, 0.7);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .canvas-frame canvas {
+      width: 240px;
+      height: 240px;
+      display: block;
+    }
+
+    .caption {
+      width: 100%;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      padding: 0 0.2rem;
+    }
+
+    .style-name {
+      font-size: 0.875rem;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+    }
+
+    .style-index {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--accent-cyan);
+      opacity: 0.85;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .style-desc {
+      font-size: 0.75rem;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <header class="header">
+      <div class="title-group">
+        <h1 class="title">历史星云 · 视觉风格样例</h1>
+        <span class="subtitle">空间视图外圈历史 Run 聚合节点候选方案</span>
+      </div>
+      <div class="meta">
+        <span class="meta-dot"></span>
+        <span>Canvas 2D · 背景 #080b11 · 半径 82–90 · 示例计数 20</span>
+      </div>
+    </header>
+
+    <section class="samples-row" id="samplesRow"></section>
+  </main>
+
+  <script>
+    'use strict';
+
+    // =========================================================================
+    // 公共配置与工具（可直接复用到 Vue Canvas 组件）
+    // =========================================================================
+    const CELL_SIZE = 240;
+    const NEBULA_RADIUS = 86;
+    const SAMPLE_COUNT = 20;
+    const BG_COLOR = '#080b11';
+    const TAU = Math.PI * 2;
+
+    /** 确定性伪随机数生成器（LCG），确保每次打开视觉均衡 */
+    function createRng(seed) {
+      let s = seed >>> 0;
+      return function next() {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+
+    /** Box-Muller 标准正态分布采样 */
+    function gaussianPair(rng) {
+      const u1 = Math.max(rng(), 1e-7);
+      const u2 = rng();
+      const mag = Math.sqrt(-2 * Math.log(u1));
+      return [mag * Math.cos(TAU * u2), mag * Math.sin(TAU * u2)];
+    }
+
+    /** 在星云上方绘制清晰可读的中心计数 */
+    function drawCenterCount(ctx, cx, cy, count) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+
+      // 柔和的深空对比衬底，防止高光中心冲淡数字
+      const cushion = ctx.createRadialGradient(cx, cy, 0, cx, cy, 27);
+      cushion.addColorStop(0, 'rgba(8, 11, 17, 0.56)');
+      cushion.addColorStop(0.55, 'rgba(8, 11, 17, 0.22)');
+      cushion.addColorStop(1, 'rgba(8, 11, 17, 0)');
+      ctx.fillStyle = cushion;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 27, 0, TAU);
+      ctx.fill();
+
+      const rootRem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const fontSize = Math.round(rootRem * 1.375);
+      ctx.font =
+        `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = 'rgba(8, 11, 17, 0.92)';
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = '#f8fbff';
+      ctx.fillText(String(count), cx, cy + 1);
+      ctx.restore();
+    }
+
+    /** 绘制柔和的椭圆径向云团辅助函数 */
+    function drawEllipticalGlow(ctx, x, y, rx, ry, angle, stops) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.scale(rx, ry);
+      const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      for (let i = 0; i < stops.length; i++) {
+        grad.addColorStop(stops[i][0], stops[i][1]);
+      }
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 风格 1：柔和径向（错位低透明度径向渐变叠成不规则云团轮廓）
+    // =========================================================================
+    function createSoftRadialState() {
+      const rng = createRng(104729);
+      const lobes = [
+        {
+          ox: -0.25, oy: -0.17, rx: 0.86, ry: 0.62, angle: -0.42,
+          driftX: 4.5, driftY: 3.5, speed: 0.42, phase: 0.2,
+          stops: [
+            [0, 'rgba(232, 121, 249, 0.34)'],
+            [0.36, 'rgba(192, 38, 211, 0.20)'],
+            [0.72, 'rgba(112, 26, 117, 0.06)'],
+            [1, 'rgba(112, 26, 117, 0)']
+          ]
+        },
+        {
+          ox: 0.26, oy: 0.15, rx: 0.84, ry: 0.64, angle: 0.52,
+          driftX: 5.0, driftY: 3.2, speed: 0.35, phase: 1.7,
+          stops: [
+            [0, 'rgba(34, 211, 238, 0.34)'],
+            [0.38, 'rgba(14, 165, 233, 0.19)'],
+            [0.74, 'rgba(12, 74, 110, 0.05)'],
+            [1, 'rgba(12, 74, 110, 0)']
+          ]
+        },
+        {
+          ox: -0.17, oy: 0.24, rx: 0.78, ry: 0.66, angle: 1.05,
+          driftX: 3.8, driftY: 4.2, speed: 0.48, phase: 3.1,
+          stops: [
+            [0, 'rgba(139, 92, 246, 0.36)'],
+            [0.42, 'rgba(91, 33, 182, 0.18)'],
+            [0.76, 'rgba(46, 16, 101, 0.05)'],
+            [1, 'rgba(46, 16, 101, 0)']
+          ]
+        },
+        {
+          ox: 0.2, oy: -0.22, rx: 0.78, ry: 0.54, angle: -0.88,
+          driftX: 4.2, driftY: 3.8, speed: 0.39, phase: 4.4,
+          stops: [
+            [0, 'rgba(56, 189, 248, 0.28)'],
+            [0.4, 'rgba(79, 70, 229, 0.16)'],
+            [0.76, 'rgba(30, 27, 75, 0.04)'],
+            [1, 'rgba(30, 27, 75, 0)']
+          ]
+        },
+        {
+          ox: 0.03, oy: -0.04, rx: 0.62, ry: 0.54, angle: 0.25,
+          driftX: 2.5, driftY: 2.5, speed: 0.55, phase: 5.5,
+          stops: [
+            [0, 'rgba(196, 181, 253, 0.30)'],
+            [0.45, 'rgba(168, 85, 247, 0.14)'],
+            [0.8, 'rgba(88, 28, 135, 0.03)'],
+            [1, 'rgba(88, 28, 135, 0)']
+          ]
+        }
+      ];
+
+      const stars = [];
+      for (let i = 0; i < 18; i++) {
+        const a = rng() * TAU;
+        const d = (0.18 + Math.pow(rng(), 0.7) * 0.78) * NEBULA_RADIUS;
+        stars.push({
+          x: Math.cos(a) * d,
+          y: Math.sin(a) * d,
+          size: 0.65 + rng() * 0.9,
+          phase: rng() * TAU,
+          speed: 0.9 + rng() * 1.4,
+          color: i % 3 === 0 ? '165, 243, 252' : i % 3 === 1 ? '245, 208, 254' : '224, 231, 255'
+        });
+      }
+      return { lobes, stars };
+    }
+
+    function drawSoftRadialNebula(ctx, cx, cy, r, t, state) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+
+      // 底层深靛色柔雾，让云团与深空自然过渡
+      const breathe = 1 + 0.035 * Math.sin(t * 0.6);
+      drawEllipticalGlow(ctx, cx, cy, r * 1.06 * breathe, r * 0.98 * breathe, 0.2, [
+        [0, 'rgba(49, 46, 129, 0.24)'],
+        [0.55, 'rgba(30, 27, 75, 0.10)'],
+        [1, 'rgba(8, 11, 17, 0)']
+      ]);
+
+      // 5 层错位椭圆径向渐变叠加
+      for (let i = 0; i < state.lobes.length; i++) {
+        const l = state.lobes[i];
+        const dx = Math.cos(t * l.speed + l.phase) * l.driftX;
+        const dy = Math.sin(t * l.speed * 0.83 + l.phase) * l.driftY;
+        const pulse = 1 + 0.05 * Math.sin(t * (l.speed * 1.3) + l.phase);
+        const rot = l.angle + Math.sin(t * 0.25 + l.phase) * 0.1;
+
+        drawEllipticalGlow(
+          ctx,
+          cx + l.ox * r + dx,
+          cy + l.oy * r + dy,
+          r * l.rx * pulse,
+          r * l.ry * pulse,
+          rot,
+          l.stops
+        );
+      }
+
+      // 嵌入式微星点，赋予云团空间景深
+      for (let i = 0; i < state.stars.length; i++) {
+        const s = state.stars[i];
+        const alpha = 0.28 + 0.42 * (0.5 + 0.5 * Math.sin(t * s.speed + s.phase));
+        ctx.fillStyle = `rgba(${s.color}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(cx + s.x, cy + s.y, s.size, 0, TAU);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 风格 2：加法混合（globalCompositeOperation = 'lighter' 色光叠加发亮）
+    // =========================================================================
+    function createAdditiveState() {
+      const rng = createRng(209715);
+      const glints = [];
+      for (let i = 0; i < 14; i++) {
+        const a = rng() * TAU;
+        const d = (0.2 + rng() * 0.68) * NEBULA_RADIUS;
+        glints.push({
+          angle: a,
+          dist: d,
+          size: 0.9 + rng() * 1.2,
+          cross: i < 5,
+          phase: rng() * TAU,
+          speed: 1.2 + rng() * 1.5,
+          color: i % 2 === 0 ? '103, 232, 249' : '240, 171, 252'
+        });
+      }
+      return { glints };
+    }
+
+    function drawAdditiveNebula(ctx, cx, cy, r, t, state) {
+      ctx.save();
+
+      // 极淡的深紫基底，衬托前景叠加高光
+      ctx.globalCompositeOperation = 'source-over';
+      drawEllipticalGlow(ctx, cx, cy, r * 1.04, r * 1.04, 0, [
+        [0, 'rgba(59, 7, 100, 0.26)'],
+        [0.6, 'rgba(30, 27, 75, 0.12)'],
+        [1, 'rgba(8, 11, 17, 0)']
+      ]);
+
+      // 切换至加法混合：色光相交处自然汇出高亮度中心
+      ctx.globalCompositeOperation = 'lighter';
+
+      const pulse = 1 + 0.06 * Math.sin(t * 0.95);
+
+      // 3 条交错慢旋的等离子光羽
+      const plumes = [
+        {
+          angle: 0.35 + t * 0.11,
+          rx: r * 1.06 * pulse,
+          ry: r * 0.42,
+          stops: [
+            [0, 'rgba(34, 211, 238, 0.25)'],
+            [0.42, 'rgba(14, 165, 233, 0.12)'],
+            [0.8, 'rgba(29, 78, 216, 0.03)'],
+            [1, 'rgba(0, 0, 0, 0)']
+          ]
+        },
+        {
+          angle: 1.48 - t * 0.08,
+          rx: r * 1.02,
+          ry: r * 0.46 * pulse,
+          stops: [
+            [0, 'rgba(232, 121, 249, 0.23)'],
+            [0.45, 'rgba(219, 39, 119, 0.11)'],
+            [0.82, 'rgba(131, 24, 67, 0.03)'],
+            [1, 'rgba(0, 0, 0, 0)']
+          ]
+        },
+        {
+          angle: 2.52 + t * 0.06,
+          rx: r * 0.96 * pulse,
+          ry: r * 0.5,
+          stops: [
+            [0, 'rgba(139, 92, 246, 0.25)'],
+            [0.46, 'rgba(99, 102, 241, 0.12)'],
+            [0.82, 'rgba(49, 46, 129, 0.03)'],
+            [1, 'rgba(0, 0, 0, 0)']
+          ]
+        }
+      ];
+
+      for (let i = 0; i < plumes.length; i++) {
+        const p = plumes[i];
+        drawEllipticalGlow(ctx, cx, cy, p.rx, p.ry, p.angle, p.stops);
+      }
+
+      // 4 团环绕中心微幅公转的高饱和色光核
+      const cores = [
+        { orbit: 13, speed: 0.38, phase: 0.0, rad: r * 0.54, color: '6, 182, 212', a: 0.24 },
+        { orbit: 14, speed: -0.31, phase: 1.9, rad: r * 0.52, color: '217, 70, 239', a: 0.22 },
+        { orbit: 11, speed: 0.44, phase: 3.7, rad: r * 0.58, color: '124, 58, 237', a: 0.23 },
+        { orbit: 9, speed: -0.5, phase: 5.1, rad: r * 0.44, color: '56, 189, 248', a: 0.20 }
+      ];
+
+      for (let i = 0; i < cores.length; i++) {
+        const c = cores[i];
+        const x = cx + Math.cos(t * c.speed + c.phase) * c.orbit;
+        const y = cy + Math.sin(t * c.speed + c.phase) * c.orbit;
+        drawEllipticalGlow(ctx, x, y, c.rad, c.rad, 0, [
+          [0, `rgba(${c.color}, ${c.a})`],
+          [0.45, `rgba(${c.color}, ${(c.a * 0.42).toFixed(3)})`],
+          [1, 'rgba(0, 0, 0, 0)']
+        ]);
+      }
+
+      // 中心炽亮聚光晕
+      const coreBoost = 0.22 + 0.06 * Math.sin(t * 1.4);
+      drawEllipticalGlow(ctx, cx, cy, r * 0.38, r * 0.38, 0, [
+        [0, `rgba(186, 230, 253, ${coreBoost.toFixed(3)})`],
+        [0.45, 'rgba(192, 132, 252, 0.12)'],
+        [1, 'rgba(0, 0, 0, 0)']
+      ]);
+
+      // 加法星芒微光点
+      for (let i = 0; i < state.glints.length; i++) {
+        const g = state.glints[i];
+        const a = g.angle + t * 0.05;
+        const gx = cx + Math.cos(a) * g.dist;
+        const gy = cy + Math.sin(a) * g.dist;
+        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * g.speed + g.phase));
+
+        drawEllipticalGlow(ctx, gx, gy, g.size * 3.8, g.size * 3.8, 0, [
+          [0, `rgba(${g.color}, ${(0.42 * tw).toFixed(3)})`],
+          [1, 'rgba(0, 0, 0, 0)']
+        ]);
+
+        if (g.cross) {
+          ctx.strokeStyle = `rgba(224, 242, 254, ${(0.42 * tw).toFixed(3)})`;
+          ctx.lineWidth = 0.8;
+          const arm = g.size * 3.2;
+          ctx.beginPath();
+          ctx.moveTo(gx - arm, gy);
+          ctx.lineTo(gx + arm, gy);
+          ctx.moveTo(gx, gy - arm);
+          ctx.lineTo(gx, gy + arm);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 风格 3：粒子云（几百颗高斯分布微粒，中心致密外围疏散）
+    // =========================================================================
+    function createParticleCloudState() {
+      const rng = createRng(331997);
+      const particles = [];
+      const count = 440;
+      const sigma = NEBULA_RADIUS * 0.42;
+
+      for (let i = 0; i < count; i++) {
+        let [gx, gy] = gaussianPair(rng);
+        // 轻微椭圆分布并柔化极端离群点，保证落在半径 ~88 内
+        let x = gx * sigma * 1.06;
+        let y = gy * sigma * 0.94;
+        let dist = Math.hypot(x, y);
+        const maxR = NEBULA_RADIUS * 1.03;
+        if (dist > maxR) {
+          const clamped = maxR * (0.76 + rng() * 0.24);
+          x = (x / dist) * clamped;
+          y = (y / dist) * clamped;
+          dist = clamped;
+        }
+
+        // 倾斜 -18° 让云团更自然
+        const tilt = -0.32;
+        const rx = x * Math.cos(tilt) - y * Math.sin(tilt);
+        const ry = x * Math.sin(tilt) + y * Math.cos(tilt);
+        const angle = Math.atan2(ry, rx);
+        const norm = dist / NEBULA_RADIUS;
+
+        // 按半径和方位分配色相：内青白 -> 中紫/品红 -> 外深靛/玫紫
+        let rgb;
+        const pick = rng();
+        if (norm < 0.34) {
+          rgb = pick < 0.55 ? '103, 232, 249' : pick < 0.85 ? '196, 181, 253' : '240, 171, 252';
+        } else if (norm < 0.68) {
+          rgb = pick < 0.38 ? '56, 189, 248' : pick < 0.72 ? '167, 139, 250' : '232, 121, 249';
+        } else {
+          rgb = pick < 0.35 ? '34, 211, 238' : pick < 0.68 ? '129, 140, 248' : '217, 70, 239';
+        }
+
+        const isHero = i < 20;
+        const size = isHero
+          ? 1.7 + rng() * 0.95
+          : 0.6 + Math.pow(rng(), 2.2) * 1.35;
+
+        particles.push({
+          angle,
+          dist,
+          norm,
+          size,
+          rgb,
+          isHero,
+          baseAlpha: isHero
+            ? 0.62 + rng() * 0.28
+            : (0.22 + (1 - Math.min(norm, 1)) * 0.52) * (0.65 + rng() * 0.35),
+          omega: 0.035 + 0.085 * Math.exp(-norm * 2.1),
+          twinkleSpeed: 1.0 + rng() * 2.2,
+          twinklePhase: rng() * TAU
+        });
+      }
+
+      return { particles };
+    }
+
+    function drawParticleCloudNebula(ctx, cx, cy, r, t, state) {
+      ctx.save();
+
+      // 极轻的背景尘埃薄雾，只做聚合托底，保持粒子主角感
+      ctx.globalCompositeOperation = 'source-over';
+      drawEllipticalGlow(ctx, cx, cy, r * 0.88, r * 0.8, -0.32, [
+        [0, 'rgba(91, 33, 182, 0.19)'],
+        [0.45, 'rgba(14, 116, 144, 0.09)'],
+        [1, 'rgba(8, 11, 17, 0)']
+      ]);
+
+      // 主粒子层：高斯分布、差速公转与柔和星光闪烁
+      ctx.globalCompositeOperation = 'lighter';
+      const breathe = 1 + 0.022 * Math.sin(t * 0.7);
+
+      for (let i = 0; i < state.particles.length; i++) {
+        const p = state.particles[i];
+        const curAngle = p.angle + t * p.omega;
+        const curDist = p.dist * breathe;
+        const px = cx + Math.cos(curAngle) * curDist;
+        const py = cy + Math.sin(curAngle) * curDist;
+        const tw = 0.62 + 0.38 * Math.sin(t * p.twinkleSpeed + p.twinklePhase);
+        const alpha = p.baseAlpha * tw;
+
+        if (p.isHero) {
+          const glowR = p.size * 4.2;
+          const g = ctx.createRadialGradient(px, py, 0, px, py, glowR);
+          g.addColorStop(0, `rgba(${p.rgb}, ${(alpha * 0.72).toFixed(3)})`);
+          g.addColorStop(0.4, `rgba(${p.rgb}, ${(alpha * 0.22).toFixed(3)})`);
+          g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(px, py, glowR, 0, TAU);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = `rgba(${p.rgb}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(px, py, p.size, 0, TAU);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 风格 4：旋臂（3 条对数螺旋粒子带与色散尘埃，暗示旋转方向）
+    // =========================================================================
+    function createSpiralArmState() {
+      const rng = createRng(447711);
+      const armCount = 3;
+      const rMin = 10;
+      const rMax = NEBULA_RADIUS * 1.02;
+      const k = Math.log(rMax / rMin); // r(u) = rMin * exp(k * u)
+      const windAngle = 2.25 * Math.PI; // 单条旋臂缠绕弧度
+
+      // 沿对数螺旋线采样软尘埃节点
+      const dustNodes = [];
+      const nodesPerArm = 28;
+      for (let arm = 0; arm < armCount; arm++) {
+        const baseTheta = (arm / armCount) * TAU;
+        for (let j = 0; j < nodesPerArm; j++) {
+          const u = j / (nodesPerArm - 1);
+          const rad = rMin * Math.exp(k * u);
+          const theta = baseTheta + u * windAngle;
+          const puffR = 11 + Math.sin(u * Math.PI) * 14;
+          const alpha = 0.045 + Math.sin(u * Math.PI) * 0.055;
+
+          // 内青 -> 中紫 -> 外品红渐变
+          let rgb;
+          if (u < 0.38) {
+            rgb = '34, 211, 238';
+          } else if (u < 0.72) {
+            rgb = '139, 92, 246';
+          } else {
+            rgb = '217, 70, 239';
+          }
+
+          dustNodes.push({
+            x: Math.cos(theta) * rad,
+            y: Math.sin(theta) * rad,
+            puffR,
+            alpha,
+            rgb
+          });
+        }
+      }
+
+      // 旋臂主粒子（360 颗）+ 臂间稀疏星尘（50 颗）
+      const particles = [];
+      const armParticles = 360;
+      for (let i = 0; i < armParticles; i++) {
+        const arm = i % armCount;
+        const baseTheta = (arm / armCount) * TAU;
+        // 偏向中内段密集，外端自然渐疏
+        const u = Math.pow(rng(), 0.86);
+        const rad = rMin * Math.exp(k * u);
+        const theta = baseTheta + u * windAngle;
+
+        const [n1, n2] = gaussianPair(rng);
+        const spread = 2.6 + u * 9.5;
+        const px = Math.cos(theta) * rad + n1 * spread;
+        const py = Math.sin(theta) * rad + n2 * spread;
+
+        let rgb;
+        if (u < 0.32) {
+          rgb = rng() < 0.7 ? '103, 232, 249' : '224, 242, 254';
+        } else if (u < 0.68) {
+          rgb = rng() < 0.45 ? '56, 189, 248' : rng() < 0.82 ? '167, 139, 250' : '232, 121, 249';
+        } else {
+          rgb = rng() < 0.55 ? '232, 121, 249' : '168, 85, 247';
+        }
+
+        const bright = rng() < 0.08;
+        particles.push({
+          x: px,
+          y: py,
+          size: bright ? 1.65 + rng() * 0.7 : 0.6 + Math.pow(rng(), 1.8) * 1.15,
+          alpha: (bright ? 0.75 : 0.25 + (1 - u) * 0.48) * (0.7 + rng() * 0.3),
+          rgb,
+          bright,
+          twSpeed: 1.1 + rng() * 2.0,
+          twPhase: rng() * TAU
+        });
+      }
+
+      for (let i = 0; i < 50; i++) {
+        const a = rng() * TAU;
+        const d = (0.15 + Math.sqrt(rng()) * 0.85) * NEBULA_RADIUS;
+        particles.push({
+          x: Math.cos(a) * d,
+          y: Math.sin(a) * d,
+          size: 0.55 + rng() * 0.75,
+          alpha: 0.16 + rng() * 0.24,
+          rgb: i % 2 === 0 ? '147, 197, 253' : '192, 132, 252',
+          bright: false,
+          twSpeed: 0.8 + rng() * 1.4,
+          twPhase: rng() * TAU
+        });
+      }
+
+      return { dustNodes, particles };
+    }
+
+    function drawSpiralArmNebula(ctx, cx, cy, r, t, state) {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      // 稳定缓慢逆旋，清晰表达旋臂方向
+      ctx.rotate(-t * 0.24);
+
+      // 中心旋眼微光
+      ctx.globalCompositeOperation = 'source-over';
+      drawEllipticalGlow(ctx, 0, 0, r * 0.46, r * 0.46, 0, [
+        [0, 'rgba(34, 211, 238, 0.22)'],
+        [0.5, 'rgba(109, 40, 217, 0.14)'],
+        [1, 'rgba(8, 11, 17, 0)']
+      ]);
+
+      // 旋臂色散尘埃带
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < state.dustNodes.length; i++) {
+        const d = state.dustNodes[i];
+        const g = ctx.createRadialGradient(d.x, d.y, 0, d.x, d.y, d.puffR);
+        g.addColorStop(0, `rgba(${d.rgb}, ${d.alpha.toFixed(3)})`);
+        g.addColorStop(0.55, `rgba(${d.rgb}, ${(d.alpha * 0.35).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.puffR, 0, TAU);
+        ctx.fill();
+      }
+
+      // 旋臂粒子星带
+      for (let i = 0; i < state.particles.length; i++) {
+        const p = state.particles[i];
+        const tw = 0.68 + 0.32 * Math.sin(t * p.twSpeed + p.twPhase);
+        const alpha = p.alpha * tw;
+
+        if (p.bright) {
+          const hr = p.size * 3.6;
+          const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, hr);
+          g.addColorStop(0, `rgba(${p.rgb}, ${(alpha * 0.65).toFixed(3)})`);
+          g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, hr, 0, TAU);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = `rgba(${p.rgb}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, TAU);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 风格 5：壳层（3 层不同颜色的同心软边圆，模拟行星状星云电离壳层）
+    // =========================================================================
+    function createIonizedShellState() {
+      const rng = createRng(559923);
+      const shells = [
+        {
+          // 外层 Hα / [N II] 品红玫紫壳层
+          innerStop: 0.62,
+          peakStop: 0.88,
+          outerStop: 1.08,
+          ox: 2.5,
+          oy: -2,
+          peakColor: '232, 121, 249',
+          edgeColor: '219, 39, 119',
+          peakAlpha: 0.34,
+          rimRadius: 0.88,
+          rimWidth: 5.5,
+          rimColor: '244, 114, 182',
+          breathSpeed: 0.52,
+          breathPhase: 0.0,
+          rotSpeed: 0.07,
+          h2: 0.032,
+          h3: 0.022
+        },
+        {
+          // 中层 He II 紫罗兰电离壳层
+          innerStop: 0.4,
+          peakStop: 0.62,
+          outerStop: 0.82,
+          ox: -2,
+          oy: 1.8,
+          peakColor: '139, 92, 246',
+          edgeColor: '99, 102, 241',
+          peakAlpha: 0.36,
+          rimRadius: 0.63,
+          rimWidth: 4.5,
+          rimColor: '167, 139, 250',
+          breathSpeed: 0.64,
+          breathPhase: 2.0,
+          rotSpeed: -0.09,
+          h2: 0.028,
+          h3: 0.018
+        },
+        {
+          // 内层 [O III] 亮青色电离壳层
+          innerStop: 0.2,
+          peakStop: 0.4,
+          outerStop: 0.58,
+          ox: 0.8,
+          oy: -0.6,
+          peakColor: '34, 211, 238',
+          edgeColor: '56, 189, 248',
+          peakAlpha: 0.42,
+          rimRadius: 0.41,
+          rimWidth: 3.5,
+          rimColor: '103, 232, 249',
+          breathSpeed: 0.76,
+          breathPhase: 4.0,
+          rotSpeed: 0.12,
+          h2: 0.024,
+          h3: 0.015
+        }
+      ];
+
+      // 沿 3 层电离前沿分布的微亮气体结
+      const knots = [];
+      for (let sIdx = 0; sIdx < shells.length; sIdx++) {
+        const sh = shells[sIdx];
+        const count = sIdx === 0 ? 9 : sIdx === 1 ? 7 : 6;
+        for (let i = 0; i < count; i++) {
+          knots.push({
+            shellIdx: sIdx,
+            angle: (i / count) * TAU + (rng() - 0.5) * 0.45,
+            radiusJitter: 0.96 + rng() * 0.08,
+            size: 7 + rng() * 9,
+            alpha: 0.14 + rng() * 0.14,
+            color: sh.rimColor,
+            phase: rng() * TAU
+          });
+        }
+      }
+
+      return { shells, knots };
+    }
+
+    /** 绘制带微幅谐波起伏的柔边电离前缘环 */
+    function traceOrganicRing(ctx, cx, cy, baseR, rot, h2, h3) {
+      const steps = 96;
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const theta = (i / steps) * TAU;
+        const mod =
+          1 +
+          h2 * Math.sin(2 * theta + rot * 1.4) +
+          h3 * Math.cos(3 * theta - rot * 1.1);
+        const rr = baseR * mod;
+        const x = cx + Math.cos(theta) * rr;
+        const y = cy + Math.sin(theta) * rr;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+
+    function drawIonizedShellNebula(ctx, cx, cy, r, t, state) {
+      ctx.save();
+
+      // 中心宁静深青靛空腔，让 3 层壳层有清晰的内外呼吸感
+      ctx.globalCompositeOperation = 'source-over';
+      drawEllipticalGlow(ctx, cx, cy, r * 0.55, r * 0.55, 0, [
+        [0, 'rgba(15, 23, 42, 0.35)'],
+        [0.55, 'rgba(30, 58, 138, 0.16)'],
+        [1, 'rgba(8, 11, 17, 0)']
+      ]);
+
+      // 加法柔和叠加 3 层同心软边电离壳层
+      ctx.globalCompositeOperation = 'lighter';
+
+      for (let i = 0; i < state.shells.length; i++) {
+        const sh = state.shells[i];
+        const breath = 1 + 0.032 * Math.sin(t * sh.breathSpeed + sh.breathPhase);
+        const sx = cx + sh.ox * Math.cos(t * 0.25 + i);
+        const sy = cy + sh.oy * Math.sin(t * 0.25 + i);
+        const outerR = r * sh.outerStop * breath;
+
+        // 1) 同心软边环带（径向渐变：中心透明 -> 壳峰高亮 -> 外缘柔散）
+        const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, outerR);
+        const innerN = Math.max(0.01, sh.innerStop / sh.outerStop);
+        const peakN = sh.peakStop / sh.outerStop;
+        const midOuterN = Math.min(0.98, peakN + (1 - peakN) * 0.48);
+
+        grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        grad.addColorStop(innerN, 'rgba(0, 0, 0, 0)');
+        grad.addColorStop(peakN, `rgba(${sh.peakColor}, ${sh.peakAlpha})`);
+        grad.addColorStop(midOuterN, `rgba(${sh.edgeColor}, ${(sh.peakAlpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(sx, sy, outerR, 0, TAU);
+        ctx.fill();
+
+        // 2) 电离前缘微幅有机亮脊（避免死板的几何圆规感）
+        const rimR = r * sh.rimRadius * breath;
+        const rot = t * sh.rotSpeed + i * 1.1;
+
+        ctx.save();
+        ctx.shadowColor = `rgba(${sh.rimColor}, 0.55)`;
+        ctx.shadowBlur = 10;
+        ctx.strokeStyle = `rgba(${sh.rimColor}, 0.24)`;
+        ctx.lineWidth = sh.rimWidth;
+        traceOrganicRing(ctx, sx, sy, rimR, rot, sh.h2, sh.h3);
+        ctx.stroke();
+
+        ctx.shadowBlur = 4;
+        ctx.strokeStyle = `rgba(248, 250, 252, 0.16)`;
+        ctx.lineWidth = 1.25;
+        traceOrganicRing(ctx, sx, sy, rimR, rot, sh.h2, sh.h3);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 3) 壳层前沿亮结，缓慢绕环漂移并贴合电离前缘起伏
+      for (let i = 0; i < state.knots.length; i++) {
+        const k = state.knots[i];
+        const sIdx = k.shellIdx;
+        const sh = state.shells[sIdx];
+        const breath = 1 + 0.032 * Math.sin(t * sh.breathSpeed + sh.breathPhase);
+        const sx = cx + sh.ox * Math.cos(t * 0.25 + sIdx);
+        const sy = cy + sh.oy * Math.sin(t * 0.25 + sIdx);
+        const rot = t * sh.rotSpeed + sIdx * 1.1;
+        const angle = k.angle + t * sh.rotSpeed * 0.9;
+        const mod =
+          1 +
+          sh.h2 * Math.sin(2 * angle + rot * 1.4) +
+          sh.h3 * Math.cos(3 * angle - rot * 1.1);
+        const kr = r * sh.rimRadius * k.radiusJitter * breath * mod;
+        const kx = sx + Math.cos(angle) * kr;
+        const ky = sy + Math.sin(angle) * kr;
+        const pulse = 0.65 + 0.35 * Math.sin(t * 0.9 + k.phase);
+
+        const g = ctx.createRadialGradient(kx, ky, 0, kx, ky, k.size);
+        g.addColorStop(0, `rgba(${k.color}, ${(k.alpha * pulse).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(kx, ky, k.size, 0, TAU);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 样例注册与渲染循环
+    // =========================================================================
+    const SAMPLES = [
+      {
+        index: '01',
+        name: '柔和径向',
+        desc: '5 个错位低透明度椭圆径向渐变叠加，塑出不规则云团轮廓',
+        createState: createSoftRadialState,
+        render: drawSoftRadialNebula
+      },
+      {
+        index: '02',
+        name: '加法混合',
+        desc: "globalCompositeOperation = 'lighter' 色光叠加，中心自然汇出高光",
+        createState: createAdditiveState,
+        render: drawAdditiveNebula
+      },
+      {
+        index: '03',
+        name: '粒子云',
+        desc: '440 颗高斯分布微粒差速公转，中心致密闪烁、外围疏散渐隐',
+        createState: createParticleCloudState,
+        render: drawParticleCloudNebula
+      },
+      {
+        index: '04',
+        name: '旋臂',
+        desc: '3 条对数螺旋粒子带与色散尘埃，外展渐散并暗示旋转方向',
+        createState: createSpiralArmState,
+        render: drawSpiralArmNebula
+      },
+      {
+        index: '05',
+        name: '壳层',
+        desc: '3 层不同色相的同心软边环带，模拟行星状星云电离壳层',
+        createState: createIonizedShellState,
+        render: drawIonizedShellNebula
+      }
+    ];
+
+    const rowEl = document.getElementById('samplesRow');
+    const instances = [];
+
+    function configureCanvasDpr(canvas, ctx) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const target = Math.round(CELL_SIZE * dpr);
+      if (canvas.width !== target || canvas.height !== target) {
+        canvas.width = target;
+        canvas.height = target;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    for (let i = 0; i < SAMPLES.length; i++) {
+      const sample = SAMPLES[i];
+
+      const card = document.createElement('article');
+      card.className = 'sample-card';
+
+      const frame = document.createElement('div');
+      frame.className = 'canvas-frame';
+
+      const canvas = document.createElement('canvas');
+      canvas.setAttribute('aria-label', `${sample.name} 星云视觉样例`);
+      frame.appendChild(canvas);
+
+      const caption = document.createElement('div');
+      caption.className = 'caption';
+      caption.innerHTML =
+        `<div class="style-name"><span class="style-index">${sample.index}</span><span>${sample.name}</span></div>` +
+        `<p class="style-desc">${sample.desc}</p>`;
+
+      card.appendChild(frame);
+      card.appendChild(caption);
+      rowEl.appendChild(card);
+
+      const ctx = canvas.getContext('2d');
+      configureCanvasDpr(canvas, ctx);
+
+      instances.push({
+        canvas,
+        ctx,
+        state: sample.createState(),
+        render: sample.render
+      });
+    }
+
+    window.addEventListener('resize', () => {
+      for (let i = 0; i < instances.length; i++) {
+        configureCanvasDpr(instances[i].canvas, instances[i].ctx);
+      }
+    });
+
+    const startTime = performance.now();
+    const cx = CELL_SIZE / 2;
+    const cy = CELL_SIZE / 2;
+
+    function tick(now) {
+      const t = (now - startTime) * 0.001;
+      for (let i = 0; i < instances.length; i++) {
+        const inst = instances[i];
+        const ctx = inst.ctx;
+
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = BG_COLOR;
+        ctx.fillRect(0, 0, CELL_SIZE, CELL_SIZE);
+
+        inst.render(ctx, cx, cy, NEBULA_RADIUS, t, inst.state);
+        drawCenterCount(ctx, cx, cy, SAMPLE_COUNT);
+      }
+      requestAnimationFrame(tick);
+    }
+
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

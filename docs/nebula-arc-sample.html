@@ -1,0 +1,2299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方案 C · 残骸弧带 · Debris Arc Sample</title>
+  <style>
+    :root {
+      --bg: #080b11;
+      --panel-bg: rgba(12, 16, 25, 0.72);
+      --panel-border: rgba(148, 174, 212, 0.11);
+      --panel-border-active: rgba(120, 170, 220, 0.34);
+      --hairline: rgba(148, 174, 212, 0.1);
+      --text-primary: #e5ecf7;
+      --text-secondary: #8f9fb8;
+      --text-muted: #596780;
+      --run-green: #2ee59d;
+      --run-green-soft: rgba(46, 229, 157, 0.22);
+      --arc-cool: #6ea2c9;
+      --arc-warm: #c9a785;
+      --session-grey: #6b788e;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      font-size: 100%;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow-x: hidden;
+    }
+
+    .page {
+      width: 100%;
+      max-width: 95rem;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.625rem;
+    }
+
+    /* ---- Top Header ---- */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 0.55rem;
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .title {
+      font-size: 1.0625rem;
+      font-weight: 500;
+      letter-spacing: 0.03em;
+      color: var(--text-primary);
+    }
+
+    .title-en {
+      font-size: 0.72rem;
+      font-weight: 400;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .header-controls {
+      display: flex;
+      align-items: center;
+      gap: 1.125rem;
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .dot--star {
+      background: radial-gradient(circle, #eef4fc 0%, #6d7c94 100%);
+    }
+
+    .dot--session {
+      background: #475368;
+      border: 1px solid rgba(176, 194, 218, 0.35);
+    }
+
+    .dot--run {
+      background: transparent;
+      border: 2px solid var(--run-green);
+      box-shadow: 0 0 0.375rem rgba(46, 229, 157, 0.65);
+    }
+
+    .dot--arc {
+      background: linear-gradient(135deg, rgba(110, 162, 201, 0.75), rgba(201, 167, 133, 0.45));
+      opacity: 0.7;
+    }
+
+    .count-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.1875rem;
+      padding: 0.1875rem;
+      border-radius: 0.5rem;
+      background: rgba(15, 21, 33, 0.9);
+      border: 1px solid var(--panel-border);
+    }
+
+    .count-switcher-label {
+      font-size: 0.6875rem;
+      color: var(--text-muted);
+      padding: 0 0.4375rem 0 0.375rem;
+      letter-spacing: 0.02em;
+    }
+
+    .count-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 0.75rem;
+      font-variant-numeric: tabular-nums;
+      padding: 0.1875rem 0.5625rem;
+      border-radius: 0.35rem;
+      cursor: pointer;
+      transition: color 0.2s ease, background-color 0.2s ease, border-color 0.2s ease;
+    }
+
+    .count-btn:hover {
+      color: var(--text-primary);
+      background: rgba(148, 174, 212, 0.08);
+    }
+
+    .count-btn.is-active {
+      color: var(--text-primary);
+      background: rgba(102, 146, 194, 0.18);
+      border-color: rgba(132, 178, 224, 0.34);
+    }
+
+    /* ---- Main Two-Column Showcase ---- */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.88fr) minmax(0, 1fr);
+      gap: 0.75rem;
+      align-items: stretch;
+    }
+
+    .panel {
+      background: var(--panel-bg);
+      border: 1px solid var(--panel-border);
+      border-radius: 0.625rem;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    .panel-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.4375rem 0.75rem;
+      border-bottom: 1px solid rgba(148, 174, 212, 0.07);
+      background: rgba(10, 14, 22, 0.65);
+      min-height: 1.9375rem;
+    }
+
+    .panel-title {
+      font-size: 0.78rem;
+      font-weight: 500;
+      letter-spacing: 0.03em;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4375rem;
+    }
+
+    .panel-badge {
+      font-size: 0.6875rem;
+      font-weight: 400;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .panel-body {
+      position: relative;
+      flex: 1;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .panel-body canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Left Scene Panel: ~960 x 760 */
+    .scene-panel .panel-body {
+      aspect-ratio: 960 / 760;
+    }
+
+    .scene-note {
+      position: absolute;
+      left: 0.75rem;
+      bottom: 0.625rem;
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      font-size: 0.6875rem;
+      color: var(--text-muted);
+      pointer-events: none;
+      letter-spacing: 0.02em;
+    }
+
+    .scene-note-pill {
+      padding: 0.125rem 0.4375rem;
+      border-radius: 0.25rem;
+      background: rgba(8, 11, 17, 0.78);
+      border: 1px solid rgba(148, 174, 212, 0.11);
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Right Stack: 3 Closeups */
+    .closeup-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 0.625rem;
+      height: 100%;
+    }
+
+    .closeup-full {
+      flex: 1.84;
+      min-height: 0;
+    }
+
+    .closeup-macro {
+      flex: 1.04;
+      min-height: 0;
+    }
+
+    .closeup-profiles {
+      flex: 1.06;
+      min-height: 0;
+    }
+
+    .profiles-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.4375rem;
+      padding: 0.4375rem;
+      background: var(--bg);
+    }
+
+    .profile-tile {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      border-radius: 0.4375rem;
+      border: 1px solid rgba(148, 174, 212, 0.09);
+      background: rgba(10, 14, 22, 0.55);
+      overflow: hidden;
+      cursor: pointer;
+      transition: border-color 0.22s ease, background-color 0.22s ease;
+    }
+
+    .profile-tile:hover {
+      border-color: rgba(148, 174, 212, 0.24);
+    }
+
+    .profile-tile.is-active {
+      border-color: var(--panel-border-active);
+      background: rgba(16, 23, 36, 0.68);
+    }
+
+    .profile-canvas-wrap {
+      flex: 1;
+      min-height: 0;
+      position: relative;
+    }
+
+    .profile-canvas-wrap canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .profile-meta {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 0.25rem 0.4375rem 0.3125rem;
+      border-top: 1px solid rgba(148, 174, 212, 0.06);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .profile-count {
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .profile-span {
+      font-size: 0.65rem;
+      color: var(--text-muted);
+    }
+
+    /* ---- Footer ---- */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-top: 0.45rem;
+      border-top: 1px solid var(--hairline);
+      font-size: 0.7rem;
+      color: var(--text-muted);
+    }
+
+    .footer-hierarchy {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .footer-strong {
+      color: var(--run-green);
+      font-weight: 500;
+    }
+
+    .footer-mid {
+      color: var(--text-secondary);
+    }
+
+    @media (max-width: 72rem) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+
+      .closeup-full .panel-body {
+        aspect-ratio: 520 / 340;
+      }
+
+      .closeup-macro .panel-body {
+        aspect-ratio: 520 / 180;
+      }
+
+      .profile-canvas-wrap {
+        aspect-ratio: 160 / 138;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="header">
+      <div class="title-group">
+        <h1 class="title">方案 C · 残骸弧带</h1>
+        <span class="title-en">Debris Arc · Galaxy Context &amp; Material Study</span>
+      </div>
+
+      <div class="header-controls">
+        <div class="legend" aria-label="星系层级图例">
+          <span class="legend-item"><i class="dot dot--star"></i>中心节点星 Ø56</span>
+          <span class="legend-item"><i class="dot dot--session"></i>会话行星 Ø22–28</span>
+          <span class="legend-item"><i class="dot dot--run"></i>活跃 Run 绿环 Ø26</span>
+          <span class="legend-item"><i class="dot dot--arc"></i>外围残骸弧带</span>
+        </div>
+
+        <div class="count-switcher" role="group" aria-label="切换历史条数">
+          <span class="count-switcher-label">历史条数</span>
+          <button type="button" class="count-btn is-active" data-count="20">20</button>
+          <button type="button" class="count-btn" data-count="120">120</button>
+          <button type="button" class="count-btn" data-count="500">500</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="workspace">
+      <!-- LEFT: Real-scale Galaxy Simulation (~1000 x 760) -->
+      <article class="panel scene-panel">
+        <div class="panel-bar">
+          <span class="panel-title">真实比例星系场景模拟</span>
+          <span class="panel-badge" id="sceneMetrics">1:1 真实尺度 · R 380–480 · 宽 110 · 2–5 点钟</span>
+        </div>
+        <div class="panel-body">
+          <canvas id="sceneCanvas"></canvas>
+          <div class="scene-note">
+            <span class="scene-note-pill" id="sceneAttenuationPill">场景压暗 0.50× · 饱和收敛 · 优先让位绿环</span>
+            <span id="sceneOrbitNote">引力井点阵 · 缓慢开普勒漂移</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- RIGHT: Three Closeups -->
+      <div class="closeup-stack">
+        <!-- Closeup 1: Full Arc (~520 x 360 area) -->
+        <article class="panel closeup-full">
+          <div class="panel-bar">
+            <span class="panel-title">特写 1 · 弧带全貌</span>
+            <span class="panel-badge" id="fullArcBadge">20 条 · ~100° 弧展 · 检视亮度 1.0×</span>
+          </div>
+          <div class="panel-body">
+            <canvas id="fullArcCanvas"></canvas>
+          </div>
+        </article>
+
+        <!-- Closeup 2: Internal Macro Detail -->
+        <article class="panel closeup-macro">
+          <div class="panel-bar">
+            <span class="panel-title">特写 2 · 弧带内部细节（微距 3.6×）</span>
+            <span class="panel-badge">暗尘内边 · 受照内缘 · 星尘团 · 断裂与外辉衰减</span>
+          </div>
+          <div class="panel-body">
+            <canvas id="macroCanvas"></canvas>
+          </div>
+        </article>
+
+        <!-- Closeup 3: Three-stage Profile Comparison -->
+        <article class="panel closeup-profiles">
+          <div class="panel-bar">
+            <span class="panel-title">特写 3 · 三段形态演变（点击联动左图）</span>
+            <span class="panel-badge">弧长 100° → 140° → 180° · 密度递增</span>
+          </div>
+          <div class="profiles-grid">
+            <div class="profile-tile is-active" data-count="20" role="button" tabindex="0">
+              <div class="profile-canvas-wrap">
+                <canvas id="miniCanvas20"></canvas>
+              </div>
+              <div class="profile-meta">
+                <span class="profile-count">20 条</span>
+                <span class="profile-span">~100° · 轻纱断带</span>
+              </div>
+            </div>
+
+            <div class="profile-tile" data-count="120" role="button" tabindex="0">
+              <div class="profile-canvas-wrap">
+                <canvas id="miniCanvas120"></canvas>
+              </div>
+              <div class="profile-meta">
+                <span class="profile-count">120 条</span>
+                <span class="profile-span">~140° · 浓聚成团</span>
+              </div>
+            </div>
+
+            <div class="profile-tile" data-count="500" role="button" tabindex="0">
+              <div class="profile-canvas-wrap">
+                <canvas id="miniCanvas500"></canvas>
+              </div>
+              <div class="profile-meta">
+                <span class="profile-count">500 条</span>
+                <span class="profile-span">~180° · 丰厚半环</span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-hierarchy">
+        <span>视觉层级：</span>
+        <span class="footer-strong">① 绿色 Run 环（主焦点）</span>
+        <span>→</span>
+        <span class="footer-mid">② 中心节点星</span>
+        <span>→</span>
+        <span>③ 灰态会话行星</span>
+        <span>→</span>
+        <span>④ 外围低饱和残骸弧带（背景余韵）</span>
+      </div>
+      <span>Canvas 2D 纯程序化合成 · 域扭曲 Simplex 噪声 · DPR 自适应 · 无外部依赖</span>
+    </footer>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ====================================================================
+       * 1. Deterministic PRNG & 2D Simplex Noise / Domain Warping
+       *    (Reuses & extends the noise core from docs/nebula-freeform.html)
+       * ==================================================================== */
+      function mulberry32(seed) {
+        let a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6d2b79f5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function createSimplex2D(seed) {
+        const rand = mulberry32(seed);
+        const p = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) p[i] = i;
+        for (let i = 255; i > 0; i--) {
+          const j = (rand() * (i + 1)) | 0;
+          const tmp = p[i];
+          p[i] = p[j];
+          p[j] = tmp;
+        }
+        const perm = new Uint8Array(512);
+        const permMod12 = new Uint8Array(512);
+        for (let i = 0; i < 512; i++) {
+          perm[i] = p[i & 255];
+          permMod12[i] = perm[i] % 12;
+        }
+
+        const grad3 = [
+          [1, 1], [-1, 1], [1, -1], [-1, -1],
+          [1, 0], [-1, 0], [1, 0], [-1, 0],
+          [0, 1], [0, -1], [0, 1], [0, -1]
+        ];
+        const F2 = 0.5 * (Math.sqrt(3) - 1);
+        const G2 = (3 - Math.sqrt(3)) / 6;
+
+        return function noise2D(xin, yin) {
+          let n0 = 0, n1 = 0, n2 = 0;
+          const s = (xin + yin) * F2;
+          const i = Math.floor(xin + s);
+          const j = Math.floor(yin + s);
+          const t = (i + j) * G2;
+          const x0 = xin - (i - t);
+          const y0 = yin - (j - t);
+
+          const i1 = x0 > y0 ? 1 : 0;
+          const j1 = x0 > y0 ? 0 : 1;
+
+          const x1 = x0 - i1 + G2;
+          const y1 = y0 - j1 + G2;
+          const x2 = x0 - 1 + 2 * G2;
+          const y2 = y0 - 1 + 2 * G2;
+
+          const ii = i & 255;
+          const jj = j & 255;
+
+          let t0 = 0.5 - x0 * x0 - y0 * y0;
+          if (t0 >= 0) {
+            const gi0 = permMod12[ii + perm[jj]];
+            t0 *= t0;
+            n0 = t0 * t0 * (grad3[gi0][0] * x0 + grad3[gi0][1] * y0);
+          }
+
+          let t1 = 0.5 - x1 * x1 - y1 * y1;
+          if (t1 >= 0) {
+            const gi1 = permMod12[ii + i1 + perm[jj + j1]];
+            t1 *= t1;
+            n1 = t1 * t1 * (grad3[gi1][0] * x1 + grad3[gi1][1] * y1);
+          }
+
+          let t2 = 0.5 - x2 * x2 - y2 * y2;
+          if (t2 >= 0) {
+            const gi2 = permMod12[ii + 1 + perm[jj + 1]];
+            t2 *= t2;
+            n2 = t2 * t2 * (grad3[gi2][0] * x2 + grad3[gi2][1] * y2);
+          }
+
+          return 70 * (n0 + n1 + n2);
+        };
+      }
+
+      const noise = createSimplex2D(20261201);
+
+      function clamp(v, lo, hi) {
+        return v < lo ? lo : v > hi ? hi : v;
+      }
+
+      function smoothstep(edge0, edge1, x) {
+        const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+        return t * t * (3 - 2 * t);
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function fbm(x, y, octaves) {
+        let sum = 0;
+        let amp = 0.52;
+        let freq = 1;
+        let norm = 0;
+        for (let i = 0; i < octaves; i++) {
+          sum += amp * noise(x * freq, y * freq);
+          norm += amp;
+          const nx = x * 0.8 - y * 0.6;
+          const ny = x * 0.6 + y * 0.8;
+          x = nx;
+          y = ny;
+          freq *= 2.04;
+          amp *= 0.5;
+        }
+        return sum / norm;
+      }
+
+      function softRidge(x, y, octaves) {
+        let sum = 0;
+        let amp = 0.56;
+        let freq = 1;
+        let norm = 0;
+        for (let i = 0; i < octaves; i++) {
+          const n = 1 - Math.abs(noise(x * freq, y * freq));
+          sum += Math.pow(n, 1.55) * amp;
+          norm += amp;
+          const nx = x * 0.8 - y * 0.6;
+          const ny = x * 0.6 + y * 0.8;
+          x = nx;
+          y = ny;
+          freq *= 2.02;
+          amp *= 0.46;
+        }
+        return sum / norm;
+      }
+
+      /* ====================================================================
+       * 2. Debris Arc Profiles (20 / 120 / 500 Archived Runs)
+       *    - 20  -> ~100° arc span, airy & wispy with clear breaks
+       *    - 120 -> ~140° arc span, richer body & distinct luminous knots
+       *    - 500 -> ~180° half-ring, mature dense multi-filament accretion belt
+       * ==================================================================== */
+      const DEG = Math.PI / 180;
+      const ARC_CENTER_ANGLE = 13 * DEG; // ~3:26 o'clock -> 100° spans ~1:45 to ~5:05 (2–5 o'clock zone)
+
+      const ARC_PROFILES = {
+        20: {
+          count: 20,
+          spanDeg: 100,
+          halfSpan: 50 * DEG,
+          density: 0.84,
+          widthScale: 0.88,
+          filamentBoost: 0.88,
+          darkRimStrength: 0.80,
+          innerRimStrength: 0.82,
+          sceneAlpha: 0.50,
+          sceneEmberScale: 0.48,
+          sceneZoom: 1.0,
+          sceneCx: 344,
+          sceneCy: 332,
+          rifts: [
+            { u: -0.34, width: 0.145, depth: 0.91, tilt: 0.24 },
+            { u: 0.27, width: 0.135, depth: 0.88, tilt: -0.22 }
+          ],
+          knots: [
+            { u: -0.56, rn: -0.04, sx: 0.13, sr: 0.36, amp: 0.76, warm: 0.25 },
+            { u: -0.05, rn: 0.04, sx: 0.16, sr: 0.42, amp: 0.96, warm: 0.68 },
+            { u: 0.51, rn: -0.06, sx: 0.14, sr: 0.34, amp: 0.72, warm: 0.42 }
+          ],
+          dustCount: 240,
+          emberCount: 34,
+          seed: 31020
+        },
+        120: {
+          count: 120,
+          spanDeg: 140,
+          halfSpan: 70 * DEG,
+          density: 1.14,
+          widthScale: 1.02,
+          filamentBoost: 1.06,
+          darkRimStrength: 0.90,
+          innerRimStrength: 0.92,
+          sceneAlpha: 0.55,
+          sceneEmberScale: 0.52,
+          sceneZoom: 0.86,
+          sceneCx: 368,
+          sceneCy: 356,
+          rifts: [
+            { u: -0.46, width: 0.095, depth: 0.68, tilt: 0.22 },
+            { u: -0.07, width: 0.082, depth: 0.60, tilt: -0.18 },
+            { u: 0.38, width: 0.105, depth: 0.70, tilt: 0.20 }
+          ],
+          knots: [
+            { u: -0.68, rn: -0.02, sx: 0.11, sr: 0.34, amp: 0.80, warm: 0.28 },
+            { u: -0.26, rn: 0.05, sx: 0.13, sr: 0.40, amp: 1.00, warm: 0.72 },
+            { u: 0.12, rn: -0.05, sx: 0.12, sr: 0.38, amp: 0.94, warm: 0.50 },
+            { u: 0.58, rn: 0.04, sx: 0.13, sr: 0.36, amp: 0.86, warm: 0.64 }
+          ],
+          dustCount: 460,
+          emberCount: 68,
+          seed: 31120
+        },
+        500: {
+          count: 500,
+          spanDeg: 180,
+          halfSpan: 90 * DEG,
+          density: 1.44,
+          widthScale: 1.15,
+          filamentBoost: 1.26,
+          darkRimStrength: 0.96,
+          innerRimStrength: 1.00,
+          sceneAlpha: 0.59,
+          sceneEmberScale: 0.56,
+          sceneZoom: 0.74,
+          sceneCx: 382,
+          sceneCy: 380,
+          rifts: [
+            { u: -0.62, width: 0.070, depth: 0.58, tilt: 0.18 },
+            { u: -0.24, width: 0.068, depth: 0.54, tilt: -0.20 },
+            { u: 0.16, width: 0.065, depth: 0.50, tilt: 0.16 },
+            { u: 0.56, width: 0.078, depth: 0.60, tilt: -0.18 }
+          ],
+          knots: [
+            { u: -0.78, rn: 0.02, sx: 0.09, sr: 0.36, amp: 0.86, warm: 0.32 },
+            { u: -0.44, rn: -0.05, sx: 0.10, sr: 0.40, amp: 1.04, warm: 0.75 },
+            { u: -0.06, rn: 0.06, sx: 0.11, sr: 0.42, amp: 1.08, warm: 0.58 },
+            { u: 0.32, rn: -0.04, sx: 0.10, sr: 0.38, amp: 0.98, warm: 0.72 },
+            { u: 0.71, rn: 0.03, sx: 0.10, sr: 0.34, amp: 0.84, warm: 0.40 }
+          ],
+          dustCount: 780,
+          emberCount: 112,
+          seed: 31500
+        }
+      };
+
+      /* ====================================================================
+       * 3. Unified Volumetric Arc Field Evaluator
+       *    Computes 6 physical nebula components at polar offset (dTheta, dr):
+       *      1) Outer atmospheric halo (soft wide outer decay)
+       *      2) Sculpted dust body (density / thickness / rift modulation)
+       *      3) Keplerian shear filaments
+       *      4) Inner dark dust absorption rim (Bok shadow wall)
+       *      5) Star-lit backlit inner edge glow
+       *      6) Localized luminous stardust knots
+       * ==================================================================== */
+      function evaluateArcSample(dTheta, dr, profile, highDetail) {
+        const halfSpan = profile.halfSpan;
+        const u = dTheta / halfSpan; // [-1, 1] inside nominal span
+        if (Math.abs(u) > 1.18 || dr < -1.25 || dr > 1.55) return null;
+
+        // Low-frequency organic thickness & centerline undulation along the arc
+        const thickNoise = 0.5 + 0.5 * fbm(dTheta * 2.3 + 1.9, 2.7, 3);
+        const thickWave = 0.14 * Math.sin(dTheta * 5.6 + 0.9) + 0.09 * Math.cos(dTheta * 9.2 - 1.1);
+        const localWidth = clamp((0.68 + 0.44 * thickNoise + thickWave) * profile.widthScale, 0.44, 1.48);
+
+        // Centerline gentle radial meander
+        const centerShift = 0.11 * fbm(dTheta * 2.1 - 3.4, 5.2, 2);
+        const rn = (dr - centerShift) / localWidth;
+
+        // Asymmetric wispy tip feathering (trailing +u tail slightly longer & more fragmented)
+        const tipWarp = 0.14 * fbm(dr * 2.4 + 3.1, u * 1.9 - 1.2, 2);
+        const effAbsU = Math.abs(u) + (u > 0 ? -0.03 : 0.01) + tipWarp;
+        const angEnv = smoothstep(1.06, 0.46, effAbsU);
+        if (angEnv <= 0.002) return null;
+
+        // Asymmetric radial envelope: sharper inner edge, wide feathered outer glow
+        const innerCut = smoothstep(-0.92, -0.22, rn);
+        const outerCore = smoothstep(1.16, 0.06, rn);
+        const outerHalo = smoothstep(1.52, -0.08, rn);
+        const innerHalo = smoothstep(-1.12, -0.32, rn);
+        if (outerHalo * innerHalo <= 0.002) return null;
+
+        // Natural tidal rifts / breaks (never a uniform ribbon)
+        let riftFactor = 1.0;
+        for (let i = 0; i < profile.rifts.length; i++) {
+          const rf = profile.rifts[i];
+          const du = (u - rf.u) + rn * rf.tilt * 0.24;
+          const g = Math.exp(-(du * du) / (2 * rf.width * rf.width));
+          riftFactor *= 1 - rf.depth * g;
+        }
+        // Subtle secondary micro-pinches
+        const microPinch = 0.78 + 0.22 * (0.5 + 0.5 * fbm(dTheta * 5.2 + 8.3, rn * 1.4 - 2.1, 2));
+        const beltMask = angEnv * innerCut * outerCore * riftFactor * microPinch;
+
+        // 2-stage domain warping stretched along orbital shear direction (theta)
+        const st = dTheta * 3.2;
+        const sr = rn * 1.95;
+        const qx = fbm(st * 0.92 + 2.3, sr * 0.92 + 6.7, 3);
+        const qy = fbm(st * 0.92 + 7.9, sr * 0.92 - 1.4, 3);
+
+        const wx = fbm(st * 1.32 + 0.88 * qx - 3.1, sr * 1.32 + 0.88 * qy + 2.8, 3);
+        const wy = fbm(st * 1.32 + 0.88 * qx + 4.4, sr * 1.32 + 0.88 * qy - 5.2, 3);
+
+        const sx = st + 0.44 * wx;
+        const sy = sr + 0.26 * wy;
+
+        // Multi-scale cosmic cloud density + powdery dust grain
+        const billowLarge = 0.5 + 0.5 * fbm(sx * 1.18 + 0.6, sy * 1.26 - 0.8, 4);
+        const billowMid = 0.5 + 0.5 * fbm(sx * 2.45 - 4.1, sy * 2.55 + 3.2, 3);
+        const dustGrain = highDetail
+          ? 0.5 + 0.5 * fbm(sx * 7.8 + 1.9, sy * 8.4 - 2.3, 3)
+          : 0.5 + 0.5 * fbm(sx * 5.4 + 1.9, sy * 5.8 - 2.3, 2);
+
+        // Anisotropic Keplerian shear ridges (elongated along arc)
+        const shearRidge = softRidge(sx * 1.42 + 0.28 * wx, sy * 2.55 + 0.24 * wy, 3);
+
+        /* ---- Component 1: Outer Atmospheric Halo (soft wide outer decay) ---- */
+        const haloEnv = angEnv * innerHalo * outerHalo * (0.28 + 0.72 * riftFactor);
+        const haloCloud = clamp(billowLarge * 0.64 + billowMid * 0.28 + dustGrain * 0.08, 0, 1);
+        const haloVal = clamp(Math.pow(haloCloud, 1.08) * haloEnv * (0.52 + 0.30 * profile.density), 0, 1);
+
+        /* ---- Component 2: Sculpted Main Dust Body ---- */
+        const bodyCloud = clamp(billowLarge * 0.52 + billowMid * 0.36 + dustGrain * 0.16 - 0.08, 0, 1);
+        const bodyVal = clamp(Math.pow(bodyCloud, 1.18) * beltMask * (0.68 + 0.34 * profile.density), 0, 1);
+
+        /* ---- Component 3: Luminous Shear Filaments ---- */
+        const filRidge = Math.pow(clamp(shearRidge * (0.58 + 0.52 * billowMid) - 0.27, 0, 1), 1.95);
+        const filVal = clamp(filRidge * angEnv * innerCut * outerHalo * (0.36 + 0.64 * riftFactor) * 1.55 * profile.filamentBoost, 0, 1);
+
+        /* ---- Component 4: Inner Dark Dust Absorption Rim (Bok shadow wall) ---- */
+        const innerWallPos = -0.44 + 0.13 * qy - 0.07 * wy;
+        const darkDist = Math.abs(rn - innerWallPos);
+        const darkBand = Math.exp(-(darkDist * darkDist) / (2 * 0.145 * 0.145));
+        const darkTex = clamp(0.45 + 0.55 * fbm(sx * 2.2 + 5.3, sy * 2.4 - 3.7, 3), 0, 1);
+        // Also weave subtle secondary dark dust pockets into the mid-belt
+        const midPocket = smoothstep(0.56, 0.84, 1 - billowMid) * smoothstep(0.55, 0.05, Math.abs(rn + 0.08)) * 0.42;
+        const darkVal = clamp(
+          (darkBand * darkTex * 1.08 + midPocket) *
+          angEnv * (0.35 + 0.65 * riftFactor) * profile.darkRimStrength,
+          0, 0.92
+        );
+
+        /* ---- Component 5: Illuminated Inner Edge (Grazing Starlight Rim) ---- */
+        // Sits immediately on the inner-facing lip of the dark dust wall
+        const rimPos = innerWallPos - 0.105;
+        const rimDist = Math.abs(rn - rimPos);
+        const rimSharp = Math.exp(-(rimDist * rimDist) / (2 * 0.056 * 0.056));
+        const rimSoft = Math.exp(-(rimDist * rimDist) / (2 * 0.135 * 0.135)) * 0.36;
+        const rimBreak = clamp(0.32 + 0.82 * shearRidge * (0.5 + 0.5 * billowMid), 0, 1);
+        const innerRimVal = clamp(
+          (rimSharp + rimSoft) * rimBreak * angEnv * (0.08 + 0.92 * riftFactor) * profile.innerRimStrength,
+          0, 1
+        );
+
+        /* ---- Component 6: Bright Stardust Knots ---- */
+        let knotVal = 0;
+        let knotWarm = 0;
+        for (let i = 0; i < profile.knots.length; i++) {
+          const k = profile.knots[i];
+          const ku = (u - k.u + 0.03 * qx) / k.sx;
+          const kr = (rn - k.rn + 0.09 * qy) / k.sr;
+          const kv = Math.exp(-(ku * ku + kr * kr) * 0.85) * k.amp;
+          if (kv > 0.005) {
+            knotVal += kv;
+            knotWarm += kv * k.warm;
+          }
+        }
+        const knotCloud = clamp(knotVal * (0.45 + 0.70 * billowMid + 0.25 * dustGrain) * angEnv * (0.42 + 0.58 * riftFactor), 0, 1.35);
+        const warmMix = knotVal > 0.001 ? clamp(knotWarm / knotVal, 0, 1) : 0.35;
+
+        // Subtle cool-to-plum hue shift along arc
+        const hueShift = clamp(0.5 + 0.45 * Math.sin(dTheta * 1.9 + 0.6) + 0.25 * qx, 0, 1);
+
+        return {
+          haloVal,
+          bodyVal,
+          filVal,
+          darkVal,
+          innerRimVal,
+          knotCloud,
+          warmMix,
+          hueShift,
+          dustGrain
+        };
+      }
+
+      /* ====================================================================
+       * 4. Offscreen Multi-Layer Baking for Smooth 60fps Differential Drift
+       * ==================================================================== */
+      function createCanvas(w, h) {
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        return c;
+      }
+
+      /**
+       * Bakes a complete curved debris arc into 3 separate polar-centered layers:
+       *  - baseLayer: outer halo + sculpted dust body + dark inner dust wall
+       *  - flowLayer: Keplerian shear filaments + stardust knots (drifts slowly!)
+       *  - rimLayer:  star-lit backlit inner edge (ultra-slow shimmer!)
+       * Center of curvature is located at (ox, oy) inside the (texW x texH) bitmap.
+       */
+      function bakeArcTextures(profile, cfg) {
+        const { texW, texH, ox, oy, rMid, rHalfWidth, centerAngle, highDetail } = cfg;
+
+        const baseC = createCanvas(texW, texH);
+        const flowC = createCanvas(texW, texH);
+        const rimC = createCanvas(texW, texH);
+
+        const baseCtx = baseC.getContext("2d");
+        const flowCtx = flowC.getContext("2d");
+        const rimCtx = rimC.getContext("2d");
+
+        const baseImg = baseCtx.createImageData(texW, texH);
+        const flowImg = flowCtx.createImageData(texW, texH);
+        const rimImg = rimCtx.createImageData(texW, texH);
+
+        const bd = baseImg.data;
+        const fd = flowImg.data;
+        const rd = rimImg.data;
+
+        const rMin = rMid - rHalfWidth * 1.28;
+        const rMax = rMid + rHalfWidth * 1.56;
+        const rMin2 = rMin * rMin;
+        const rMax2 = rMax * rMax;
+        const maxDTheta = profile.halfSpan * 1.18;
+
+        for (let py = 0; py < texH; py++) {
+          const dy = py - oy;
+          for (let px = 0; px < texW; px++) {
+            const dx = px - ox;
+            const r2 = dx * dx + dy * dy;
+            if (r2 < rMin2 || r2 > rMax2) continue;
+
+            const ang = Math.atan2(dy, dx);
+            let dTheta = ang - centerAngle;
+            if (dTheta > Math.PI) dTheta -= Math.PI * 2;
+            if (dTheta < -Math.PI) dTheta += Math.PI * 2;
+            if (Math.abs(dTheta) > maxDTheta) continue;
+
+            const r = Math.sqrt(r2);
+            const dr = (r - rMid) / rHalfWidth;
+            const sample = evaluateArcSample(dTheta, dr, profile, highDetail);
+            if (!sample) continue;
+
+            const idx = (py * texW + px) * 4;
+            const {
+              haloVal,
+              bodyVal,
+              filVal,
+              darkVal,
+              innerRimVal,
+              knotCloud,
+              warmMix,
+              hueShift,
+              dustGrain
+            } = sample;
+
+            // ---- Base Layer: Outer Halo + Sculpted Body - Dark Dust Wall Occlusion ----
+            // Desaturated cosmic slate-indigo -> astral cerulean -> quiet plum-blue
+            const hR = 26 + hueShift * 34 + haloVal * 22;
+            const hG = 44 + (1 - hueShift) * 28 + haloVal * 26;
+            const hB = 78 + (1 - hueShift) * 32 + hueShift * 16 + haloVal * 32;
+
+            const bR = 58 + bodyVal * 58 + hueShift * 24 + dustGrain * 14;
+            const bG = 94 + bodyVal * 72 + (1 - hueShift) * 20 + dustGrain * 14;
+            const bB = 132 + bodyVal * 74 + dustGrain * 16;
+
+            const cloudA = clamp(haloVal * 0.74 + bodyVal * 0.84, 0, 0.95);
+            if (cloudA > 0.002 || darkVal > 0.005) {
+              const mixB = clamp(bodyVal / (bodyVal + haloVal * 0.70 + 0.001), 0, 1);
+              let outR = lerp(hR, bR, mixB);
+              let outG = lerp(hG, bG, mixB);
+              let outB = lerp(hB, bB, mixB);
+
+              // Carve the dark absorption wall along the inner flank (deep obsidian #05070c)
+              const occ = clamp(darkVal * 0.90, 0, 0.92);
+              outR = lerp(outR, 4, occ);
+              outG = lerp(outG, 6, occ);
+              outB = lerp(outB, 12, occ);
+
+              const finalA = clamp(Math.max(cloudA, darkVal * 0.78), 0, 0.95);
+              bd[idx] = clamp(outR, 0, 255);
+              bd[idx + 1] = clamp(outG, 0, 255);
+              bd[idx + 2] = clamp(outB, 0, 255);
+              bd[idx + 3] = Math.round(finalA * 255);
+            }
+
+            // ---- Flow Layer: Shear Filaments + Bright Stardust Knots ----
+            const fA = clamp(filVal * 0.56 + knotCloud * 0.62, 0, 0.92);
+            if (fA > 0.004) {
+              const kShare = clamp(knotCloud / (knotCloud + filVal + 0.001), 0, 1);
+              // Cool frost-blue filaments blended with antique champagne/warm rose stardust knots
+              const filR = 112 + hueShift * 36 + filVal * 32;
+              const filG = 148 + (1 - hueShift) * 20 + filVal * 26;
+              const filB = 188 + filVal * 24;
+
+              const knR = lerp(146, 214, warmMix) + knotCloud * 18;
+              const knG = lerp(176, 174, warmMix) + knotCloud * 18;
+              const knB = lerp(212, 148, warmMix) + knotCloud * 14;
+
+              // Gently mask flow slightly behind the darkest core of the dust wall
+              const flowOcc = 1 - darkVal * 0.42;
+              fd[idx] = clamp(lerp(filR, knR, kShare), 0, 255);
+              fd[idx + 1] = clamp(lerp(filG, knG, kShare), 0, 255);
+              fd[idx + 2] = clamp(lerp(filB, knB, kShare), 0, 255);
+              fd[idx + 3] = Math.round(clamp(fA * flowOcc, 0, 0.92) * 255);
+            }
+
+            // ---- Inner Rim Layer: Star-Lit Illuminated Inner Edge ----
+            if (innerRimVal > 0.006) {
+              const rimWarm = clamp(0.45 + 0.35 * Math.cos(dTheta * 2.6) + 0.2 * warmMix, 0, 1);
+              const rR = lerp(152, 218, rimWarm);
+              const rG = lerp(186, 194, rimWarm);
+              const rB = lerp(218, 164, rimWarm);
+              rd[idx] = clamp(rR, 0, 255);
+              rd[idx + 1] = clamp(rG, 0, 255);
+              rd[idx + 2] = clamp(rB, 0, 255);
+              rd[idx + 3] = Math.round(clamp(innerRimVal * 0.72, 0, 0.86) * 255);
+            }
+          }
+        }
+
+        baseCtx.putImageData(baseImg, 0, 0);
+        flowCtx.putImageData(flowImg, 0, 0);
+        rimCtx.putImageData(rimImg, 0, 0);
+
+        return { baseC, flowC, rimC, cfg };
+      }
+
+      /* ====================================================================
+       * 5. Deterministic Particle Field Generator (Fine Dust + Glowing Embers)
+       *    Particles obey the exact same thickness, rift, and knot distribution
+       *    and drift slowly along theta with slight Keplerian shear.
+       * ==================================================================== */
+      function buildArcParticles(profile) {
+        const rand = mulberry32(profile.seed);
+        const dust = [];
+        const embers = [];
+
+        const coolPalette = [
+          [166, 198, 228],
+          [194, 214, 236],
+          [136, 174, 208],
+          [212, 194, 174],
+          [184, 196, 218]
+        ];
+        const emberPalette = [
+          [232, 240, 252],
+          [184, 214, 242],
+          [236, 204, 168],
+          [218, 186, 196]
+        ];
+
+        // Rejection-sampled fine cosmic dust grains weighted by belt structure
+        let guard = 0;
+        while (dust.length < profile.dustCount && guard < profile.dustCount * 12) {
+          guard++;
+          const u = (rand() * 2 - 1) * 1.04;
+          const dTheta = u * profile.halfSpan;
+          // Skewed radial distribution: denser near inner-mid ridge, tapering outward
+          const rn = (rand() + rand() - 1) * 1.08 + 0.08;
+          const env = smoothstep(1.06, 0.42, Math.abs(u)) * smoothstep(-0.88, -0.25, rn) * smoothstep(1.22, 0.05, rn);
+
+          let rift = 1;
+          for (let i = 0; i < profile.rifts.length; i++) {
+            const rf = profile.rifts[i];
+            const du = (u - rf.u) + rn * rf.tilt * 0.24;
+            rift *= 1 - rf.depth * 0.72 * Math.exp(-(du * du) / (2 * rf.width * rf.width));
+          }
+          if (rand() > env * rift * 1.15) continue;
+
+          const col = coolPalette[(rand() * coolPalette.length) | 0];
+          // Inner particles drift slightly faster (Keplerian shear!)
+          const kepler = 1.0 - rn * 0.22;
+          dust.push({
+            u,
+            dr: rn * profile.widthScale,
+            size: 0.48 + rand() * 0.78,
+            alpha: 0.20 + rand() * 0.46,
+            color: col,
+            speed: (0.0055 + rand() * 0.0055) * kepler,
+            phase: rand() * Math.PI * 2,
+            twinkle: 0.35 + rand() * 0.75
+          });
+        }
+
+        // Luminous stardust embers clustered preferentially in knots + along illuminated inner edge
+        for (let i = 0; i < profile.emberCount; i++) {
+          let u, rn, isKnot = false;
+          if (i < profile.emberCount * 0.62) {
+            const k = profile.knots[i % profile.knots.length];
+            u = k.u + (rand() + rand() - 1) * k.sx * 1.35;
+            rn = k.rn + (rand() + rand() - 1) * k.sr * 0.95;
+            isKnot = true;
+          } else if (i < profile.emberCount * 0.84) {
+            // Grazing inner-rim motes
+            u = (rand() * 2 - 1) * 0.82;
+            rn = -0.52 + (rand() - 0.5) * 0.16;
+          } else {
+            // Scattered outer halo wisps
+            u = (rand() * 2 - 1) * 0.92;
+            rn = 0.25 + rand() * 0.72;
+          }
+
+          const col = emberPalette[(rand() * emberPalette.length) | 0];
+          const isHero = isKnot && rand() < 0.26;
+          const kepler = 1.0 - rn * 0.24;
+          embers.push({
+            u: clamp(u, -0.98, 0.98),
+            dr: rn * profile.widthScale,
+            r: isHero ? 1.15 + rand() * 0.45 : 0.62 + rand() * 0.48,
+            glow: isHero ? 4.4 + rand() * 2.6 : 2.0 + rand() * 1.8,
+            alpha: isHero ? 0.72 + rand() * 0.18 : 0.36 + rand() * 0.32,
+            color: col,
+            speed: (0.0068 + rand() * 0.0052) * kepler,
+            phase: rand() * Math.PI * 2,
+            twinkle: 0.45 + rand() * 0.85,
+            isHero
+          });
+        }
+
+        return { dust, embers };
+      }
+
+      /* ====================================================================
+       * 6. Bake Assets (Instant Startup for Active 20 + All 3 Minis, Deferred Warm for 120/500)
+       * ==================================================================== */
+      const bakedFull = {};
+      const bakedMini = {};
+      const bakedMacro = {};
+      const particlesByCount = {};
+
+      function getFullBaked(cnt) {
+        if (!bakedFull[cnt]) {
+          // Generous curvature origin (ox=92) ensures even 180° half-ring (500) has zero tip clipping
+          bakedFull[cnt] = bakeArcTextures(ARC_PROFILES[cnt], {
+            texW: 368,
+            texH: 560,
+            ox: 92,
+            oy: 280,
+            rMid: 208,
+            rHalfWidth: 27,
+            centerAngle: 0,
+            highDetail: false
+          });
+        }
+        return bakedFull[cnt];
+      }
+
+      // Dedicated ultra-crisp 3.6x macro cross-section bake for Closeup 2
+      function bakeMacroPatch(profile) {
+        const W = 468;
+        const H = 180;
+        const baseC = createCanvas(W, H);
+        const flowC = createCanvas(W, H);
+        const rimC = createCanvas(W, H);
+
+        const baseCtx = baseC.getContext("2d");
+        const flowCtx = flowC.getContext("2d");
+        const rimCtx = rimC.getContext("2d");
+
+        const baseImg = baseCtx.createImageData(W, H);
+        const flowImg = flowCtx.createImageData(W, H);
+        const rimImg = rimCtx.createImageData(W, H);
+
+        const bd = baseImg.data;
+        const fd = flowImg.data;
+        const rd = rimImg.data;
+
+        // Place curvature center far below the macro frame so the arc gently sweeps across horizontally:
+        // Bottom = inner side (towards host star -> dark dust rim + star-lit inner edge)
+        // Top    = outer side (soft outer glow decaying into deep space)
+        const ox = W * 0.5;
+        const oy = 864;
+        const rMid = 772;
+        const rHalfWidth = 52;
+        const focusU = profile.count === 20 ? -0.10 : profile.count === 120 ? -0.18 : -0.12;
+        const focusAngleOffset = focusU * profile.halfSpan;
+
+        for (let py = 0; py < H; py++) {
+          const dy = py - oy;
+          for (let px = 0; px < W; px++) {
+            const dx = px - ox;
+            const r = Math.hypot(dx, dy);
+            const localAng = Math.atan2(dy, dx) + Math.PI * 0.5;
+            const dTheta = localAng * 1.45 + focusAngleOffset;
+            const dr = (r - rMid) / rHalfWidth;
+
+            const sample = evaluateArcSample(dTheta, dr, profile, true);
+            if (!sample) continue;
+
+            const fineSpec = 0.5 + 0.5 * fbm(px * 0.105 + 11.2, py * 0.105 - 4.7, 3);
+            const microGrain = 0.84 + 0.34 * fineSpec;
+
+            const idx = (py * W + px) * 4;
+            const {
+              haloVal,
+              bodyVal,
+              filVal,
+              darkVal,
+              innerRimVal,
+              knotCloud,
+              warmMix,
+              hueShift,
+              dustGrain
+            } = sample;
+
+            const hR = 26 + hueShift * 34 + haloVal * 22;
+            const hG = 44 + (1 - hueShift) * 28 + haloVal * 26;
+            const hB = 78 + (1 - hueShift) * 32 + hueShift * 16 + haloVal * 32;
+
+            const bR = (60 + bodyVal * 60 + hueShift * 24 + dustGrain * 16) * microGrain;
+            const bG = (96 + bodyVal * 74 + (1 - hueShift) * 20 + dustGrain * 16) * microGrain;
+            const bB = (136 + bodyVal * 76 + dustGrain * 18) * microGrain;
+
+            const cloudA = clamp((haloVal * 0.74 + bodyVal * 0.86) * (0.9 + 0.18 * fineSpec), 0, 0.96);
+            if (cloudA > 0.002 || darkVal > 0.005) {
+              const mixB = clamp(bodyVal / (bodyVal + haloVal * 0.68 + 0.001), 0, 1);
+              let outR = lerp(hR, bR, mixB);
+              let outG = lerp(hG, bG, mixB);
+              let outB = lerp(hB, bB, mixB);
+
+              const occ = clamp(darkVal * 0.93, 0, 0.95);
+              outR = lerp(outR, 4, occ);
+              outG = lerp(outG, 6, occ);
+              outB = lerp(outB, 12, occ);
+
+              const finalA = clamp(Math.max(cloudA, darkVal * 0.84), 0, 0.96);
+              bd[idx] = clamp(outR, 0, 255);
+              bd[idx + 1] = clamp(outG, 0, 255);
+              bd[idx + 2] = clamp(outB, 0, 255);
+              bd[idx + 3] = Math.round(finalA * 255);
+            }
+
+            const fA = clamp((filVal * 0.64 + knotCloud * 0.70) * (0.88 + 0.24 * fineSpec), 0, 0.94);
+            if (fA > 0.004) {
+              const kShare = clamp(knotCloud / (knotCloud + filVal + 0.001), 0, 1);
+              const filR = 122 + hueShift * 38 + filVal * 34;
+              const filG = 160 + (1 - hueShift) * 22 + filVal * 28;
+              const filB = 200 + filVal * 24;
+
+              const knR = lerp(156, 228, warmMix) + knotCloud * 18;
+              const knG = lerp(186, 184, warmMix) + knotCloud * 18;
+              const knB = lerp(220, 154, warmMix) + knotCloud * 14;
+
+              const flowOcc = 1 - darkVal * 0.44;
+              fd[idx] = clamp(lerp(filR, knR, kShare), 0, 255);
+              fd[idx + 1] = clamp(lerp(filG, knG, kShare), 0, 255);
+              fd[idx + 2] = clamp(lerp(filB, knB, kShare), 0, 255);
+              fd[idx + 3] = Math.round(clamp(fA * flowOcc, 0, 0.94) * 255);
+            }
+
+            if (innerRimVal > 0.005) {
+              const rimWarm = clamp(0.48 + 0.32 * Math.cos(dTheta * 2.6) + 0.2 * warmMix, 0, 1);
+              const rR = lerp(158, 230, rimWarm);
+              const rG = lerp(194, 202, rimWarm);
+              const rB = lerp(226, 170, rimWarm);
+              rd[idx] = clamp(rR, 0, 255);
+              rd[idx + 1] = clamp(rG, 0, 255);
+              rd[idx + 2] = clamp(rB, 0, 255);
+              rd[idx + 3] = Math.round(clamp(innerRimVal * 0.82 * (0.86 + 0.24 * fineSpec), 0, 0.92) * 255);
+            }
+          }
+        }
+
+        baseCtx.putImageData(baseImg, 0, 0);
+        flowCtx.putImageData(flowImg, 0, 0);
+        rimCtx.putImageData(rimImg, 0, 0);
+
+        const rand = mulberry32(profile.seed + 777);
+        const macroParticles = [];
+        const pCount = Math.round(210 + profile.density * 140);
+        const cols = [
+          [228, 238, 252],
+          [178, 212, 240],
+          [232, 200, 164],
+          [194, 206, 226],
+          [214, 184, 196]
+        ];
+        for (let i = 0; i < pCount; i++) {
+          const xFrac = rand();
+          const px = xFrac * W;
+          const dx = px - ox;
+          const curveY = oy - Math.sqrt(Math.max(1, rMid * rMid - dx * dx));
+          const rn = (rand() + rand() - 1) * 1.15;
+          const py = curveY - rn * rHalfWidth;
+          if (py < 4 || py > H - 4) continue;
+          const isSpark = rand() < 0.17;
+          const isInnerRim = Math.abs(rn + 0.52) < 0.14;
+          macroParticles.push({
+            x: px,
+            rn,
+            size: isSpark ? 0.92 + rand() * 0.80 : 0.40 + rand() * 0.62,
+            glow: isSpark ? 3.0 + rand() * 3.2 : 0,
+            alpha: isSpark ? 0.52 + rand() * 0.36 : (isInnerRim ? 0.34 : 0.20) + rand() * 0.32,
+            color: cols[(rand() * cols.length) | 0],
+            speed: (6.0 + rand() * 7.0) * (1 - rn * 0.28),
+            phase: rand() * Math.PI * 2,
+            twinkle: 0.45 + rand() * 0.9,
+            isSpark
+          });
+        }
+
+        return { baseC, flowC, rimC, W, H, ox, oy, rMid, rHalfWidth, focusU, macroParticles };
+      }
+
+      function getMacroBaked(cnt) {
+        if (!bakedMacro[cnt]) {
+          bakedMacro[cnt] = bakeMacroPatch(ARC_PROFILES[cnt]);
+        }
+        return bakedMacro[cnt];
+      }
+
+      // Immediately bake particles + all 3 minis + active 20 full/macro so first frame paints fast
+      [20, 120, 500].forEach((cnt) => {
+        particlesByCount[cnt] = buildArcParticles(ARC_PROFILES[cnt]);
+        bakedMini[cnt] = bakeArcTextures(ARC_PROFILES[cnt], {
+          texW: 196,
+          texH: 196,
+          ox: 74,
+          oy: 98,
+          rMid: 68,
+          rHalfWidth: 11.5,
+          centerAngle: 0,
+          highDetail: false
+        });
+      });
+      getFullBaked(20);
+      getMacroBaked(20);
+
+      // Background warm-up of 120 & 500 after initial render so switching is zero-latency
+      setTimeout(() => { getFullBaked(120); getMacroBaked(120); }, 60);
+      setTimeout(() => { getFullBaked(500); getMacroBaked(500); }, 160);
+
+      /* ====================================================================
+       * 7. Shared Debris Arc Renderer (Draws Textured Layers + Drifting Dust + Label)
+       * ==================================================================== */
+      function drawDebrisArc(ctx, opts) {
+        const {
+          profile,
+          baked,
+          particles,
+          cx,
+          cy,
+          rMid,
+          rHalfWidth,
+          centerAngle,
+          t,
+          masterAlpha,
+          emberScale,
+          particleScale,
+          showLabel,
+          labelSize,
+          labelAlpha
+        } = opts;
+
+        const scale = rMid / baked.cfg.rMid;
+        const drawW = baked.cfg.texW * scale;
+        const drawH = baked.cfg.texH * scale;
+        const offX = -baked.cfg.ox * scale;
+        const offY = -baked.cfg.oy * scale;
+
+        // Ultra-slow meditative tangential drift (Keplerian flow along the arc)
+        const slowDrift = Math.sin(t * 0.16) * 0.012;
+        const flowDrift = Math.sin(t * 0.22 + 0.8) * 0.018;
+        const rimBreath = 0.88 + 0.12 * Math.sin(t * 0.48 + 0.4);
+
+        ctx.save();
+        ctx.translate(cx, cy);
+
+        // Layer 1 + 2 + 4: Outer Halo + Sculpted Body + Dark Dust Inner Wall
+        ctx.save();
+        ctx.rotate(centerAngle + slowDrift * 0.45);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.globalAlpha = masterAlpha;
+        ctx.drawImage(baked.baseC, offX, offY, drawW, drawH);
+        ctx.restore();
+
+        // Layer 3 + 5: Shear Filaments + Luminous Stardust Knots (gentle differential flow)
+        ctx.save();
+        ctx.rotate(centerAngle + flowDrift);
+        ctx.globalCompositeOperation = "screen";
+        ctx.globalAlpha = masterAlpha * 0.94;
+        ctx.drawImage(baked.flowC, offX, offY, drawW, drawH);
+        ctx.restore();
+
+        // Subtle second filament whisper for luminous knot depth
+        ctx.save();
+        ctx.rotate(centerAngle - slowDrift * 0.65);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = masterAlpha * 0.16 * emberScale;
+        ctx.drawImage(baked.flowC, offX, offY, drawW, drawH);
+        ctx.restore();
+
+        // Layer 4b: Star-Lit Illuminated Inner Edge
+        ctx.save();
+        ctx.rotate(centerAngle + slowDrift * 0.25);
+        ctx.globalCompositeOperation = "screen";
+        ctx.globalAlpha = masterAlpha * 0.88 * rimBreath;
+        ctx.drawImage(baked.rimC, offX, offY, drawW, drawH);
+        ctx.restore();
+
+        // Layer 6: Fine Dust Grains & Glimmering Archive Embers (tangential wrapping drift!)
+        const halfSpan = profile.halfSpan;
+        ctx.save();
+        ctx.globalCompositeOperation = "screen";
+        for (let i = 0; i < particles.dust.length; i++) {
+          const p = particles.dust[i];
+          // Slow continuous drift along the arc, softly wrapping with end fade
+          let u = p.u + t * p.speed;
+          u = ((((u + 1.04) % 2.08) + 2.08) % 2.08) - 1.04;
+          const endFade = smoothstep(1.04, 0.62, Math.abs(u));
+          if (endFade <= 0.02) continue;
+
+          const ang = centerAngle + u * halfSpan;
+          const rad = rMid + p.dr * rHalfWidth;
+          const px = Math.cos(ang) * rad;
+          const py = Math.sin(ang) * rad;
+
+          const tw = 0.78 + 0.22 * Math.sin(t * p.twinkle + p.phase);
+          const a = p.alpha * tw * endFade * masterAlpha * 0.92;
+          if (a < 0.02) continue;
+
+          const [r, g, b] = p.color;
+          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+          const sz = Math.max(0.55, p.size * particleScale);
+          ctx.beginPath();
+          ctx.arc(px, py, sz, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Embers with soft micro halo
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        for (let i = 0; i < particles.embers.length; i++) {
+          const e = particles.embers[i];
+          let u = e.u + t * e.speed;
+          u = ((((u + 1.0) % 2.0) + 2.0) % 2.0) - 1.0;
+          const endFade = smoothstep(1.0, 0.58, Math.abs(u));
+          if (endFade <= 0.02) continue;
+
+          const ang = centerAngle + u * halfSpan;
+          const rad = rMid + e.dr * rHalfWidth;
+          const px = Math.cos(ang) * rad;
+          const py = Math.sin(ang) * rad;
+
+          const tw = 0.70 + 0.30 * Math.sin(t * e.twinkle + e.phase);
+          const a = e.alpha * tw * endFade * masterAlpha * emberScale;
+          if (a < 0.02) continue;
+
+          const [r, g, b] = e.color;
+          const glowR = Math.max(1.5, e.glow * particleScale);
+          const coreR = Math.max(0.45, e.r * particleScale);
+
+          const grad = ctx.createRadialGradient(px, py, 0, px, py, glowR);
+          grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(a * 0.80).toFixed(3)})`);
+          grad.addColorStop(0.38, `rgba(${r}, ${g}, ${b}, ${(a * 0.24).toFixed(3)})`);
+          grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(px, py, glowR, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = `rgba(244, 249, 255, ${Math.min(0.9, a * 1.05).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(px, py, coreR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Layer 7: Understated Clear Numeric Count Label (20 / 120 / 500)
+        if (showLabel) {
+          const labelAngle = centerAngle - 0.04;
+          const labelR = rMid + rHalfWidth * 0.04;
+          const lx = Math.cos(labelAngle) * labelR;
+          const ly = Math.sin(labelAngle) * labelR;
+
+          // Subtle dark optical cushion behind digits so numbers stay legible with zero hard box
+          const cushionR = labelSize * 1.45;
+          const cushion = ctx.createRadialGradient(lx, ly, 0, lx, ly, cushionR);
+          cushion.addColorStop(0, "rgba(8, 11, 17, 0.44)");
+          cushion.addColorStop(0.6, "rgba(8, 11, 17, 0.16)");
+          cushion.addColorStop(1, "rgba(8, 11, 17, 0)");
+          ctx.fillStyle = cushion;
+          ctx.beginPath();
+          ctx.arc(lx, ly, cushionR, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.save();
+          ctx.font = `500 ${labelSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.shadowColor = "rgba(5, 8, 14, 0.92)";
+          ctx.shadowBlur = labelSize * 0.42;
+          ctx.fillStyle = `rgba(216, 229, 246, ${labelAlpha.toFixed(3)})`;
+          ctx.fillText(String(profile.count), lx, ly);
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+
+      /* ====================================================================
+       * 8. Galaxy Scene Elements (Gravity-Well Grid, Host Star, Session Planets, Green Run Rings)
+       * ==================================================================== */
+      const SESSION_PLANETS = [
+        { angle: -146 * DEG, diam: 24, orbitR: 108, speed: 0.018 },
+        { angle: -72 * DEG,  diam: 22, orbitR: 108, speed: 0.018 },
+        { angle: 16 * DEG,   diam: 28, orbitR: 108, speed: 0.018 },
+        { angle: 102 * DEG,  diam: 26, orbitR: 108, speed: 0.018 },
+        { angle: 164 * DEG,  diam: 23, orbitR: 108, speed: 0.018 }
+      ];
+
+      const RUN_PLANETS = [
+        {
+          angle: -44 * DEG,
+          diam: 26,
+          orbitR: 204,
+          speed: 0.012,
+          moons: [
+            { offset: 0.4, speed: 0.46, orbitR: 28, diam: 7.2, tint: "#6ee7b7" },
+            { offset: 3.55, speed: 0.34, orbitR: 35, diam: 5.8, tint: "#60a5fa" }
+          ]
+        },
+        {
+          angle: 128 * DEG,
+          diam: 26,
+          orbitR: 204,
+          speed: 0.012,
+          moons: []
+        }
+      ];
+
+      function drawAppleSilhouette(ctx, x, y, size, color) {
+        ctx.save();
+        ctx.translate(x, y);
+        const s = size / 16;
+        ctx.scale(s, s);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.ellipse(2.2, -9.8, 2.2, 3.6, 0.55, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(0, -5.2);
+        ctx.bezierCurveTo(-4.8, -6.8, -9.2, -3.2, -8.5, 2.4);
+        ctx.bezierCurveTo(-8.0, 6.8, -4.6, 10.2, -1.8, 9.6);
+        ctx.bezierCurveTo(-0.5, 9.3, 0.5, 9.3, 1.8, 9.6);
+        ctx.bezierCurveTo(4.6, 10.2, 7.6, 7.2, 8.4, 3.6);
+        ctx.bezierCurveTo(5.6, 2.4, 5.4, -1.8, 8.1, -3.3);
+        ctx.bezierCurveTo(6.6, -5.8, 3.2, -6.4, 0, -5.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawGravityDotGrid(ctx, w, h, wells) {
+        const step = 20;
+        ctx.save();
+        for (let gy = step * 0.5; gy < h; gy += step) {
+          for (let gx = step * 0.5; gx < w; gx += step) {
+            let ox = gx;
+            let oy = gy;
+            let boost = 0;
+
+            for (let i = 0; i < wells.length; i++) {
+              const wl = wells[i];
+              const dx = gx - wl.x;
+              const dy = gy - wl.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < wl.r2 && d2 > 4) {
+                const d = Math.sqrt(d2);
+                const k = 1 - d / wl.r;
+                const smooth = k * k * (3 - 2 * k);
+                // Gentle inward gravitational lensing pull
+                const pull = -wl.strength * smooth * (1 - smooth * 0.35);
+                ox += (dx / d) * pull;
+                oy += (dy / d) * pull;
+                boost = Math.max(boost, smooth * wl.alphaBoost);
+              }
+            }
+
+            const alpha = 0.115 + boost;
+            ctx.fillStyle = `rgba(148, 174, 212, ${alpha.toFixed(3)})`;
+            ctx.fillRect(ox - 0.75, oy - 0.75, 1.5, 1.5);
+          }
+        }
+        ctx.restore();
+      }
+
+      function drawCenterNodeStar(ctx, x, y, t) {
+        const r = 28; // Diameter = 56px
+        const breathe = 1 + 0.04 * Math.sin(t * 1.4);
+
+        // Soft ambient stellar corona
+        const corona = ctx.createRadialGradient(x, y, r * 0.7, x, y, r * 2.55 * breathe);
+        corona.addColorStop(0, "rgba(186, 210, 240, 0.16)");
+        corona.addColorStop(0.45, "rgba(128, 160, 204, 0.06)");
+        corona.addColorStop(1, "rgba(8, 11, 17, 0)");
+        ctx.fillStyle = corona;
+        ctx.beginPath();
+        ctx.arc(x, y, r * 2.55 * breathe, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Star disk body
+        const body = ctx.createRadialGradient(x - 8, y - 9, 4, x, y, r);
+        body.addColorStop(0, "#242e40");
+        body.addColorStop(0.68, "#141a26");
+        body.addColorStop(1, "#0d121c");
+        ctx.fillStyle = body;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle metallic outer rim
+        ctx.strokeStyle = "rgba(202, 218, 240, 0.42)";
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Inner micro specular ring
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.arc(x, y, r - 3.5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Apple silhouette (centered cleanly)
+        drawAppleSilhouette(ctx, x, y + 1, 20.5, "rgba(228, 236, 248, 0.88)");
+      }
+
+      function drawSessionPlanet(ctx, x, y, diam) {
+        const r = diam * 0.5;
+        // Soft muted grey sphere
+        const grad = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.15, x, y, r);
+        grad.addColorStop(0, "#505d72");
+        grad.addColorStop(0.65, "#2b3444");
+        grad.addColorStop(1, "#1a202c");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = "rgba(168, 184, 206, 0.32)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Quiet inner dot
+        ctx.fillStyle = "rgba(196, 208, 226, 0.24)";
+        ctx.beginPath();
+        ctx.arc(x, y, Math.max(2, r * 0.2), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      function drawGreenRunPlanet(ctx, x, y, diam, starX, starY, moons, t) {
+        const r = diam * 0.5; // 13px (diameter = 26px)
+        const pulse = 0.5 + 0.5 * Math.sin(t * 2.5 + x * 0.01);
+
+        // Subtle radial energy supply pulse traveling from host star to active Run planet
+        const energyT = (t * 0.28 + (x > starX ? 0 : 0.5)) % 1;
+        const ex = lerp(starX, x, 0.18 + energyT * 0.72);
+        const ey = lerp(starY, y, 0.18 + energyT * 0.72);
+        const eAlpha = Math.sin(energyT * Math.PI) * 0.42;
+        ctx.save();
+        ctx.strokeStyle = "rgba(46, 229, 157, 0.09)";
+        ctx.lineWidth = 0.85;
+        ctx.setLineDash([2.5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(starX, starY);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const eGrad = ctx.createRadialGradient(ex, ey, 0, ex, ey, 5);
+        eGrad.addColorStop(0, `rgba(110, 231, 183, ${eAlpha.toFixed(3)})`);
+        eGrad.addColorStop(1, "rgba(46, 229, 157, 0)");
+        ctx.fillStyle = eGrad;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Primary emerald breathing halo (focal magnet!)
+        const outerR = r * (2.65 + pulse * 0.34);
+        const aura = ctx.createRadialGradient(x, y, r * 0.45, x, y, outerR);
+        aura.addColorStop(0, `rgba(46, 229, 157, ${(0.34 + pulse * 0.10).toFixed(3)})`);
+        aura.addColorStop(0.46, `rgba(16, 185, 129, ${(0.15 + pulse * 0.06).toFixed(3)})`);
+        aura.addColorStop(1, "rgba(16, 185, 129, 0)");
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(x, y, outerR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Moon orbits & 2 small moons (if present)
+        if (moons.length > 0) {
+          for (let i = 0; i < moons.length; i++) {
+            const m = moons[i];
+            ctx.strokeStyle = "rgba(110, 231, 183, 0.18)";
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.arc(x, y, m.orbitR, 0, Math.PI * 2);
+            ctx.stroke();
+
+            const ma = m.offset + t * m.speed;
+            const mx = x + Math.cos(ma) * m.orbitR;
+            const my = y + Math.sin(ma) * m.orbitR;
+            const mr = m.diam * 0.5;
+
+            const mg = ctx.createRadialGradient(mx, my, 0, mx, my, mr * 2.8);
+            mg.addColorStop(0, "rgba(110, 231, 183, 0.48)");
+            mg.addColorStop(1, "rgba(110, 231, 183, 0)");
+            ctx.fillStyle = mg;
+            ctx.beginPath();
+            ctx.arc(mx, my, mr * 2.8, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = "#101b24";
+            ctx.beginPath();
+            ctx.arc(mx, my, mr, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = m.tint;
+            ctx.lineWidth = 1.35;
+            ctx.beginPath();
+            ctx.arc(mx, my, mr, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+
+        // Dark core inside the green ring
+        const core = ctx.createRadialGradient(x, y, 0, x, y, r);
+        core.addColorStop(0, "#122b26");
+        core.addColorStop(0.7, "#0b1a19");
+        core.addColorStop(1, "#091314");
+        ctx.fillStyle = core;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp luminous GREEN RING (the undisputed hero focal anchor)
+        ctx.save();
+        ctx.shadowColor = "rgba(46, 229, 157, 0.72)";
+        ctx.shadowBlur = 10 + pulse * 4;
+        ctx.strokeStyle = "#34ee9f";
+        ctx.lineWidth = 2.75;
+        ctx.beginPath();
+        ctx.arc(x, y, r - 1.2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        // High-luminance specular rim arc on the green ring
+        ctx.strokeStyle = "rgba(209, 250, 229, 0.85)";
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.arc(x, y, r - 1.2, -Math.PI * 0.85, -Math.PI * 0.15);
+        ctx.stroke();
+
+        // Tiny bright emerald heart dot
+        ctx.fillStyle = "#a7f3d0";
+        ctx.beginPath();
+        ctx.arc(x, y, 2.3 + pulse * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      /* ====================================================================
+       * 9. Panel Renderers (Left Scene, Closeup 1, Closeup 2, Closeup 3)
+       * ==================================================================== */
+      const sceneCanvas = document.getElementById("sceneCanvas");
+      const fullArcCanvas = document.getElementById("fullArcCanvas");
+      const macroCanvas = document.getElementById("macroCanvas");
+      const miniCanvases = {
+        20: document.getElementById("miniCanvas20"),
+        120: document.getElementById("miniCanvas120"),
+        500: document.getElementById("miniCanvas500")
+      };
+
+      const sceneCtx = sceneCanvas.getContext("2d");
+      const fullArcCtx = fullArcCanvas.getContext("2d");
+      const macroCtx = macroCanvas.getContext("2d");
+      const miniCtxs = {
+        20: miniCanvases[20].getContext("2d"),
+        120: miniCanvases[120].getContext("2d"),
+        500: miniCanvases[500].getContext("2d")
+      };
+
+      let activeCount = 20;
+      // Smooth camera interpolation when switching 20 / 120 / 500
+      const cam = {
+        zoom: ARC_PROFILES[20].sceneZoom,
+        cx: ARC_PROFILES[20].sceneCx,
+        cy: ARC_PROFILES[20].sceneCy
+      };
+
+      const canvasSizes = new Map();
+
+      function syncCanvasSize(canvas, fallbackW, fallbackH) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width || fallbackW));
+        const h = Math.max(1, Math.round(rect.height || fallbackH));
+        const pw = Math.round(w * dpr);
+        const ph = Math.round(h * dpr);
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
+        }
+        const info = { w, h, dpr };
+        canvasSizes.set(canvas, info);
+        return info;
+      }
+
+      function syncAllCanvases() {
+        syncCanvasSize(sceneCanvas, 960, 760);
+        syncCanvasSize(fullArcCanvas, 512, 332);
+        syncCanvasSize(macroCanvas, 512, 174);
+        syncCanvasSize(miniCanvases[20], 160, 146);
+        syncCanvasSize(miniCanvases[120], 160, 146);
+        syncCanvasSize(miniCanvases[500], 160, 146);
+      }
+
+      syncAllCanvases();
+      window.addEventListener("resize", syncAllCanvases);
+
+      /* ---- Render Left: Real-Scale Galaxy Scene ---- */
+      function renderScene(t) {
+        const { w, h, dpr } = canvasSizes.get(sceneCanvas);
+        const profile = ARC_PROFILES[activeCount];
+
+        // Smooth camera easing
+        cam.zoom += (profile.sceneZoom - cam.zoom) * 0.08;
+        cam.cx += (profile.sceneCx - cam.cx) * 0.08;
+        cam.cy += (profile.sceneCy - cam.cy) * 0.08;
+
+        // Logical design coordinate system is 960 x 760, fitted proportionally to actual canvas CSS box
+        const fitScale = Math.min(w / 960, h / 760);
+        const offsetX = (w - 960 * fitScale) * 0.5;
+        const offsetY = (h - 760 * fitScale) * 0.5;
+
+        sceneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        sceneCtx.fillStyle = "#080b11";
+        sceneCtx.fillRect(0, 0, w, h);
+
+        sceneCtx.save();
+        sceneCtx.translate(offsetX, offsetY);
+        sceneCtx.scale(fitScale, fitScale);
+
+        // Compute world positions for gravity wells
+        const starX = cam.cx;
+        const starY = cam.cy;
+        const runPositions = RUN_PLANETS.map((rp) => {
+          const a = rp.angle + t * rp.speed;
+          return {
+            x: starX + Math.cos(a) * rp.orbitR * cam.zoom,
+            y: starY + Math.sin(a) * rp.orbitR * cam.zoom,
+            rp
+          };
+        });
+
+        // 1. Subtle gravity-well dot matrix
+        drawGravityDotGrid(sceneCtx, 960, 760, [
+          { x: starX, y: starY, r: 175 * cam.zoom, r2: (175 * cam.zoom) ** 2, strength: 8.5, alphaBoost: 0.14 },
+          { x: runPositions[0].x, y: runPositions[0].y, r: 90 * cam.zoom, r2: (90 * cam.zoom) ** 2, strength: 4.5, alphaBoost: 0.09 },
+          { x: runPositions[1].x, y: runPositions[1].y, r: 85 * cam.zoom, r2: (85 * cam.zoom) ** 2, strength: 4.0, alphaBoost: 0.08 }
+        ]);
+
+        // Enter galaxy zoom frame centered at (starX, starY)
+        sceneCtx.save();
+        sceneCtx.translate(starX, starY);
+        sceneCtx.scale(cam.zoom, cam.zoom);
+
+        // 2. Faint concentric orbits (inner session ring + middle Run ring)
+        sceneCtx.strokeStyle = "rgba(148, 174, 212, 0.085)";
+        sceneCtx.lineWidth = 1 / cam.zoom;
+        sceneCtx.beginPath();
+        sceneCtx.arc(0, 0, 108, 0, Math.PI * 2);
+        sceneCtx.stroke();
+
+        sceneCtx.strokeStyle = "rgba(148, 174, 212, 0.12)";
+        sceneCtx.lineWidth = 1 / cam.zoom;
+        sceneCtx.beginPath();
+        sceneCtx.arc(0, 0, 204, 0, Math.PI * 2);
+        sceneCtx.stroke();
+
+        // Ultra-faint outer reference arc tick (whispering radial geometry without hard border)
+        sceneCtx.save();
+        sceneCtx.strokeStyle = "rgba(130, 162, 198, 0.055)";
+        sceneCtx.setLineDash([3, 8]);
+        sceneCtx.lineWidth = 0.9 / cam.zoom;
+        sceneCtx.beginPath();
+        sceneCtx.arc(0, 0, 380, ARC_CENTER_ANGLE - profile.halfSpan * 0.95, ARC_CENTER_ANGLE + profile.halfSpan * 0.95);
+        sceneCtx.stroke();
+        sceneCtx.restore();
+
+        // 3. Outer Debris Arc (DELIBERATELY ATTENUATED so Green Run Rings own the eye!)
+        drawDebrisArc(sceneCtx, {
+          profile,
+          baked: getFullBaked(activeCount),
+          particles: particlesByCount[activeCount],
+          cx: 0,
+          cy: 0,
+          rMid: 430,        // R 380–480px -> centerline at 430px
+          rHalfWidth: 55,   // Width 110px
+          centerAngle: ARC_CENTER_ANGLE,
+          t,
+          masterAlpha: profile.sceneAlpha,
+          emberScale: profile.sceneEmberScale,
+          particleScale: 1.0,
+          showLabel: true,
+          labelSize: 16,
+          labelAlpha: 0.46
+        });
+
+        // 4. Inner 5 Grey Session Planets (Ø 22–28px)
+        for (let i = 0; i < SESSION_PLANETS.length; i++) {
+          const sp = SESSION_PLANETS[i];
+          const a = sp.angle + t * sp.speed;
+          drawSessionPlanet(sceneCtx, Math.cos(a) * sp.orbitR, Math.sin(a) * sp.orbitR, sp.diam);
+        }
+
+        // 5. Center Node Star (Ø 56px + Apple silhouette)
+        drawCenterNodeStar(sceneCtx, 0, 0, t);
+
+        // 6. Middle 2 Active Green Run Planets (Ø 26px + green ring + 2 moons on first)
+        for (let i = 0; i < RUN_PLANETS.length; i++) {
+          const rp = RUN_PLANETS[i];
+          const a = rp.angle + t * rp.speed;
+          drawGreenRunPlanet(sceneCtx, Math.cos(a) * rp.orbitR, Math.sin(a) * rp.orbitR, rp.diam, 0, 0, rp.moons, t);
+        }
+
+        sceneCtx.restore();
+        sceneCtx.restore();
+      }
+
+      /* ---- Render Right Top: Closeup 1 · Full Arc Inspection (~520 x 360 area) ---- */
+      function renderFullArcCloseup(t) {
+        const { w, h, dpr } = canvasSizes.get(fullArcCanvas);
+        const profile = ARC_PROFILES[activeCount];
+
+        fullArcCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        fullArcCtx.fillStyle = "#080b11";
+        fullArcCtx.fillRect(0, 0, w, h);
+
+        // Faint measurement grid background
+        fullArcCtx.fillStyle = "rgba(148, 174, 212, 0.065)";
+        for (let y = 14; y < h; y += 22) {
+          for (let x = 14; x < w; x += 22) {
+            fullArcCtx.fillRect(x, y, 1, 1);
+          }
+        }
+
+        // Compute tight framing for the arc oriented horizontally/gently arched across the 520x332 box
+        // Place center of curvature below-left so the whole arc sweeps dramatically across the full width!
+        let rMid, rHalfWidth, cx, cy, centerAng;
+        if (activeCount === 20) {
+          rMid = Math.min(w * 0.68, h * 1.12);
+          rHalfWidth = rMid * (55 / 430) * 1.38;
+          cx = w * 0.50;
+          cy = h * 0.88 + rMid * 0.52;
+          centerAng = -Math.PI * 0.5;
+        } else if (activeCount === 120) {
+          rMid = Math.min(w * 0.48, h * 0.86);
+          rHalfWidth = rMid * (55 / 430) * 1.34;
+          cx = w * 0.50;
+          cy = h * 0.86 + rMid * 0.34;
+          centerAng = -Math.PI * 0.5;
+        } else {
+          rMid = Math.min(w * 0.36, h * 0.68);
+          rHalfWidth = rMid * (55 / 430) * 1.32;
+          cx = w * 0.50;
+          cy = h * 0.86;
+          centerAng = -Math.PI * 0.5;
+        }
+
+        // Faint astronomical guide arcs (inner/outer bounds + radial direction ticks)
+        fullArcCtx.save();
+        fullArcCtx.strokeStyle = "rgba(148, 174, 212, 0.09)";
+        fullArcCtx.lineWidth = 0.85;
+        fullArcCtx.setLineDash([2, 6]);
+        fullArcCtx.beginPath();
+        fullArcCtx.arc(cx, cy, rMid - rHalfWidth * 0.92, centerAng - profile.halfSpan, centerAng + profile.halfSpan);
+        fullArcCtx.stroke();
+        fullArcCtx.beginPath();
+        fullArcCtx.arc(cx, cy, rMid + rHalfWidth * 1.02, centerAng - profile.halfSpan, centerAng + profile.halfSpan);
+        fullArcCtx.stroke();
+        fullArcCtx.setLineDash([]);
+
+        // Direction arrow indicating host star direction (inward)
+        const dirY = cy - rMid + rHalfWidth * 1.15;
+        if (dirY < h - 18) {
+          fullArcCtx.fillStyle = "rgba(148, 174, 212, 0.36)";
+          fullArcCtx.font = '400 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+          fullArcCtx.textAlign = "center";
+          fullArcCtx.fillText("↓ 朝向中心节点星（受照内缘）", w * 0.5, h - 11);
+        }
+        fullArcCtx.restore();
+
+        // Render full clarity arc (1.0x inspection alpha)
+        drawDebrisArc(fullArcCtx, {
+          profile,
+          baked: getFullBaked(activeCount),
+          particles: particlesByCount[activeCount],
+          cx,
+          cy,
+          rMid,
+          rHalfWidth,
+          centerAngle: centerAng,
+          t,
+          masterAlpha: 0.98,
+          emberScale: 0.96,
+          particleScale: 1.05,
+          showLabel: true,
+          labelSize: 20,
+          labelAlpha: 0.72
+        });
+
+        // Subtle dashed macro viewfinder reticle showing the region magnified in Closeup 2
+        const focusU = getMacroBaked(activeCount).focusU;
+        const focusAng = centerAng + focusU * profile.halfSpan;
+        const fx = cx + Math.cos(focusAng) * rMid;
+        const fy = cy + Math.sin(focusAng) * rMid;
+        const boxW = Math.max(66, rMid * 0.25);
+        const boxH = Math.max(46, rHalfWidth * 1.95);
+
+        fullArcCtx.save();
+        fullArcCtx.translate(fx, fy);
+        fullArcCtx.rotate(focusAng + Math.PI * 0.5);
+        fullArcCtx.strokeStyle = "rgba(182, 210, 240, 0.34)";
+        fullArcCtx.lineWidth = 1;
+        fullArcCtx.setLineDash([4, 4]);
+        fullArcCtx.strokeRect(-boxW * 0.5, -boxH * 0.5, boxW, boxH);
+        fullArcCtx.setLineDash([]);
+        // Corner bracket accents
+        const br = 7;
+        fullArcCtx.strokeStyle = "rgba(216, 232, 248, 0.62)";
+        fullArcCtx.lineWidth = 1.25;
+        fullArcCtx.beginPath();
+        fullArcCtx.moveTo(-boxW * 0.5, -boxH * 0.5 + br);
+        fullArcCtx.lineTo(-boxW * 0.5, -boxH * 0.5);
+        fullArcCtx.lineTo(-boxW * 0.5 + br, -boxH * 0.5);
+        fullArcCtx.moveTo(boxW * 0.5 - br, -boxH * 0.5);
+        fullArcCtx.lineTo(boxW * 0.5, -boxH * 0.5);
+        fullArcCtx.lineTo(boxW * 0.5, -boxH * 0.5 + br);
+        fullArcCtx.moveTo(-boxW * 0.5, boxH * 0.5 - br);
+        fullArcCtx.lineTo(-boxW * 0.5, boxH * 0.5);
+        fullArcCtx.lineTo(-boxW * 0.5 + br, boxH * 0.5);
+        fullArcCtx.moveTo(boxW * 0.5 - br, boxH * 0.5);
+        fullArcCtx.lineTo(boxW * 0.5, boxH * 0.5);
+        fullArcCtx.lineTo(boxW * 0.5, boxH * 0.5 - br);
+        fullArcCtx.stroke();
+
+        fullArcCtx.fillStyle = "rgba(202, 220, 242, 0.55)";
+        fullArcCtx.font = '500 9.5px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+        fullArcCtx.textAlign = "left";
+        fullArcCtx.fillText("3.6× 微距区", -boxW * 0.5 + 4, -boxH * 0.5 - 5);
+        fullArcCtx.restore();
+      }
+
+      /* ---- Render Right Middle: Closeup 2 · Internal Macro Detail (3.6x) ---- */
+      function renderMacroDetail(t) {
+        const { w, h, dpr } = canvasSizes.get(macroCanvas);
+        const macro = getMacroBaked(activeCount);
+
+        macroCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        macroCtx.fillStyle = "#080b11";
+        macroCtx.fillRect(0, 0, w, h);
+
+        const sx = w / macro.W;
+        const sy = h / macro.H;
+        const driftX = Math.sin(t * 0.24) * 5.5;
+        const rimPulse = 0.88 + 0.12 * Math.sin(t * 0.52);
+
+        macroCtx.save();
+        macroCtx.scale(sx, sy);
+
+        // Base body + outer glow + dark inner dust wall
+        macroCtx.globalCompositeOperation = "source-over";
+        macroCtx.globalAlpha = 1;
+        macroCtx.drawImage(macro.baseC, driftX * 0.25, 0);
+
+        // Shear filaments + bright stardust knots drifting gently along flow
+        macroCtx.globalCompositeOperation = "screen";
+        macroCtx.globalAlpha = 0.98;
+        macroCtx.drawImage(macro.flowC, driftX, 0);
+
+        // Subtle luminous lift on knot cores
+        macroCtx.globalCompositeOperation = "lighter";
+        macroCtx.globalAlpha = 0.20;
+        macroCtx.drawImage(macro.flowC, -driftX * 0.45, 0);
+
+        // Star-lit illuminated inner edge
+        macroCtx.globalCompositeOperation = "screen";
+        macroCtx.globalAlpha = 0.95 * rimPulse;
+        macroCtx.drawImage(macro.rimC, driftX * 0.15, 0);
+
+        // Fine dust powder & drifting luminous motes (true laminar flow across macro window!)
+        for (let i = 0; i < macro.macroParticles.length; i++) {
+          const p = macro.macroParticles[i];
+          const px = (p.x + t * p.speed) % macro.W;
+          const dx = px - macro.ox;
+          const curveY = macro.oy - Math.sqrt(Math.max(1, macro.rMid * macro.rMid - dx * dx));
+          const py = curveY - p.rn * macro.rHalfWidth;
+
+          // Edge fade so particles enter/exit macro window smoothly
+          const edgeFade = smoothstep(0, 28, px) * smoothstep(macro.W, macro.W - 28, px);
+          const tw = 0.72 + 0.28 * Math.sin(t * p.twinkle + p.phase);
+          const a = p.alpha * tw * edgeFade;
+          if (a < 0.02) continue;
+
+          const [r, g, b] = p.color;
+          if (p.isSpark) {
+            macroCtx.globalCompositeOperation = "lighter";
+            const grad = macroCtx.createRadialGradient(px, py, 0, px, py, p.glow);
+            grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(a * 0.85).toFixed(3)})`);
+            grad.addColorStop(0.4, `rgba(${r}, ${g}, ${b}, ${(a * 0.26).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+            macroCtx.fillStyle = grad;
+            macroCtx.beginPath();
+            macroCtx.arc(px, py, p.glow, 0, Math.PI * 2);
+            macroCtx.fill();
+
+            macroCtx.fillStyle = `rgba(246, 250, 255, ${Math.min(0.95, a * 1.1).toFixed(3)})`;
+            macroCtx.beginPath();
+            macroCtx.arc(px, py, p.size * 0.72, 0, Math.PI * 2);
+            macroCtx.fill();
+          } else {
+            macroCtx.globalCompositeOperation = "screen";
+            macroCtx.fillStyle = `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+            macroCtx.beginPath();
+            macroCtx.arc(px, py, p.size, 0, Math.PI * 2);
+            macroCtx.fill();
+          }
+        }
+
+        // Subtle anatomical micro-annotations along left/right margins (never obscuring core cloud)
+        macroCtx.globalCompositeOperation = "source-over";
+        macroCtx.font = '400 10px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+        macroCtx.fillStyle = "rgba(164, 186, 214, 0.50)";
+        macroCtx.textAlign = "left";
+        macroCtx.fillText("外侧辉光衰减", 10, 18);
+        macroCtx.fillStyle = "rgba(218, 198, 174, 0.56)";
+        macroCtx.fillText("暗尘内边 + 受照内缘", 10, macro.H - 10);
+        macroCtx.textAlign = "right";
+        macroCtx.fillStyle = "rgba(182, 206, 234, 0.52)";
+        macroCtx.fillText("尘埃颗粒 · 星尘团 · 剪切流纹 →", macro.W - 10, 18);
+
+        macroCtx.restore();
+      }
+
+      /* ---- Render Right Bottom: Closeup 3 · Three-Stage Profile Comparison ---- */
+      function renderMiniProfile(count, t) {
+        const canvas = miniCanvases[count];
+        const ctx = miniCtxs[count];
+        const { w, h, dpr } = canvasSizes.get(canvas);
+        const profile = ARC_PROFILES[count];
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = "#080b11";
+        ctx.fillRect(0, 0, w, h);
+
+        const cx = w * 0.36;
+        const cy = h * 0.50;
+        const rMid = Math.min(w * 0.43, h * 0.39);
+        const rHalfWidth = rMid * 0.185;
+
+        // Subtle orbit rings for scale reference
+        ctx.strokeStyle = "rgba(148, 174, 212, 0.08)";
+        ctx.lineWidth = 0.75;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rMid * 0.30, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(148, 174, 212, 0.10)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, rMid * 0.52, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Tiny host star reference dot
+        ctx.fillStyle = "rgba(202, 216, 236, 0.55)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tiny green Run ring reference (shows persistent green focal supremacy at all 3 scales!)
+        const rx = cx + Math.cos(-44 * DEG) * rMid * 0.52;
+        const ry = cy + Math.sin(-44 * DEG) * rMid * 0.52;
+        ctx.strokeStyle = "#34ee9f";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 2.8, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Debris arc rendered with its true angular span (100° / 140° / 180°) and growing density
+        drawDebrisArc(ctx, {
+          profile,
+          baked: bakedMini[count],
+          particles: particlesByCount[count],
+          cx,
+          cy,
+          rMid,
+          rHalfWidth,
+          centerAngle: count === 500 ? 0 : ARC_CENTER_ANGLE * 0.7,
+          t,
+          masterAlpha: 0.94,
+          emberScale: 0.85,
+          particleScale: 0.52,
+          showLabel: true,
+          labelSize: 12,
+          labelAlpha: 0.72
+        });
+      }
+
+      /* ====================================================================
+       * 10. Interactive Count Switcher & UI Sync
+       * ==================================================================== */
+      const countButtons = Array.from(document.querySelectorAll(".count-btn"));
+      const profileTiles = Array.from(document.querySelectorAll(".profile-tile"));
+      const sceneMetrics = document.getElementById("sceneMetrics");
+      const sceneAttenuationPill = document.getElementById("sceneAttenuationPill");
+      const fullArcBadge = document.getElementById("fullArcBadge");
+
+      function setActiveCount(cnt) {
+        if (!ARC_PROFILES[cnt]) return;
+        activeCount = cnt;
+        const p = ARC_PROFILES[cnt];
+
+        countButtons.forEach((btn) => {
+          btn.classList.toggle("is-active", Number(btn.dataset.count) === cnt);
+        });
+        profileTiles.forEach((tile) => {
+          tile.classList.toggle("is-active", Number(tile.dataset.count) === cnt);
+        });
+
+        const zoomText = p.sceneZoom === 1 ? "1:1 真实尺度" : `${p.sceneZoom.toFixed(2)}× 全景缩略`;
+        sceneMetrics.textContent = `${zoomText} · R 380–480 · 宽 110 · ${p.spanDeg}° 弧展`;
+        sceneAttenuationPill.textContent = `场景压暗 ${p.sceneAlpha.toFixed(2)}× · 饱和收敛 · 优先让位绿环`;
+        fullArcBadge.textContent = `${cnt} 条 · ~${p.spanDeg}° 弧展 · 检视亮度 1.0×`;
+      }
+
+      countButtons.forEach((btn) => {
+        btn.addEventListener("click", () => setActiveCount(Number(btn.dataset.count)));
+      });
+
+      profileTiles.forEach((tile) => {
+        tile.addEventListener("click", () => setActiveCount(Number(tile.dataset.count)));
+        tile.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setActiveCount(Number(tile.dataset.count));
+          }
+        });
+      });
+
+      /* ====================================================================
+       * 11. Animation Loop (Calm 60fps Keplerian Drift)
+       * ==================================================================== */
+      let startTime = null;
+      function frame(now) {
+        if (startTime === null) startTime = now;
+        const t = (now - startTime) * 0.001;
+
+        renderScene(t);
+        renderFullArcCloseup(t);
+        renderMacroDetail(t);
+        renderMiniProfile(20, t);
+        renderMiniProfile(120, t);
+        renderMiniProfile(500, t);
+
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
