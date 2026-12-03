@@ -336,7 +336,7 @@ fn log_desktop(data_dir: &Path, message: &str) {
 }
 
 fn port_address() -> SocketAddr {
-    "127.0.0.1:17800".parse().unwrap()
+    "127.0.0.1:17839".parse().unwrap()
 }
 
 fn port_occupied() -> bool {
@@ -396,8 +396,8 @@ fn start_backend(app: tauri::AppHandle) {
             return;
         }
         if port_occupied() {
-            log_desktop(&data_dir, "Port 17800 is already in use");
-            set_status(&app, "端口 17800 已被占用。请关闭占用该端口的程序后重启 Studiolo。");
+            log_desktop(&data_dir, "Port 17839 is already in use");
+            set_status(&app, "端口 17839 已被占用。请关闭占用该端口的程序后重启 Studiolo。");
             show_main(&app);
             return;
         }
@@ -416,7 +416,7 @@ fn start_backend(app: tauri::AppHandle) {
             return;
         }
         let data_dir_arg = data_dir.to_string_lossy().into_owned();
-        let (mut receiver, child) = match command.args(["--data-dir", data_dir_arg.as_str()]).spawn() {
+        let (mut receiver, child) = match command.args(["--data-dir", data_dir_arg.as_str(), "--port", "17839"]).spawn() {
             Ok(result) => result,
             Err(error) => {
                 log_desktop(&data_dir, &format!("Sidecar spawn failed: {error}"));

@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Studiolo",
-  "mainBinaryName": "Studiolo",
+  "productName": "Studiolo QA",
+  "mainBinaryName": "StudioloQA",
   "version": "0.9.17",
-  "identifier": "com.isidel.studiolo",
+  "identifier": "com.isidel.studiolo.qa.hermes",
   "build": {
     "beforeDevCommand": "npm run dev:desktop",
     "devUrl": "http://127.0.0.1:5173",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Studiolo",
+        "title": "Studiolo QA – Hermes",
         "width": 1280,
         "height": 800,
         "minWidth": 960,
@@ -61,9 +61,7 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY4QjJDQkI1MkU1NkMwMTUKUldRVndGWXV0Y3V5YUd2dElxK25CZzhJQk4yazZrL2FZME9VVFQwYXMzRWJ0RFppdk1VYjBhSWkK",
-      "endpoints": [
-        "https://github.com/zjyzjy0823-hue/Studiolo/releases/download/updater-feed/latest.json"
-      ]
+      "endpoints": []
     }
   }
 }
