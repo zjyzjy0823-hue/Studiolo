@@ -3218,13 +3218,17 @@ async function retryTurn(msg: ChatMessage) {
         :subagent-count="subagentCount"
         @open="activityDrawer?.open()"
       />
-      <button
+      <div
         v-if="!runningProcessCount && !subagentCount && activityProcesses.length"
-        type="button"
-        class="btn btn-ghost btn-sm activity-history"
-        aria-haspopup="dialog"
-        @click="activityDrawer?.open()"
-      >查看最近后台任务</button>
+        class="activity-history"
+      >
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-haspopup="dialog"
+          @click="activityDrawer?.open()"
+        >查看最近后台任务</button>
+      </div>
       <p v-if="activityUnavailable?.processes || activityUnavailable?.subagents" class="activity-unavailable" role="status">
         {{ activityUnavailable.processes && activityUnavailable.subagents ? '后台任务与子代理'
           : activityUnavailable.processes ? '后台任务' : '子代理' }}暂不可用
@@ -4314,6 +4318,10 @@ async function retryTurn(msg: ChatMessage) {
 }
 .activity-pull { overscroll-behavior-y: contain; }
 .activity-history { margin-bottom: 4px; }
+.composer :is(.composer-box, .activity-history) {
+  width: min(760px, 100%);
+  margin-inline: auto;
+}
 .activity-unavailable { margin: 0 0 6px; color: var(--text-2); font-size: calc(12px * var(--fs)); }
 .thread-root :deep(.composer),
 .thread-root :deep(.mcomposer) {
