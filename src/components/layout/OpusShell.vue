@@ -1082,22 +1082,22 @@ onUnmounted(() => {
     display: none !important;
   }
 }
-:global([data-motion="reduced"]) .update-btn,
-:global([data-motion="reduced"]) .update-btn-inner svg,
-:global([data-motion="reduced"]) .update-btn.is-ready,
-:global([data-motion="reduced"]) .update-btn.has-update::before,
-:global([data-motion="reduced"]) .spin-icon,
-:global([data-motion="reduced"]) .update-popover {
+[data-motion="reduced"] .update-btn,
+[data-motion="reduced"] .update-btn-inner svg,
+[data-motion="reduced"] .update-btn.is-ready,
+[data-motion="reduced"] .update-btn.has-update::before,
+[data-motion="reduced"] .spin-icon,
+[data-motion="reduced"] .update-popover {
   animation: none !important;
   transition: none !important;
 }
-:global([data-motion="reduced"]) .update-btn:hover {
+[data-motion="reduced"] .update-btn:hover {
   transform: none !important;
 }
-:global([data-motion="reduced"]) .update-btn:hover .update-btn-inner svg {
+[data-motion="reduced"] .update-btn:hover .update-btn-inner svg {
   transform: none !important;
 }
-:global([data-motion="reduced"]) .update-btn.has-update::before {
+[data-motion="reduced"] .update-btn.has-update::before {
   display: none !important;
 }
 .update-btn.motion-reduced,

@@ -2434,8 +2434,15 @@ onUnmounted(() => {
       @keydown.space.prevent="onCanvasActivateKey"
     />
     <div v-if="!hasNodes" class="universe-empty">
-      <p>还没有接入任何节点</p>
-      <button type="button" class="sp-btn sp-btn--primary" @click="emit('navigate', 'Devices')">前往设备页接入节点</button>
+      <p v-if="fleet.nodesLoading" role="status">正在加载节点…</p>
+      <template v-else-if="fleet.nodesLoadFailed">
+        <p role="status">节点列表加载失败</p>
+        <button type="button" class="sp-btn sp-btn--primary" @click="fleet.loadNodes()">重试加载节点</button>
+      </template>
+      <template v-else>
+        <p>{{ fleet.coreWorkspaceRoute ? '还没有接入任何节点' : '节点连接尚未就绪' }}</p>
+        <button type="button" class="sp-btn sp-btn--primary" @click="emit('navigate', 'Devices')">前往设备页接入节点</button>
+      </template>
     </div>
 
     <!-- 左上角极简视角浮片 -->

@@ -434,6 +434,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   // ---------------- 节点元信息（允许从 Core REST 刷新，不包含聊天正文） ----------------
   const nodes = ref<AgentNode[]>([])
   const nodesLoading = ref(false)
+  const nodesLoadFailed = ref(false)
+  let nodesRequestId = 0
   const lastError = ref<string | null>(null)
 
   // ---------------- 实时连接状态 ----------------
@@ -1077,6 +1079,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     nodes.value = []
     selectedNodeId.value = ''
     nodesLoading.value = false
+    nodesLoadFailed.value = false
     subscriptionQuotas.value = {}
     subscriptionQuotaLoading.value = {}
     lastError.value = null
@@ -1248,11 +1251,14 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     localCacheRequested.value = true
     const route = fleetRoute.value
     if (!route) return
+    const requestId = ++nodesRequestId
+    const isCurrent = () => fleetRoute.value === route && nodesRequestId === requestId
     nodesLoading.value = true
+    nodesLoadFailed.value = false
     lastError.value = null
     try {
       const fetched = await listFleetNodes(route.token, route.origin)
-      if (fleetRoute.value !== route) return
+      if (!isCurrent()) return
       nodes.value = fetched
       if (!selectedNodeId.value || !fetched.some(n => n.id === selectedNodeId.value)) {
         const firstOnline = fetched.find(n => n.status === 'online') ?? fetched[0]
@@ -1266,14 +1272,15 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         void flushOutbox()
       }
     } catch (err) {
-      if (fleetRoute.value !== route) return
+      if (!isCurrent()) return
       if (linkedCore.value && err instanceof ApiError && err.status === 401) {
         coreSession.value = null
         clearCoreSession()
       }
+      nodesLoadFailed.value = true
       lastError.value = err instanceof Error ? err.message : '加载节点列表失败'
     } finally {
-      if (fleetRoute.value === route) nodesLoading.value = false
+      if (isCurrent()) nodesLoading.value = false
     }
   }
 
@@ -6166,6 +6173,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     coreSignInUrl,
     signInToCoreFleet,
     nodesLoading,
+    nodesLoadFailed,
     lastError,
     wsState,
     selectedNodeId,
