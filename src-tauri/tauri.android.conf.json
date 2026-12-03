@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "version": "0.9.17",
+  "version": "0.9.18-rc.1",
   "build": {
     "beforeBuildCommand": "npm run build"
   },
