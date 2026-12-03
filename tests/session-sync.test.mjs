@@ -561,3 +561,30 @@ test('legacy mode requestOlderHistory does not call session.older', async t => {
   assert.ok(historyReq)
   assert.equal(historyReq.beforeCursor, 'legacy-cursor')
 })
+
+test('Hermes snapshot renders interleaved completions inside their original desktop bubbles', async t => {
+  const launch = id => ({ id, role: 'assistant', turnId: id, text: id + '_START',
+    toolCalls: [{ callId: id + '-terminal', name: 'terminal', status: 'completed', processExitCode: 0 }] })
+  const done = id => ({ id: id + '-done', role: 'assistant', turnId: id + '-resume',
+    episodeId: id, thought: id + '_THOUGHT', text: id + '_DONE', durationMs: 1400 })
+  const messages = [
+    { id: 'ask-b', role: 'user', text: 'launch B' }, launch('B'),
+    { id: 'ask-c', role: 'user', text: 'launch C' }, launch('C'), done('C'), done('B'),
+  ]
+  const { fleet, key, AgentChatThread, pinia } = await createFleetOlderFixture(t, {
+    withVue: true,
+    onFetch: async () => Response.json({ ...opened('one', 6), snapshot: { lastSeq: 6, messages } }),
+  })
+  fleet.subscribeSession(key)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fleet.messagesBySession[key].length, 6)
+  const html = await renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+  const bubbles = html.split(/data-msg-id="/).slice(1)
+  assert.deepEqual(bubbles.map(block => block.split('"')[0]), ['ask-b', 'B', 'ask-c', 'C'])
+  for (const [index, id] of [[1, 'B'], [3, 'C']]) {
+    assert.ok(bubbles[index].includes(id + '_START'))
+    assert.ok(bubbles[index].includes(id + '_DONE'))
+    assert.match(bubbles[index], /class="work-log[ "]/)
+    assert.deepEqual(fleet.messagesBySession[key].find(row => row.id === id).toolCalls.map(tool => tool.callId), [id + '-terminal'])
+  }
+})

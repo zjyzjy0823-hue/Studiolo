@@ -275,5 +275,18 @@ test('明确关联的续跑保持原卡 key，并恢复折叠工作行', () => {
   assert.deepEqual(buildThreadRenderItems(row.msg).filter(item => item.type === 'text').map(item => item.text),
     ['BG_STARTED', 'done'])
   assert.equal(buildThreadRenderItems(row.msg).some(item => item.progress), false)
-  assert.equal(groupThreadTurns([initial, { ...initial, role: 'user', id: 'new-user' }, completed]).length, 3)
+  const userC = { ...initial, role: 'user', id: 'new-user' }
+  const launchC = { ...initial, id: 'launch-c', runId: 'c', text: 'C_STARTED' }
+  const doneC = { ...completed, id: 'done-c', runId: 'c-done', episodeId: 'c', text: 'C_DONE' }
+  for (const resumeB of [continuation, completed]) {
+    const input = [initial, userC, launchC, doneC, resumeB]
+    const grouped = groupThreadTurns(input)
+    assert.deepEqual(grouped.map(r => r.memberIds), [['initial', 'continuation'], ['new-user'], ['launch-c', 'done-c']])
+    assert.equal(grouped[0].sourceIndex, 4)
+    assert.equal(grouped[0].msg.streaming, resumeB.streaming)
+    assert.equal(grouped[2].msg.streaming, false)
+    assert.equal(grouped[0].stepCount, 1)
+    assert.equal(grouped[2].stepCount, 1)
+  }
+  assert.equal(groupThreadTurns([initial, userC, { ...completed, episodeId: undefined }]).length, 3)
 })
