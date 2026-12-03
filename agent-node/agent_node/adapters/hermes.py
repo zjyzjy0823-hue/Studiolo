@@ -36,7 +36,7 @@ _HISTORY_LIMIT = 500
 _HISTORY_SESSIONS = 32
 
 
-def _gateway_history(items: list[Any]) -> list[dict[str, Any]]:
+def _gateway_history(items: list[Any], *, annotated: bool = False) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
     calls: dict[str, dict[str, Any]] = {}
 
@@ -48,6 +48,9 @@ def _gateway_history(items: list[Any]) -> list[dict[str, Any]]:
                            if isinstance(part, dict) and part.get("type") in ("text", "output_text"))
         return ""
 
+    if not annotated:
+        from ..hermes_process import annotate_background_history
+        items = annotate_background_history(items)
     for raw in items:
         if not isinstance(raw, dict):
             continue
@@ -57,6 +60,9 @@ def _gateway_history(items: list[Any]) -> list[dict[str, Any]]:
             call = calls.get(str(raw.get("tool_call_id") or raw.get("callId") or ""))
             if call is not None:
                 call["output"] = content_text(content)
+                for field in ("processId", "processExitCode"):
+                    if field in raw:
+                        call[field] = raw[field]
                 call["status"] = "error" if raw.get("error") else "completed"
                 if raw.get("error"):
                     call["error"] = str(raw["error"])
@@ -64,7 +70,7 @@ def _gateway_history(items: list[Any]) -> list[dict[str, Any]]:
         role = role if role in ("user", "assistant", "system") else "assistant"
         text = content_text(content)
         row: dict[str, Any] = {"role": role, "text": text}
-        for key in ("id", "runId", "requestId"):
+        for key in ("id", "runId", "requestId", "episodeId", "causedByProcessId"):
             if raw.get(key) is not None:
                 row[key] = str(raw[key])
         created = raw.get("createdAt", raw.get("created_at", raw.get("timestamp")))

@@ -142,6 +142,7 @@ export function mergeToolCallUpdate(
     | 'detail'
     | 'status'
     | 'backgrounded'
+    | 'processId'
     | 'toolOutlivesPrompt'
     | 'input'
     | 'output'
@@ -174,6 +175,7 @@ export function mergeToolCallUpdate(
       detail: evt.detail,
       status,
       backgrounded,
+      processId: evt.processId,
       input: evt.input,
       output: evt.output ?? evt.deltaOutput ?? '',
       error: evt.error,
@@ -202,6 +204,7 @@ export function mergeToolCallUpdate(
     detail: evt.detail ?? prev.detail,
     status: nextStatus,
     backgrounded: backgrounded ?? prev.backgrounded,
+    processId: evt.processId ?? prev.processId,
     input: evt.input !== undefined ? evt.input : prev.input,
     output: nextOutput,
     error: evt.error !== undefined ? evt.error : prev.error,

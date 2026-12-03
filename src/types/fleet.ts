@@ -334,6 +334,8 @@ export interface ToolCallBadge {
   title?: string
   detail?: string
   status?: ToolCallStatus
+  processId?: string
+  processExitCode?: number
   backgrounded?: boolean
   input?: unknown
   output?: string
@@ -483,6 +485,8 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
   runId?: string
+  episodeId?: string
+  activeStartedAt?: number
   requestId?: string
   commandId?: string
   nodeId: string
@@ -526,6 +530,10 @@ export interface FleetWsEvent {
   provider?: AdapterProvider
   sessionId?: string
   runId?: string
+  episodeId?: string
+  processStatus?: string
+  processId?: string
+  startedAt?: number
   requestId?: string
   commandId?: string
   text?: string
@@ -614,6 +622,10 @@ export interface FleetWsEvent {
     id?: string
     role: string
     text: string
+    episodeId?: string
+    durationMs?: number
+    turnTokens?: number
+    turnOutputTokens?: number
     runId?: string
     requestId?: string
     createdAt?: number

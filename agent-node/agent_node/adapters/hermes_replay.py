@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from typing import Any, cast
 
+from ..hermes_process import completion_exit_code, completion_process, is_completion, started_background_process
 from ..session_events import MAX_SESSION_SEQ, SessionEvent, SessionEventUpdate, Snapshot, fold, validate_event
 from .base import compaction_frame, compaction_record
 
@@ -82,7 +83,7 @@ class GatewayEventNormalizer:
                    or fallback_turn)
         events = []
         for event_type, data in _updates(kind, payload, at, turn_id):
-            session_scope = event_type in ("session.created", "session.running", "notice")
+            session_scope = event_type in ("session.created", "session.running", "notice", "process.updated")
             events.append(SessionEventUpdate(event_type, None if session_scope else turn_id, at, data))
             if not session_scope:
                 self.active_turn = turn_id
@@ -143,12 +144,19 @@ def _updates(
         if meta:
             yield "session.created", {"provider": "hermes", **meta}
     elif kind in ("message.start", "turn.started"):
-        yield "turn.started", {"startedAt": _timestamp(payload.get("started_at"), at)}
-        if kind == "message.start" and (message := _message(payload)) is not None:
+        start = {"startedAt": _timestamp(payload.get("started_at"), at)}
+        if is_completion(payload):
+            start["source"] = "continuation"
+            if process_id := completion_process(payload):
+                start["causedByProcessId"] = process_id
+                if (exit_code := completion_exit_code(payload)) is not None:
+                    yield "process.updated", {"processId": process_id, "processStatus": "exited", "exitCode": exit_code}
+        yield "turn.started", start
+        if kind == "message.start" and not is_completion(payload) and (message := _message(payload)) is not None:
             yield "message.user", message
         yield "session.running", {"running": True, "runId": turn_id}
     elif kind == "message.user":
-        if (message := _message(payload)) is not None:
+        if not is_completion(payload) and (message := _message(payload)) is not None:
             yield "message.user", message
     elif kind in ("message.delta", "message.token", "message.interim"):
         if isinstance(text, str) and text and not payload.get("already_streamed"):
@@ -224,6 +232,9 @@ def _tool_update(kind: str, call_id: str, payload: dict[str, Any]) -> tuple[str,
         output = payload.get("summary")
     if output is not None:
         tool["output"] = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    if tool["ok"] and tool.get("name") in (None, "terminal"):
+        if process_id := started_background_process(result, output):
+            tool["processId"] = process_id
     if (type(duration := payload.get("duration_s")) in (int, float)
             and 0 <= duration < MAX_SESSION_SEQ // 1000):
         tool["durationMs"] = int(duration * 1000)
@@ -322,7 +333,10 @@ def _transcript_updates(turn: _TranscriptTurn) -> Iterator[tuple[str, dict[str, 
                 frame = compaction_frame(transcript_compaction(row))
                 yield "context.compacted", {"messageId": frame["messageId"], "systemEvent": frame["systemEvent"]}
         elif role == "user":
-            yield "message.user", _transcript_text(row)
+            if not is_completion(row):
+                yield "message.user", _transcript_text(row)
+            elif (process_id := completion_process(row)) and (exit_code := completion_exit_code(row)) is not None:
+                yield "process.updated", {"processId": process_id, "processStatus": "exited", "exitCode": exit_code}
         elif role == "assistant":
             tools = row.get("tool_calls") or row.get("toolCalls") or []
             for item in tools if isinstance(tools, list) else []:
@@ -460,6 +474,7 @@ def merge_transcript_snapshot(
 ) -> Snapshot:
     """Merge a durable transcript with a retained gateway replay window."""
     replay = fold(events)
+    replay_turns = {turn["turnId"]: turn for turn in replay.turns}
     running_turn = replay.runId or _open_replay_turn(events)
     transcript = _restore_logged_compactions(rows, compactions) if compactions else rows
     turns = list(_transcript_turns(transcript))
@@ -490,8 +505,21 @@ def merge_transcript_snapshot(
                 turn_key += ":transcript"
         if index in matched:
             covered.add(matched[index])
-        turn_updates = [("turn.started", {"startedAt": 0}), *updates[index],
-                        ("turn.ended", {"endedAt": 0, "status": "completed"})]
+        replay_turn = replay_turns.get(matched.get(index), {})
+        start = {
+            "startedAt": replay_turn.get("startedAt") or 0,
+            **{key: replay_turn[key] for key in ("source", "causedByProcessId") if key in replay_turn},
+        }
+        for row in turn.rows:
+            if _transcript_role(row) == "user" and is_completion(row):
+                start["source"] = "continuation"
+                if process_id := completion_process(row):
+                    start["causedByProcessId"] = process_id
+                break
+        end = {"endedAt": replay_turn.get("endedAt") or 0, "status": "completed"}
+        if replay_turn.get("usage"):
+            end["usage"] = replay_turn["usage"]
+        turn_updates = [("turn.started", start), *updates[index], ("turn.ended", end)]
         for kind, payload in turn_updates:
             if kind in _CONTENT_ROLES:
                 key = (turn_key, *_content_key(kind, payload))
@@ -499,7 +527,8 @@ def merge_transcript_snapshot(
                     continue
                 seen.add(key)
             history_events.append(SessionEvent(sessionId=session_id, epoch="transcript", seq=len(history_events) + 1,
-                                               turnId=turn_key, participantId="hermes", at=0, type=kind, payload=payload))
+                                               turnId=None if kind == "process.updated" else turn_key,
+                                               participantId="hermes", at=0, type=kind, payload=payload))
 
     history = fold(history_events)
     for message in history.messages:
@@ -531,6 +560,28 @@ def merge_transcript_snapshot(
             existing["systemEvents"][0]["detail"].update(row["systemEvents"][0]["detail"])
         else:
             history.messages.append(row)
+    history_episodes = {turn["turnId"]: turn.get("episodeId", turn["turnId"]) for turn in history.turns}
+    process_owners: dict[str, set[str]] = defaultdict(set)
+    for row in history.messages:
+        for tool in row.get("toolCalls", []):
+            if process_id := tool.get("processId"):
+                process_owners[process_id].add(history_episodes.get(row["turnId"], row["turnId"]))
+    for turn in tail_turns.values():
+        owners = process_owners.get(turn.get("causedByProcessId"), set())
+        if len(owners) == 1 and not turn.get("episodeId"):
+            turn["episodeId"] = next(iter(owners))
+    tail_exits = {
+        event["payload"]["processId"]: event["payload"]["exitCode"]
+        for event in tail_events if event["type"] == "process.updated"
+        and isinstance(event["payload"].get("processId"), str) and type(event["payload"].get("exitCode")) is int
+    }
+    for row in history.messages:
+        for tool in row.get("toolCalls", []):
+            if (process_id := tool.get("processId")) in tail_exits:
+                tool["processExitCode"] = tail_exits[process_id]
+    for row in tail.messages:
+        if row["role"] == "assistant" and (episode := tail_turns.get(row.get("turnId"), {}).get("episodeId")):
+            row["episodeId"] = episode
     tail.messages = history.messages
     if running_turn is not None:
         tail.running, tail.runId = True, running_turn

@@ -37,13 +37,13 @@ class SessionEventUpdate:
 
 
 _EVENT_TYPES = frozenset({
-    "session.created", "turn.started", "turn.ended", "message.user",
+    "session.created", "turn.started", "turn.ended", "turn.linked", "message.user",
     "message.assistant.delta", "message.assistant.completed",
     "thought.delta", "thought.completed", "tool.call.started", "tool.call.updated",
     "tool.call.completed", "approval.requested", "approval.resolved",
-    "session.running", "notice", "snapshot.ready", "context.compacted",
+    "session.running", "notice", "snapshot.ready", "context.compacted", "process.updated",
 })
-_TURN_TYPES = _EVENT_TYPES - {"session.created", "session.running", "notice", "snapshot.ready", "context.compacted"}
+_TURN_TYPES = _EVENT_TYPES - {"session.created", "session.running", "notice", "snapshot.ready", "context.compacted", "process.updated"}
 _NODE_EPOCH = str(uuid4())
 _LOG = logging.getLogger(__name__)
 _SQLITE_TIMEOUT = 5.0
@@ -297,6 +297,45 @@ class EventStore:
                          type=kind, payload=json.loads(payload), at=at)
             for sid, ep, seq, turn, participant, kind, payload, at in rows
         ]
+
+    def background_episode(self, session_id: str, process_id: str) -> str | None:
+        """A durable binding survives node restart; ambiguous IDs never merge."""
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT DISTINCT COALESCE((
+                    SELECT json_extract(start.payload, '$.episodeId')
+                    FROM session_events AS start
+                    WHERE start.session_id = e.session_id AND start.epoch = e.epoch
+                      AND start.turn_id = e.turn_id AND start.type IN ('turn.started', 'turn.linked')
+                      AND json_extract(start.payload, '$.episodeId') IS NOT NULL
+                    ORDER BY start.seq DESC LIMIT 1
+                ), e.turn_id)
+                FROM session_events AS e
+                WHERE e.session_id = ? AND e.participant_id = 'hermes'
+                  AND e.type = 'tool.call.completed' AND e.turn_id IS NOT NULL
+                  AND json_extract(e.payload, '$.processId') = ? LIMIT 2""",
+                (session_id, process_id),
+            ).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
+
+    def background_duration(self, session_id: str, process_id: str, *, resumed: bool) -> int | None:
+        """Enrich legacy history only if an exact process identifies one timed turn."""
+        types = ("turn.started", "turn.linked") if resumed else ("tool.call.completed",)
+        marks = ",".join("?" for _ in types)
+        with self._connection() as db:
+            rows = db.execute(
+                f"""SELECT DISTINCT e.epoch, e.turn_id,
+                    COALESCE(json_extract(finish.payload, '$.durationMs'),
+                             json_extract(finish.payload, '$.endedAt') - json_extract(start.payload, '$.startedAt'))
+                FROM session_events AS e
+                JOIN session_events AS start USING (session_id, epoch, turn_id, participant_id)
+                JOIN session_events AS finish USING (session_id, epoch, turn_id, participant_id)
+                WHERE e.session_id = ? AND e.participant_id = 'hermes' AND e.type IN ({marks})
+                  AND json_extract(e.payload, ?) = ? AND start.type = 'turn.started' AND finish.type = 'turn.ended'
+                LIMIT 2""",
+                (session_id, *types, "$.causedByProcessId" if resumed else "$.processId", process_id),
+            ).fetchall()
+        return rows[0][2] if len(rows) == 1 and type(rows[0][2]) is int and rows[0][2] >= 0 else None
 
     def session_owner(self, session_id: str, preferred_epoch: str) -> tuple[str, str] | None:
         if not self.path.exists():
@@ -558,6 +597,8 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
     approvals: dict[tuple[str, str], dict[str, Any]] = {}
     compactions: dict[str, dict[str, Any]] = {}
     completed_text: set[tuple[str, str]] = set()
+    process_episodes: dict[str, set[str]] = {}
+    process_exits: dict[str, int] = {}
 
     for event in events:
         snapshot.lastSeq = event["seq"]
@@ -570,6 +611,11 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
         elif kind == "session.running":
             snapshot.running = payload["running"]
             snapshot.runId = payload.get("runId") if snapshot.running else None
+        elif kind == "process.updated":
+            # Activity, not a chat message or an executable step.
+            if isinstance(process_id := payload.get("processId"), str) and type(code := payload.get("exitCode")) is int:
+                process_exits[process_id] = code
+            continue
         elif kind == "notice":
             snapshot.notices.append({**payload, **attrs, "at": event["at"]})
         elif kind == "context.compacted":
@@ -585,19 +631,28 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
                 })
         elif kind == "snapshot.ready":
             snapshot.upToSeq = payload["upToSeq"]
-        elif kind in ("turn.started", "turn.ended"):
+        elif kind in ("turn.started", "turn.ended", "turn.linked"):
             if turn_id not in turns:
                 turns[turn_id] = {**attrs, "startedAt": None, "endedAt": None, "usage": {}, "source": "prompt"}
                 snapshot.turns.append(turns[turn_id])
             turn = turns[turn_id]
-            if kind == "turn.started":
-                turn["startedAt"] = payload["startedAt"] or None
-                turn["source"] = payload.get("source", "prompt")
+            if kind in ("turn.started", "turn.linked"):
+                if kind == "turn.started":
+                    turn["startedAt"] = payload["startedAt"] or None
+                    turn["source"] = payload.get("source", "prompt")
+                for field in ("episodeId", "causedByProcessId"):
+                    if payload.get(field):
+                        turn[field] = payload[field]
+                candidates = process_episodes.get(payload.get("causedByProcessId"), set())
+                if not turn.get("episodeId") and len(candidates) == 1:
+                    turn["episodeId"] = next(iter(candidates))
             else:
                 turn.update(endedAt=payload["endedAt"] or None, status=payload["status"],
                             usage=payload.get("usage", {}))
-            if turn["startedAt"] is not None and turn["endedAt"] is not None:
-                turn["durationMs"] = turn["endedAt"] - turn["startedAt"]
+                if payload.get("durationMs") is not None:
+                    turn["durationMs"] = payload["durationMs"]
+            if ("durationMs" not in turn and turn["startedAt"] is not None and turn["endedAt"] is not None):
+                turn["durationMs"] = max(0, turn["endedAt"] - turn["startedAt"])
         elif kind.startswith("approval."):
             key = (turn_id, payload["requestId"])
             if key not in approvals:
@@ -610,6 +665,14 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
                 "attachments": payload.get("attachments", []),
             })
         else:
+            if (kind.startswith("tool.call.") and event["participantId"] == "hermes"
+                    and payload.get("name") in (None, "terminal")
+                    and isinstance(call_id := payload.get("callId"), str) and call_id.startswith("proc-")):
+                continue  # Legacy synthesized process display, never a real tool.
+            if (kind == "tool.call.completed" and payload.get("ok") is True
+                    and isinstance(process_id := payload.get("processId"), str) and turn_id):
+                episode = turns.get(turn_id, {}).get("episodeId", turn_id)
+                process_episodes.setdefault(process_id, set()).add(episode)
             if turn_id not in assistants:
                 assistants[turn_id] = {
                     **attrs, "role": "assistant", "text": "", "thought": "", "toolCalls": [], "attachments": [],
@@ -643,6 +706,21 @@ def fold_ordered(events: Iterable[SessionEvent]) -> Snapshot:
                 elif key not in completed_text:
                     message[field_name] += payload["text"]
 
+    for tool in calls.values():
+        if (process_id := tool.get("processId")) in process_exits:
+            tool["processExitCode"] = process_exits[process_id]
+    for message in snapshot.messages:
+        turn = turns.get(message.get("turnId"))
+        if turn is not None and message["role"] == "assistant":
+            if turn.get("episodeId"):
+                message["episodeId"] = turn["episodeId"]
+            if turn.get("durationMs") is not None:
+                message["durationMs"] = turn["durationMs"]
+            usage = turn["usage"]
+            if "out" in usage:
+                message["turnOutputTokens"] = usage["out"]
+            if "in" in usage and "out" in usage:
+                message["turnTokens"] = usage["in"] + usage["out"]
     for turn in snapshot.turns:
         for name in ("in", "out"):
             if name in turn["usage"]:
@@ -963,6 +1041,9 @@ class SessionEventLog:
             }))
         elif kind == "SessionRunning" and type(frame.get("running")) is bool:
             events.append(("session.running", _event_fields(frame, "running", "runId")))
+        elif kind == "BackgroundProcessUpdate":
+            turn_id = None
+            events.append(("process.updated", _event_fields(frame, "processId", "processStatus", "output", "exitCode")))
         elif kind == "Notice":
             turn_id = None
             events.append(("notice", {
@@ -982,11 +1063,16 @@ class SessionEventLog:
             events.append(("notice", {"level": "error", "text": frame.get("message") or "", "source": provider}))
         elif not turn_id:
             return False
-        elif kind == "Accepted":
+        elif kind == "ExternalRunLinked":
+            events.append(("turn.linked", _event_fields(frame, "episodeId", "causedByProcessId")))
+        elif kind in ("Accepted", "ExternalRunStarted"):
             source = frame.get("source")
             if source not in ("prompt", "continuation", "background"):
                 source = "prompt"
-            events.append(("turn.started", {"startedAt": frame.get("startedAt", at), "source": source}))
+            events.append(("turn.started", {
+                "startedAt": frame.get("startedAt", at), "source": source,
+                **_event_fields(frame, "episodeId", "causedByProcessId"),
+            }))
             if prompt is not None:
                 user = {"text": prompt.text}
                 if prompt.attachments:
@@ -1004,8 +1090,10 @@ class SessionEventLog:
                 status = "cancelled"
             else:
                 status = "failed"
-            ended = {"status": status, "endedAt": frame.get("endedAt", at)}
-            usage = {**(prompt.usage if prompt is not None else {}), **_usage(frame)}
+            ended = {"status": status, "endedAt": frame.get("endedAt", at), **_event_fields(frame, "durationMs")}
+            terminal_usage = frame.get("usage")
+            usage = {**(prompt.usage if prompt is not None else {}),
+                     **(_usage(terminal_usage) if isinstance(terminal_usage, dict) else {}), **_usage(frame)}
             if usage:
                 ended["usage"] = usage
             events.append(("turn.ended", ended))
@@ -1018,7 +1106,7 @@ class SessionEventLog:
             if isinstance(frame.get("text"), str):
                 events.append((f"{prefix}.{suffix}", {"text": frame["text"]}))
         elif kind in ("ToolCall", "ToolCallUpdate") and frame.get("callId"):
-            tool = _event_fields(frame, "callId", "name", "input", "output", "deltaOutput", "durationMs")
+            tool = _event_fields(frame, "callId", "name", "input", "output", "deltaOutput", "durationMs", "processId")
             meta = _event_fields(frame, "title", "toolKind", "error", "decision", "subagentSessionId", "media")
             if meta:
                 tool["meta"] = meta

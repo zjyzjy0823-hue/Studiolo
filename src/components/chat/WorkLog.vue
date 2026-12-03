@@ -11,6 +11,8 @@ const props = defineProps<{
   steps: WorkLogStep[]
   progress?: WorkLogProgress
   durationMs?: number
+  activeStartedAt?: number
+  preserveFold?: boolean
   epochSnapshot?: boolean
   syncMode?: SyncMode
   reveal?: { stepId: string }
@@ -24,7 +26,7 @@ const emit = defineEmits<{
 
 const isOpen = ref(false)
 const isEpoch = computed(() => props.syncMode === 'epoch' || props.epochSnapshot)
-watch(() => props.epochSnapshot && props.steps.some(step => step.type === 'tool'), showTools => {
+watch(() => !props.preserveFold && props.epochSnapshot && props.steps.some(step => step.type === 'tool'), showTools => {
   if (showTools) isOpen.value = true
 }, { immediate: true })
 watch(() => props.reveal, reveal => {
@@ -61,6 +63,15 @@ const tools = computed(() => props.steps.flatMap(step => step.type === 'tool' ? 
 const currentTool = computed(() => props.progress?.type === 'tool' ? describeToolCall(props.progress.tool) : undefined)
 const isThinking = computed(() => props.progress?.type === 'thought')
 const isWorking = computed(() => Boolean(props.progress) && (props.progress?.type !== 'tool' || props.progress.tool.status === 'running'))
+const now = ref(Date.now())
+watch(() => isWorking.value && props.activeStartedAt, (start, _, onCleanup) => {
+  if (!start) return
+  now.value = Date.now()
+  const timer = setInterval(() => { now.value = Date.now() }, 1000)
+  onCleanup(() => clearInterval(timer))
+}, { immediate: true })
+const liveElapsed = computed(() => isWorking.value && props.activeStartedAt
+  ? formatElapsedTime(Math.max(0, now.value - props.activeStartedAt)) : '')
 const label = computed(() => {
   if (currentTool.value) return currentTool.value.label
   if (isThinking.value) return '思考中'
@@ -87,6 +98,7 @@ const label = computed(() => {
       <ThoughtPulseIcon v-else-if="isThinking" class="work-log-icon" :active="!isOpen" />
       <span v-else-if="isWorking" class="work-log-spinner" aria-hidden="true" />
       <span class="work-log-label" :class="{ 'chat-progress-shimmer': isWorking }" aria-live="polite">{{ label }}</span>
+      <span v-if="liveElapsed" class="num faint">{{ liveElapsed }}</span>
       <OpusIcon name="chevD" class="work-log-chevron" />
     </summary>
 
