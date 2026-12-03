@@ -36,6 +36,7 @@ from .audit import audit_event
 from .config import NodeConfig, PathOutsideAllowedRootsError, detect_lan_urls, ensure_allowed_path
 from .core_ingest import CoreIngestUploader
 from .crypto_chunks import generate_file_key
+from .hermes_process import completion_exit_code, completion_process, started_background_process
 from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, relay_hermes_attachment
 from .orch import OrchDispatcher, StartPrompt
 from .terminal_session import TerminalManager
@@ -90,14 +91,8 @@ _PROVIDER_READS = {
     "provider.auth.read": ("read_auth_status", "ProviderAuthSnapshot", "auth", "认证状态"),
     "provider.service.status": ("service_status", "ProviderServiceSnapshot", "service", "服务状态"),
 }
-_EXTERNAL_PROCESS_COMMAND = re.compile(
-    r"^Background Process (?:Finished|Failed to Start|Failed|Terminated|Lost)"
-    r"(?: \(exit [^)]+\))?:\s*[`'\"]?([^\s`'\"]+)", re.IGNORECASE,
-)
-_EXTERNAL_PROCESS_REFERENCE = re.compile(
-    r"\b(proc[_-][\w-]+)\b|\bprocess\s+[`'\"]?([\w.-]+)[`'\"]?\s+"
-    r"(?:completed|finished|failed|exited|terminated|lost)\b", re.IGNORECASE,
-)
+_EXTERNAL_PROCESS_REFERENCE = re.compile(r"\b(proc_[A-Za-z0-9_-]+)\b")
+_EXTERNAL_PROCESS_EXIT = re.compile(r"\bexit(?: code)?[ :]+(-?\d+)\b", re.IGNORECASE)
 
 
 def _is_secret_config_key(key: object) -> bool:
@@ -148,13 +143,6 @@ class SessionStream:
         while len(self.events) > 500 or self.byte_count > 4 * 1024 * 1024:
             self.byte_count -= self.events.popleft()[0]
         return frame
-
-
-@dataclass
-class ExternalProcessEvents:
-    seen: set[tuple[str | None, bytes]] = field(default_factory=set)
-    run_id: str | None = None
-    started: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -229,44 +217,29 @@ def map_external_gateway_event(
     else:
         return None
 
-    if event_type == "agent.terminal.output":
-        process_id = _coerce_external_id(payload.get("process_id"))
-        chunk = payload.get("chunk")
-        if process_id is None or not isinstance(chunk, str) or not chunk:
-            return None
-        return {
-            "type": "ToolCallUpdate",
-            "callId": f"proc-{process_id}",
-            "name": "terminal",
-            "status": "running",
-            "output": chunk,
-            "runId": run_id,
-            "sessionId": session_id,
-            "provider": provider,
-        }
-
     if event_type == "status.update" and payload.get("kind") == "compacted":
-        # Internal routing marker. Only the transcript can confirm a boundary.
         return {"type": "SessionCompacted", "runId": run_id, "sessionId": session_id, "provider": provider}
 
-    if event_type == "status.update" and payload.get("kind") == "process":
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
+    if event_type == "agent.terminal.output" or (
+        event_type == "status.update" and payload.get("kind") == "process"
+    ):
+        chunk = event_type == "agent.terminal.output"
+        output = payload.get("chunk" if chunk else "text")
+        if not isinstance(output, str) or not (output if chunk else output.strip()):
             return None
-        process_id = "latest"
-        if command := _EXTERNAL_PROCESS_COMMAND.match(text.strip()):
-            process_id = command[1]
-        elif reference := _EXTERNAL_PROCESS_REFERENCE.search(text):
-            process_id = reference[1] or reference[2]
+        process_id = _coerce_external_id(payload.get("process_id") or (payload.get("session_id") if chunk else None))
+        if not process_id and not chunk and (match := _EXTERNAL_PROCESS_REFERENCE.search(output)):
+            process_id = match[1]
+        exit_code = payload.get("exit_code")
+        if type(exit_code) is not int and not chunk and (match := _EXTERNAL_PROCESS_EXIT.search(output)):
+            exit_code = int(match[1])
         return {
-            "type": "ToolCallUpdate",
-            "callId": f"proc-{process_id}",
-            "name": "terminal",
-            "status": "completed",
-            "output": text,
-            "runId": run_id,
-            "sessionId": session_id,
-            "provider": provider,
+            "type": "BackgroundProcessUpdate",
+            "sessionId": session_id, "provider": provider,
+            "processStatus": "output" if chunk else "status",
+            "output": output,
+            **({"processId": process_id} if process_id else {}),
+            **({"exitCode": exit_code} if type(exit_code) is int else {}),
         }
 
     if event_type in ("message.delta", "message.token", "message.interim"):
@@ -379,6 +352,8 @@ def map_external_gateway_event(
             "sessionId": session_id,
             "provider": provider,
         }
+        if name in (None, "terminal") and (process_id := started_background_process(result, raw_output)):
+            frame["processId"] = process_id
         if is_error and error_val is not None:
             frame["error"] = _stringify_external_output(error_val)
         return frame
@@ -386,8 +361,15 @@ def map_external_gateway_event(
     if event_type in ("turn.completed", "turn.ended", "message.complete") or (
         event_type == "session.info" and payload.get("running") is False
     ):
+        raw_usage = payload.get("turn_usage")
+        usage = {
+            target: raw_usage[source] for source, target in (("input", "inputTokens"), ("output", "outputTokens"))
+            if type(raw_usage.get(source)) is int and raw_usage[source] >= 0
+        } if isinstance(raw_usage, dict) else {}
         return {
             "type": "Completed",
+            **({"usage": usage} if usage else {}),
+            **({"durationMs": duration} if (duration := _extract_external_duration_ms(payload)) is not None else {}),
             "runId": run_id,
             "sessionId": session_id,
             "provider": provider,
@@ -440,9 +422,11 @@ class AgentNodeDaemon:
         self._send_lock = asyncio.Lock()
         self._ws: Any = None
         self._external_run_ids: dict[str, str] = {}
+        self._external_run_started_at: dict[str, int] = {}
+        self._external_run_causes: dict[str, str] = {}
+        self._external_provider_turns: dict[str, str] = {}
         self._last_external_run_ids: dict[str, str] = {}
-        self._external_run_seq: dict[str, int] = {}
-        self._external_process_events: dict[str, ExternalProcessEvents] = {}
+        self._external_run_seq: dict[str, tuple[int, int]] = {}
         self._external_event_tasks: set[asyncio.Task[None]] = set()
         session_events_setting = os.getenv("STUDIOLO_SESSION_EVENTS", "1").strip().lower()
         self._session_event_log = (
@@ -553,7 +537,21 @@ class AgentNodeDaemon:
 
     def _next_external_run_id(self, session_id: str, params: dict[str, Any]) -> str:
         existing = self._external_run_ids.get(session_id)
+        payload = params.get("payload")
+        process_id = completion_process(payload) if isinstance(payload, dict) else None
+        if process_id and self._external_run_causes.get(session_id) != process_id:
+            if (exit_code := completion_exit_code(payload)) is not None:
+                self._queue_external_frame(self._ws, {
+                    "type": "BackgroundProcessUpdate", "provider": "hermes", "sessionId": session_id,
+                    "processId": process_id, "exitCode": exit_code, "processStatus": "exited",
+                })
         if existing is not None:
+            if process_id and self._external_run_causes.get(session_id) != process_id:
+                self._external_run_causes[session_id] = process_id
+                self._queue_external_frame(self._ws, {
+                    "type": "ExternalRunLinked", "provider": "hermes", "sessionId": session_id,
+                    "runId": existing, "causedByProcessId": process_id,
+                })
             return existing
         turn_started_at: float | None = None
         hermes = self.adapters.get("hermes")
@@ -573,22 +571,26 @@ class AgentNodeDaemon:
             if isinstance(turn_started_at, (int, float)) and math.isfinite(turn_started_at) and turn_started_at > 0
             else now
         )
-        run_id = f"external-{int(started_at)}"
-        if run_id == self._last_external_run_ids.get(session_id):
-            now_id = f"external-{int(now)}"
-            if now_id != self._last_external_run_ids.get(session_id):
-                run_id = now_id
-            else:
-                seq = self._external_run_seq.get(session_id, 0) + 1
-                self._external_run_seq[session_id] = seq
-                run_id = f"external-{int(now)}-{seq}"
+        stamp = int(started_at)
+        last_stamp, counter = self._external_run_seq.get(session_id, (0, 0))
+        last_run = self._last_external_run_ids.get(session_id)
+        if last_run and (match := re.fullmatch(r"external-(\d+)(?:-(\d+))?", last_run)):
+            last_stamp, counter = max((last_stamp, counter), (int(match[1]), int(match[2] or 0)))
+        stamp, counter = (last_stamp, counter + 1) if stamp <= last_stamp else (stamp, 0)
+        self._external_run_seq[session_id] = (stamp, counter)
+        run_id = f"external-{stamp}" + (f"-{counter}" if counter else "")
         self._external_run_ids[session_id] = run_id
+        self._external_run_started_at[session_id] = int(started_at * 1000)
         self._last_external_run_ids[session_id] = run_id
-        # Persist the boundary before subsequent frames without sending a synthetic Accepted to Core.
-        self._queue_external_frame(None, {
-            "type": "Accepted", "provider": "hermes", "sessionId": session_id,
+        self._external_run_causes.pop(session_id, None)
+        if process_id:
+            self._external_run_causes[session_id] = process_id
+        # Send the actual external execution boundary; clients must not match it to the outbox.
+        self._queue_external_frame(self._ws, {
+            "type": "ExternalRunStarted", "provider": "hermes", "sessionId": session_id,
             "runId": run_id, "requestId": run_id, "startedAt": int(started_at * 1000),
             "source": "continuation",
+            **({"causedByProcessId": process_id} if process_id else {}),
         })
         return run_id
 
@@ -625,12 +627,21 @@ class AgentNodeDaemon:
         try:
             if not isinstance(session_id, str) or not session_id.strip() or not isinstance(params, dict):
                 return
-            # 仅过滤本节点正在执行的本地回合，避免与本地转发重复（不含压缩态）。
-            if ("hermes", session_id) in self._active_runs:
-                return
             event_type = params.get("type")
             payload = params.get("payload")
+            # Local prompt handling already forwards model/tool data, not independent process activity.
+            if ("hermes", session_id) in self._active_runs and not (
+                event_type == "agent.terminal.output"
+                or (event_type == "status.update" and isinstance(payload, dict) and payload.get("kind") == "process")
+            ):
+                return
+            provider_turn = _coerce_external_id(params.get("admission_id"))
+            bound = self._external_provider_turns.get(session_id)
             if event_type == "message.start":
+                if provider_turn and bound and provider_turn != bound:
+                    self._external_run_ids.pop(session_id, None)
+                if provider_turn:
+                    self._external_provider_turns[session_id] = provider_turn
                 self._next_external_run_id(session_id, params)
                 return
             if event_type == "session.info" and isinstance(payload, dict):
@@ -640,6 +651,8 @@ class AgentNodeDaemon:
                     return
                 if running is False and session_id not in self._external_run_ids:
                     return
+            if provider_turn and bound and provider_turn != bound:
+                return
             run_id = self._external_run_ids.get(session_id)
             frame = map_external_gateway_event(session_id, params, run_id or "__probe__")
             if frame is None:
@@ -650,47 +663,23 @@ class AgentNodeDaemon:
                     self._external_event_tasks.add(task)
                     task.add_done_callback(self._external_event_tasks.discard)
                 return
-            event_is_chunk = event_type == "agent.terminal.output"
-            event_is_status = event_type == "status.update"
-            process_events = None
-            if (event_is_chunk or event_is_status
-                    or (frame["type"] == "ToolCall" and frame["callId"].startswith("proc-"))):
-                process_events = self._external_process_events.get(session_id)
-                if process_events is None:
-                    process_events = self._external_process_events[session_id] = ExternalProcessEvents()
-                if event_is_chunk or event_is_status:
-                    # Dedup across turn boundaries before a repeat can mint an empty continuation.
-                    scope = frame["callId"] if event_is_chunk else None
-                    key = (scope, sha256(frame["output"].encode()).digest())
-                    if key in process_events.seen:
-                        return
-                    process_events.seen.add(key)
+            if frame["type"] == "BackgroundProcessUpdate":
+                self._queue_external_frame(self._ws, frame)
+                return
             if run_id is None:
+                if frame["type"] == "Completed":
+                    return
                 run_id = self._next_external_run_id(session_id, params)
                 frame["runId"] = run_id
                 if "requestId" in frame:
                     frame["requestId"] = run_id
-            if process_events is not None:
-                # Tool cards are scoped to the turn in both the store and the UI.
-                if process_events.run_id != run_id:
-                    process_events.run_id = run_id
-                    process_events.started.clear()
-                call_id = frame["callId"]
-                first_frame = call_id not in process_events.started
-                process_events.started.add(call_id)
-                if event_is_chunk:
-                    if first_frame:
-                        frame["type"] = "ToolCall"
-                    else:
-                        frame["deltaOutput"] = frame.pop("output")
-                elif event_is_status and first_frame:
-                    self._queue_external_frame(self._ws, {
-                        "type": "ToolCall", "callId": call_id, "name": frame["name"],
-                        "status": "running", "runId": run_id, "sessionId": session_id,
-                        "provider": frame["provider"],
-                    })
             if frame["type"] == "Completed":
                 self._external_run_ids.pop(session_id, None)
+                self._external_run_causes.pop(session_id, None)
+                self._external_provider_turns.pop(session_id, None)
+                started_at = self._external_run_started_at.pop(session_id, None)
+                if started_at is not None:
+                    frame["durationMs"] = frame.get("durationMs", max(0, int(time.time() * 1000) - started_at))
             self._queue_external_frame(self._ws, frame)
         except Exception:
             _LOG.debug("Skipping invalid external Hermes session event", exc_info=True)
@@ -903,6 +892,13 @@ class AgentNodeDaemon:
         async with self._send_lock:
             if provider is not None:
                 frame = {"provider": provider, **frame}
+            if (frame.get("type") in ("ExternalRunStarted", "ExternalRunLinked") and self._session_event_log is not None
+                    and (process_id := frame.get("causedByProcessId"))):
+                episode = await asyncio.to_thread(
+                    self._session_event_log.store.background_episode, frame["sessionId"], process_id,
+                )
+                if episode:
+                    frame = {**frame, "episodeId": episode}
             compaction = self._observe_compaction_usage(frame, context_read_started_at=context_read_started_at)
             events = (frame, compaction) if compaction is not None else (frame,)
             if self._session_event_log is not None:
@@ -1205,6 +1201,30 @@ class AgentNodeDaemon:
             evt["requestId"] = request_id
         await self._send_ws(ws, evt)
         return artifact_ref
+
+    def _enrich_background_history(self, session_id: str, history: list[dict[str, Any]]) -> None:
+        if self._session_event_log is None:
+            return
+        store = self._session_event_log.store
+        last_response: dict[str, dict[str, Any]] = {}
+        last_origin: dict[str, str] = {}
+        active_episodes: dict[str, dict[str, Any]] = {}
+        for row in history:
+            if row.get("role") != "assistant" or not (episode := row.get("episodeId")):
+                continue
+            if process := row.get("causedByProcessId"):
+                last_response[process] = row
+            else:
+                active_episodes[episode] = row
+                for tool in row.get("toolCalls", []):
+                    if process := tool.get("processId"):
+                        last_origin[episode] = process
+        for episode, process in last_origin.items():
+            if (duration := store.background_duration(session_id, process, resumed=False)) is not None:
+                active_episodes[episode]["durationMs"] = duration
+        for process, row in last_response.items():
+            if (duration := store.background_duration(session_id, process, resumed=True)) is not None:
+                row["durationMs"] = duration
 
     async def _read_session_replay(self, frame: dict[str, Any]) -> dict[str, Any]:
         log = self._session_event_log
@@ -1945,6 +1965,8 @@ class AgentNodeDaemon:
                     else min(MAX_WINDOW_LIMIT, max(effective_limit + 1, DEFAULT_WINDOW_MESSAGES + 1))
                 )
                 source = await adapter.get_history(session_id=sid, limit=fetch_limit)
+                if provider == "hermes" and any(row.get("episodeId") for row in source):
+                    await asyncio.to_thread(self._enrich_background_history, sid, source)
                 model_fields = getattr(adapter, "session_model_fields", lambda _sid: {})(sid)
                 effort = getattr(adapter, "session_effort_fields", lambda _sid: {})(sid)
                 if before:
@@ -1975,6 +1997,8 @@ class AgentNodeDaemon:
                     )
                     if not is_running and len(source) == fetch_limit and fetch_limit < MAX_WINDOW_LIMIT and page.start_index == 0:
                         source = await adapter.get_history(session_id=sid, limit=MAX_WINDOW_LIMIT)
+                        if provider == "hermes" and any(row.get("episodeId") for row in source):
+                            await asyncio.to_thread(self._enrich_background_history, sid, source)
                         page = window_messages(
                             source,
                             max_turns=DEFAULT_WINDOW_TURNS,

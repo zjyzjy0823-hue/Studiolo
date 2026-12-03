@@ -76,10 +76,13 @@ ALLOWED_CLIENT_COMMANDS = frozenset({
 })
 ALLOWED_NODE_EVENTS = frozenset({
     "Accepted",
+    "ExternalRunStarted",
+    "ExternalRunLinked",
     "ThoughtDelta",
     "TextDelta",
     "ToolCall",
     "ToolCallUpdate",
+    "BackgroundProcessUpdate",
     "TodoUpdated",
     "PermissionRequest",
     "FormRequest",

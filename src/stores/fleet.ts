@@ -19,7 +19,6 @@ import { normalizeCoreOrigin } from '../services/fleetUrl'
 import { FleetLocalStore, type FleetOutboxItem } from '../services/fleetLocal'
 import { messageCache, type MessageCacheRecord } from '../services/messageCache'
 import { applySystemNotices } from '../services/systemNotices'
-import { useAutoSummarize } from '../composables/useAutoSummarize'
 import { isSessionArchived } from '../composables/useSessionOrganization'
 import { hasEpochMessageContent, mapEpochSnapshotMessage, normalizeEpochMessageContent, type EpochSnapshotMessage } from '../services/epochSnapshot'
 import { createSessionSync, fetchOlder, readSyncMode } from '../services/sessionSync'
@@ -136,7 +135,6 @@ const NODE_FILE_READ_TIMEOUT_MS = 30_000
 const MAX_PENDING_NODE_FILE_READS = 8
 const NODE_FILE_READ_REQUEST_PREFIX = 'node-file-read-'
 const ACTIVITY_TOOLS = new Set(['terminal', 'delegate_task', 'process_manage'])
-const autoSummaryCallIds = new Set<string>()
 type ActivityRequest = {
   requestedAt: number
   pending?: boolean
@@ -207,7 +205,6 @@ export function traceFleetRoute(reason: string, detail: Record<string, unknown> 
 
 const useFleetStoreInternal = defineStore('fleet', () => {
   const auth = useAuthStore()
-  const { enabled: autoSummarizeEnabled } = useAutoSummarize()
   const useLinkedCore = computed(() => auth.mode === 'local' && auth.workstation)
   const linkedCore = computed(() => useLinkedCore.value && auth.coreConnection?.connected ? auth.coreConnection : null)
   type FleetRoute = { origin: string; token: string }
@@ -2607,7 +2604,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           : m.systemEvents?.length
             ? existing.find(row => row.id === m.id)
             : [...existing].reverse().find(row => sameTurnContent(row, m))
-        if (!snapshot && live && live.text.length >= (m.text?.length ?? 0) && (live.thought?.length ?? 0) >= (m.thought?.length ?? 0) &&
+        if (!snapshot && !m.episodeId && live && live.text.length >= (m.text?.length ?? 0) && (live.thought?.length ?? 0) >= (m.thought?.length ?? 0) &&
           (live.toolCalls?.length ?? 0) >= (m.toolCalls?.length ?? 0)) {
           return live.delivery === 'sending' ? { ...live, delivery: 'sent' } : live
         }
@@ -2621,6 +2618,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
               detail: tc.detail,
               status: tc.status || 'completed',
               backgrounded: tc.backgrounded,
+              processId: tc.processId,
+              processExitCode: tc.processExitCode,
               input: tc.input,
               output: tc.output,
               error: tc.error,
@@ -2652,6 +2651,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           nodeId,
           provider,
           runId: m.runId,
+          episodeId: m.episodeId,
+          durationMs: m.durationMs,
+          turnTokens: m.turnTokens,
+          turnOutputTokens: m.turnOutputTokens,
           requestId: m.requestId,
           text: m.text ?? '',
           ...(m.systemEvents?.length ? { systemEvents: m.systemEvents } : {}),
@@ -2839,6 +2842,43 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       return
     }
 
+    if (etype === 'BackgroundProcessUpdate') {
+      // Hermes owns completion notifications. Updating activity must not send another prompt.
+      if (frame.processId && typeof frame.exitCode === 'number') {
+        const rows = messagesBySession.value[sKey]
+        if (rows?.some(row => row.toolCalls?.some(tool => tool.processId === frame.processId))) {
+          messagesBySession.value = { ...messagesBySession.value, [sKey]: rows.map(row =>
+            row.toolCalls?.some(tool => tool.processId === frame.processId) ? {
+              ...row,
+              toolCalls: row.toolCalls.map(tool => tool.processId === frame.processId
+                ? { ...tool, processExitCode: frame.exitCode } : tool),
+            } : row,
+          ) }
+        }
+      }
+      if (frame.processStatus !== 'output') void refreshSessionActivity(sKey, true)
+      return
+    }
+
+    if (etype === 'ExternalRunLinked' && frame.runId && frame.episodeId) {
+      updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, msg => ({
+        ...msg, episodeId: frame.episodeId,
+      }), false)
+      return
+    }
+
+    if (etype === 'ExternalRunStarted' && frame.runId) {
+      const rid = frame.runId
+      const active = runningBySession.value[sKey]
+      if (active && active !== rid) return
+      reconcileRuntime(sKey, { ...frame, active: true })
+      updateAssistantMessage(sKey, nodeId, effProvider, rid, frame.requestId, msg => ({
+        ...msg, streaming: true, episodeId: frame.episodeId ?? msg.episodeId,
+        activeStartedAt: frame.startedAt, liveProgress: { type: 'thought' },
+      }))
+      return
+    }
+
     if (etype === 'Accepted') {
       const rid = frame.runId || frame.requestId || createRequestId()
       const requestId = frame.requestId || rid
@@ -2949,6 +2989,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
 
     if ((etype === 'ToolCall' || etype === 'ToolCallUpdate') && (frame.name || frame.callId)) {
+      if (effProvider === 'hermes' && frame.callId?.startsWith('proc-') && (!frame.name || frame.name === 'terminal')) {
+        // An older node still sends display-only process events on the tool channel.
+        if (frame.status === 'completed') void refreshSessionActivity(sKey, true)
+        return
+      }
       const callKey = frame.callId || `legacy-${frame.name || 'tool'}`
       const finished = frame.status === 'success' || normalizeToolStatus(frame.status) !== 'running'
       let refreshActivity = false
@@ -2968,7 +3013,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...msg,
           toolCalls,
           parts: appendMessagePart(msg.parts, { type: 'tool', callId: callKey }),
-          ...(isActiveRun ? { streaming: true, liveProgress: { type: 'tool', callId: callKey } } : {}),
+          ...(isActiveRun ? { streaming: true, liveProgress: finished && msg.activeStartedAt
+            ? { type: 'thought' } : { type: 'tool', callId: callKey } } : {}),
           ...(nextMedia ? { media: nextMedia } : {}),
         }
       }, isActiveRun)
@@ -2976,10 +3022,6 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         settleApproval(frame.callId, frame.decision)
       }
       if (refreshActivity) void refreshSessionActivity(sKey, true)
-      if (etype === 'ToolCallUpdate' && frame.callId?.startsWith('proc-') && frame.status === 'completed'
-        && !isActiveRun && autoSummarizeEnabled.value) {
-        scheduleBackgroundSummary(sKey, frame.callId)
-      }
       return
     }
 
@@ -3437,7 +3479,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       const promptMeta =
         (frame.runId ? pendingRunPrompts.get(`${sKey}::${frame.runId}`) : undefined) ??
         (frame.requestId ? pendingRunPrompts.get(`${sKey}::${frame.requestId}`) : undefined)
-      const durationMs = promptMeta?.startedAt ? Math.max(0, Date.now() - promptMeta.startedAt) : undefined
+      const durationMs = typeof frame.durationMs === 'number' && Number.isFinite(frame.durationMs) && frame.durationMs >= 0
+        ? frame.durationMs
+        : promptMeta?.startedAt ? Math.max(0, Date.now() - promptMeta.startedAt) : undefined
       const modelIdEff = promptMeta?.model ?? sessionsByKey.value[sKey]?.currentModel ?? runSettings.value[sKey]?.model
       const modelLabel = modelIdEff
         ? (catalogs.value[`${nodeId}::${effProvider}`]?.models.find(m => m.id === modelIdEff)?.label || modelIdEff)
@@ -4068,6 +4112,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           fallbackId: `hist-${requestId}-${index}`,
           fallbackCreatedAt: startedAt.get(message.turnId ?? '') ?? now,
           liveRunId: snapshot.running ? snapshot.runId : undefined,
+          liveStartedAt: snapshot.running && snapshot.runId ? startedAt.get(snapshot.runId) ?? undefined : undefined,
         })).filter(hasEpochMessageContent)
         if (pendingHistoryPages.value[sKey] !== requestId) {
           clearHistory(sKey)
@@ -4756,28 +4801,6 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       imagePreviewByArtifactId.value = { ...imagePreviewByArtifactId.value, ...nextPreviews }
     }
     return uploadedRefs
-  }
-
-  function scheduleBackgroundSummary(sKey: string, callId: string) {
-    function skipIfBusy(): boolean {
-      if (!runningBySession.value[sKey] && !outbox.value.some(item => item.sessionKey === sKey)) return false
-      console.debug('[fleet] 跳过后台任务自动总结：会话运行中或有待发消息', { sKey, callId })
-      return true
-    }
-
-    if (autoSummaryCallIds.has(callId) || skipIfBusy()) return
-    autoSummaryCallIds.add(callId)
-    const route = fleetRoute.value
-    setTimeout(() => {
-      if (!autoSummarizeEnabled.value || intentionalClose || fleetRoute.value !== route || !sessionsByKey.value[sKey] || skipIfBusy()) {
-        autoSummaryCallIds.delete(callId)
-        return
-      }
-      const text = `后台任务 ${callId} 已完成，输出见工具卡。请用不超过 3 行总结结果与下一步建议，不要重复执行该命令。`
-      void sendPromptToSpecificSession(sKey, text).catch(error => {
-        console.debug('[fleet] 后台任务自动总结发送失败', { sKey, callId, error })
-      })
-    }, 800)
   }
 
   async function sendPromptToSpecificSession(sKey: string, text: string, files: File[] = [], options?: RunOptions) {

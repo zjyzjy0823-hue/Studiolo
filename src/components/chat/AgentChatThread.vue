@@ -2840,11 +2840,13 @@ async function retryTurn(msg: ChatMessage) {
                           v-if="item.type === 'work-log'"
                           :steps="item.steps"
                           :progress="item.progress"
+                          :active-started-at="item.progress ? row.msg.activeStartedAt : undefined"
+                          :preserve-fold="row.msg.provider === 'hermes' && Boolean(row.msg.episodeId || row.msg.toolCalls?.some(tool => tool.processId))"
                           :duration-ms="assistantTurns.get(row.msg.id)?.lastWorkLogId === item.id ? row.msg.durationMs : undefined"
                           :epoch-snapshot="row.msg.epochSnapshot"
                           :sync-mode="fleet.syncMode"
                           :reveal="revealedWorkLog?.logId === item.id ? revealedWorkLog : undefined"
-                          :step-count="row.stepCount"
+                          :step-count="item.steps.filter(step => step.type === 'tool').length"
                           @open-file="fp => emit('openFile', fp)"
                           @open-subagent="sid => emit('openSubagent', sid)"
                         />
@@ -2888,6 +2890,11 @@ async function retryTurn(msg: ChatMessage) {
                     </div>
                   </template>
                   <div v-else-if="row.msg.streaming" class="typing" aria-label="思考与输出中"><i></i><i></i><i></i></div>
+
+                  <div v-for="tool in row.msg.toolCalls?.filter(tool => tool.processId)" :key="`process-${tool.id}`" class="faint">
+                    <template v-if="tool.processExitCode != null">后台任务已结束（exit {{ tool.processExitCode }}）</template>
+                    <template v-else-if="activityProcesses.some(process => process.id === tool.processId && process.status === 'running')">后台任务运行中</template>
+                  </div>
 
                   <FormQuestionCard
                     v-for="frm in row.msg.forms"

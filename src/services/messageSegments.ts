@@ -493,6 +493,10 @@ export function buildTurnRenderItems(
 }
 
 // Keep user-visible prose and attachments in place when a provider emits them between steps.
+function progressLabel(progress: ChatMessage['liveProgress']): 'thought' | 'text' | undefined {
+  return progress?.type === 'thought' || progress?.type === 'text' ? progress.type : undefined
+}
+
 export function buildThreadRenderItems(
   msg: ChatMessage,
   imagePreviewByArtifactId: Record<string, string> = {},
@@ -522,6 +526,9 @@ export function buildThreadRenderItems(
   if (msg.streaming) {
     const logs = out.filter(item => item.type === 'work-log')
     const latestLog = logs.at(-1)
+    if (!latestLog && progressLabel(msg.liveProgress)) {
+      out.push({ type: 'work-log', id: `${msg.id}-active-work`, steps: [], progress: { type: progressLabel(msg.liveProgress)! }, isLast: true })
+    }
     const progress = msg.liveProgress
     if (latestLog && progress?.type === 'tool') {
       for (const log of logs) {
@@ -617,6 +624,69 @@ function buildSyntheticTurn(currentGroup: Array<{ msg: ChatMessage; sourceIndex:
   }
 }
 
+function buildLinkedEpisode(group: Array<{ msg: ChatMessage; sourceIndex: number }>): ThreadRow {
+  const row = buildSyntheticTurn(group)
+  const last = group.at(-1)!
+  const members = group.map(item => item.msg)
+  const parts: NonNullable<ChatMessage['parts']> = []
+  const idsSeen = new Set<string>()
+  const idsByTurn: Map<string, string>[] = []
+  for (const [index, message] of members.entries()) {
+    const ids = new Map((message.toolCalls ?? []).map(tool => {
+      const id = tool.callId || tool.id
+      const scoped = idsSeen.has(id) ? `${index}:${id}` : id
+      idsSeen.add(id)
+      return [id, scoped]
+    }))
+    idsByTurn.push(ids)
+    const used = new Set<string>()
+    const source = message.parts?.length ? message.parts : [
+      ...(message.thought ? [{ type: 'thought' as const, text: message.thought }] : []),
+      ...(message.toolCalls ?? []).map(tool => ({ type: 'tool' as const, callId: tool.callId || tool.id })),
+      ...(message.text ? [{ type: 'text' as const, text: message.text }] : []),
+    ]
+    for (const part of source) {
+      if (part.type !== 'tool') parts.push(part)
+      else if (ids.has(part.callId)) {
+        used.add(part.callId)
+        parts.push({ type: 'tool', callId: ids.get(part.callId)! })
+      }
+    }
+    if (message.text && !source.some(part => part.type === 'text')) parts.push({ type: 'text', text: message.text })
+    for (const [id, scoped] of ids) if (!used.has(id)) parts.push({ type: 'tool', callId: scoped })
+  }
+  const active = [...group].reverse().find(item => item.msg.streaming)
+  const progress = active?.msg.liveProgress
+  const sum = (field: 'turnTokens' | 'turnOutputTokens') => {
+    const values = members.flatMap(message => typeof message[field] === 'number' ? [message[field]!] : [])
+    return values.length ? values.reduce((total, count) => total + count, 0) : undefined
+  }
+  return {
+    ...row,
+    // Keep the rendered key stable, but bind actionable controls to the latest original row.
+    sourceIndex: last.sourceIndex,
+    msg: {
+      ...row.msg,
+      episodeId: members[0].episodeId ?? members[0].runId,
+      text: members.map(m => m.text).filter(Boolean).join('\n\n'),
+      parts,
+      toolCalls: members.flatMap((m, index) => (m.toolCalls ?? []).map(tool => {
+        const id = idsByTurn[index].get(tool.callId || tool.id)!
+        return { ...tool, id, callId: id }
+      })),
+      media: members.flatMap(m => m.media ?? []),
+      artifacts: members.flatMap(m => m.artifacts ?? []),
+      turnTokens: sum('turnTokens'),
+      turnOutputTokens: sum('turnOutputTokens'),
+      streaming: Boolean(active),
+      activeStartedAt: active?.msg.activeStartedAt,
+      liveProgress: progress?.type === 'tool'
+        ? { type: 'tool', callId: idsByTurn[group.indexOf(active!)].get(progress.callId) ?? progress.callId }
+        : progress,
+    },
+  }
+}
+
 export function groupThreadTurns(messages: ChatMessage[]): ThreadRow[] {
   const rows: ThreadRow[] = []
   let currentGroup: Array<{ msg: ChatMessage; sourceIndex: number }> = []
@@ -632,13 +702,36 @@ export function groupThreadTurns(messages: ChatMessage[]): ThreadRow[] {
         stepCount: countMessageTools(item.msg),
       })
     } else {
-      rows.push(buildSyntheticTurn(currentGroup))
+      rows.push(currentGroup.some(item => item.msg.episodeId)
+        ? buildLinkedEpisode(currentGroup) : buildSyntheticTurn(currentGroup))
     }
     currentGroup = []
   }
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
+    const episode = msg.episodeId ?? msg.runId
+    const eligible = msg.role === 'assistant' && !hasOperabilityBlocker(msg) && Boolean(episode)
+    if (eligible) {
+      let end = i + 1
+      while (end < messages.length) {
+        const next = messages[end]
+        if (next.role !== 'assistant' || hasOperabilityBlocker(next) || next.episodeId !== episode) break
+        end++
+      }
+      if (end > i + 1 || msg.episodeId) {
+        flushGroup()
+        if (end > i + 1) {
+          rows.push(buildLinkedEpisode(messages.slice(i, end).map((member, offset) => ({
+            msg: member, sourceIndex: i + offset,
+          }))))
+        } else {
+          rows.push({ msg, sourceIndex: i, memberIds: [msg.id], stepCount: countMessageTools(msg) })
+        }
+        i = end - 1
+        continue
+      }
+    }
     if (msg.role !== 'assistant' || hasTextOrMedia(msg) || hasOperabilityBlocker(msg)) {
       flushGroup()
       rows.push({

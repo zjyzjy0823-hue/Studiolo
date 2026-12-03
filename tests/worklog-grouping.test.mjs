@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { groupThreadTurns } from '../src/services/messageSegments.ts'
+import { buildThreadRenderItems, groupThreadTurns } from '../src/services/messageSegments.ts'
 
 test('1. 相邻 3 条 tool-only assistant → 1 个 ThreadRow，parts 合并，stepCount === 3，sourceIndex 指向第一条', () => {
   const messages = [
@@ -253,4 +253,27 @@ test('8. sourceIndex 在合并后仍指向 effectiveMessages 的正确下标（�
   assert.equal(rows[2].sourceIndex, 4, '后续普通消息的 sourceIndex 必须指向其在 effectiveMessages 中的原始下标 4')
   assert.equal(rows[2].msg.id, 'm4')
   assert.deepEqual(rows[2].memberIds, ['m4'])
+})
+
+test('明确关联的续跑保持原卡 key，并恢复折叠工作行', () => {
+  const initial = { id: 'initial', runId: 'run-a', role: 'assistant', nodeId: 'node', provider: 'hermes',
+    text: 'BG_STARTED', durationMs: 20000, createdAt: 1000,
+    toolCalls: [{ id: 'call', callId: 'call', name: 'terminal', status: 'completed' }] }
+  const continuation = { ...initial, id: 'continuation', runId: 'run-b', episodeId: 'run-a',
+    text: '', toolCalls: [], durationMs: undefined, streaming: true, liveProgress: { type: 'thought' } }
+  let [row] = groupThreadTurns([initial, continuation])
+  assert.equal(row.msg.id, 'initial')
+  assert.equal(row.stepCount, 1)
+  assert.equal(row.msg.streaming, true)
+  assert.equal(buildThreadRenderItems(row.msg).find(item => item.type === 'work-log').progress.type, 'thought')
+
+  const completed = { ...continuation, streaming: false, liveProgress: undefined, text: 'done', durationMs: 13000 }
+  const rows = groupThreadTurns([initial, completed])
+  assert.equal(rows.length, 1)
+  ;[row] = rows
+  assert.equal(row.msg.durationMs, 33000)
+  assert.deepEqual(buildThreadRenderItems(row.msg).filter(item => item.type === 'text').map(item => item.text),
+    ['BG_STARTED', 'done'])
+  assert.equal(buildThreadRenderItems(row.msg).some(item => item.progress), false)
+  assert.equal(groupThreadTurns([initial, { ...initial, role: 'user', id: 'new-user' }, completed]).length, 3)
 })

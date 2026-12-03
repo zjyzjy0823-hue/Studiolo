@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from agent_node.adapters.hermes_ws import _transcript_history
 from agent_node.adapters.hermes_replay import merge_transcript_snapshot, normalize_gateway_replay
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon
@@ -173,89 +174,68 @@ def test_external_text_is_recorded_while_core_is_offline(make_node):
         asyncio.run(run())
 
 
-def test_external_process_chunks_append_and_reuse_the_tool_call(make_node):
+def test_external_process_activity_never_creates_a_turn_or_tool(make_node):
     node = make_node()
     node._ws = ws = AsyncMock()
     log = node._session_event_log
-    session = "external-process"
-    process_id = "proc_abc123"
-    call_id = f"proc-{process_id}"
+    sid = "external-process"
 
     async def run():
-        for chunk in ("ready\n", " ready\n", "ready\n"):
-            node._on_external_session_event(session, {
-                "type": "agent.terminal.output", "payload": {"process_id": process_id, "chunk": chunk},
-            })
+        for kind, payload in (
+            ("agent.terminal.output", {"process_id": "proc_abc123", "chunk": "ready"}),
+            ("status.update", {"kind": "process", "text": "Background process proc_abc123 completed (exit code 0)."}),
+            ("status.update", {"kind": "process", "text": "Background Process Finished: sleep 8"}),
+            ("turn.completed", {}),
+        ):
+            node._on_external_session_event(sid, {"type": kind, "payload": payload})
         await asyncio.gather(*node._external_event_tasks)
 
-        started, updated = [json.loads(call.args[0]) for call in ws.send.await_args_list]
-        run_id = started["runId"]
-        assert run_id.startswith("external-")
-        fields = {"callId": call_id, "name": "terminal", "status": "running",
-                  "runId": run_id, "sessionId": session, "provider": "hermes"}
-        assert started == {**fields, "type": "ToolCall", "output": "ready\n"}
-        assert updated == {**fields, "type": "ToolCallUpdate", "deltaOutput": " ready\n"}
-
-        events = log.store.events_since(session, log.epoch, 0)
-        assert [event["type"] for event in events] == [
-            "turn.started", "session.running", "tool.call.started", "tool.call.updated",
-        ]
-        assert events[0]["payload"]["source"] == "continuation"
-        assert {event["turnId"] for event in events} == {run_id}
-        message, = log.store.snapshot(session, log.epoch).messages
-        tool, = message["toolCalls"]
-        assert message["role"] == "assistant"
-        assert (tool["callId"], tool["status"], tool["output"]) == (call_id, "running", "ready\n ready\n")
-
-        text = f"Background process {process_id} completed normally (exit code 0)."
-        node._on_external_session_event(session, {
-            "type": "status.update", "payload": {"kind": "process", "text": text},
-        })
-        await asyncio.gather(*node._external_event_tasks)
-        assert ws.send.await_count == 3
-        assert json.loads(ws.send.await_args.args[0]) == {
-            **fields, "type": "ToolCallUpdate", "status": "completed", "output": text,
-        }
-        completed, = log.store.events_since(session, log.epoch, events[-1]["seq"])
-        assert completed["type"] == "tool.call.completed"
-        assert completed["payload"]["callId"] == call_id
+        frames = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+        assert [frame["type"] for frame in frames] == ["BackgroundProcessUpdate"] * 3
+        assert frames[1]["processId"] == "proc_abc123"
+        assert frames[1]["exitCode"] == 0
+        assert "processId" not in frames[2]
+        events = log.store.events_since(sid, log.epoch, 0)
+        assert all(event["type"] == "process.updated" and event["turnId"] is None for event in events)
+        snapshot = log.store.snapshot(sid, log.epoch)
+        assert snapshot.messages == snapshot.turns == []
+        assert snapshot.running is False
 
     with log.store:
         asyncio.run(run())
 
 
-@pytest.mark.parametrize(("text", "process_id"), [
-    ("Background process worker-1 finished.", "worker-1"),
-    ("Background Process Failed (exit 1): python worker.py", "python"),
-    ("Background Process Finished", "latest"),
-])
-def test_external_process_status_persists_a_completed_tool_while_core_is_offline(make_node, text, process_id):
+def test_typed_background_notification_links_only_its_process_across_restart(make_node):
     node = make_node()
+    node._ws = ws = AsyncMock()
     log = node._session_event_log
-    session = "external-process-status"
-    status = {"type": "status.update", "payload": {"kind": "process", "text": text}}
+    sid = "external-process"
 
     async def run():
-        node._on_external_session_event(session, {**status, "payload": {"kind": "other", "text": text}})
-        assert not node._external_event_tasks
-        for event in (status, status, {"type": "turn.completed"}, status):
-            node._on_external_session_event(session, event)
-        await asyncio.gather(*node._external_event_tasks)
-
-        events = log.store.events_since(session, log.epoch, 0)
-        assert [event["type"] for event in events] == [
-            "turn.started", "session.running", "tool.call.started", "tool.call.completed",
-            "turn.ended", "session.running",
-        ]
-        assert events[0]["payload"]["source"] == "continuation"
-        assert len({event["turnId"] for event in events}) == 1
-        call_id = f"proc-{process_id}"
-        assert events[2]["payload"] == {"callId": call_id, "name": "terminal"}
-        assert events[3]["payload"] == {"callId": call_id, "name": "terminal", "ok": True, "output": text}
-        message, = log.store.snapshot(session, log.epoch).messages
-        tool, = message["toolCalls"]
-        assert message["role"] == "assistant"
-        assert (tool["callId"], tool["status"], tool["output"]) == (call_id, "completed", text)
+        for turn, process in (("origin-a", "proc_abc123"), ("origin-b", "proc_def456")):
+            await node._send_ws(ws, dict(type="Accepted", provider="hermes", sessionId=sid, runId=turn))
+            await node._send_ws(ws, dict(type="ToolCallUpdate", provider="hermes", sessionId=sid, runId=turn,
+                                         name="terminal", callId="terminal-" + turn, status="completed", processId=process))
+            await node._send_ws(ws, dict(type="Completed", provider="hermes", sessionId=sid, runId=turn))
+        log.store.close()  # no in-memory process owner map
+        for process, origin in (("proc_def456", "origin-b"), ("proc_abc123", "origin-a"), ("proc_missing", None)):
+            for typ, payload in (
+                ("message.start", {"display_kind": "process_complete", "process_id": process}),
+                ("thinking.delta", {"text": "think"}),
+                ("message.delta", {"text": "done"}),
+                ("message.complete", {"duration_s": 13.2}),
+            ):
+                node._on_external_session_event(sid, {"type": typ, "payload": payload})
+            await asyncio.gather(*node._external_event_tasks)
+            start, thought, reply, end = [json.loads(call.args[0]) for call in ws.send.await_args_list[-4:]]
+            assert start["type"] == "ExternalRunStarted"
+            assert start.get("episodeId") == origin
+            assert {start["runId"], thought["runId"], reply["runId"], end["runId"]} == {start["runId"]}
+            assert end["durationMs"] == 13200
+            snapshot = log.store.snapshot(sid, log.epoch)
+            assert snapshot.messages[-1].get("episodeId") == origin
+            assert snapshot.messages[-1]["text"] == "done"
+            assert snapshot.messages[-1]["durationMs"] == 13200
 
     with log.store:
         asyncio.run(run())
@@ -307,6 +287,80 @@ def test_duplicate_external_start_is_recorded_once(make_node):
         asyncio.run(run())
 
 
+def test_hermes_live_and_transcript_fold_the_same_background_episode(make_node):
+    node = make_node()
+    log = node._session_event_log
+    node._ws = ws = AsyncMock()
+    sid = "e2e"
+    command_output = {"output": "Background process started", "session_id": "proc_eeff12"}
+    notice = "[IMPORTANT: Background process proc_eeff12 completed normally (exit code 0).\nOutput:\nSTUDIOLO_BG_OK]"
+    cases = [
+        ("message.start", "start", {"text": "background command"}),
+        ("tool.start", "start", {"tool_id": "call-a", "name": "terminal", "args": {"background": True}}),
+        ("tool.complete", "start", {"tool_id": "call-a", "name": "terminal", "result": command_output}),
+        ("message.delta", "start", {"text": "BG_STARTED"}),
+        ("message.complete", "start", {}),
+        ("agent.terminal.output", None, {"process_id": "proc_eeff12", "chunk": "STUDIOLO_BG_OK"}),
+        ("session.info", None, {"running": True}),
+        ("message.start", "finish", {"display_kind": "process_complete", "text": notice}),
+        ("reasoning.delta", "finish", {"text": "thought"}),
+        ("message.delta", "finish", {"text": "done"}),
+        ("message.complete", "finish", {"duration_s": 13.2}),
+    ]
+
+    async def run():
+        for kind, admission, payload in cases:
+            node._on_external_session_event(sid, {
+                "type": kind, "admission_id": admission, "payload": payload,
+            })
+        await asyncio.gather(*node._external_event_tasks)
+        frames = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+        origin, resume = [frame for frame in frames if frame["type"] == "ExternalRunStarted"]
+        link, = [frame for frame in frames if frame["type"] == "ExternalRunLinked"]
+        assert link["episodeId"] == origin["runId"]
+        assert link["runId"] == resume["runId"]
+        snapshot = log.store.snapshot(sid, log.epoch)
+        first, completion = snapshot.messages
+        assert first["toolCalls"][0]["processExitCode"] == 0
+        assert completion["episodeId"] == first["turnId"]
+        assert completion["durationMs"] == 13200
+
+    with log.store:
+        asyncio.run(run())
+
+    rows = [
+        {"role": "user", "content": "background command", "turn_id": "start"},
+        {"role": "assistant", "tool_calls": [{"id": "call-a", "name": "terminal"}], "turn_id": "start"},
+        {"role": "tool", "content": json.dumps(command_output), "tool_call_id": "call-a", "turn_id": "start"},
+        {"role": "assistant", "content": "BG_STARTED", "turn_id": "start"},
+        {"role": "user", "display_kind": "process_complete", "content": notice, "turn_id": "finish"},
+        {"role": "assistant", "content": "done", "turn_id": "finish"},
+    ]
+    _, events = normalize_gateway_replay(sid, "gateway", [
+        {"seq": seq, "type": kind, "admission_id": admission, "at": seq * 1000, "payload": payload}
+        for seq, (kind, admission, payload) in enumerate(cases, 1)
+    ])
+    snapshot = merge_transcript_snapshot(sid, rows, events)
+    user, first, completion = snapshot.messages
+    assert user["text"] == "background command"
+    assert [tool["callId"] for tool in first["toolCalls"]] == ["call-a"]
+    assert first["toolCalls"][0]["processExitCode"] == 0
+    assert completion["text"] == "done"
+    assert completion["episodeId"] == first["turnId"]
+    assert completion["durationMs"] > 0
+
+    # The shipped client defaults to legacy history, not the experimental epoch transport.
+    standard_history = _transcript_history(rows)
+    assert sum(message["role"] == "user" for message in standard_history) == 1
+    assert sum(len(message.get("toolCalls", [])) for message in standard_history) == 1
+    assistant_rows = [message for message in standard_history if message["role"] == "assistant"]
+    assert len({message.get("episodeId") for message in assistant_rows}) == 1
+    assert assistant_rows[0]["episodeId"]
+    with log.store:
+        node._enrich_background_history(sid, assistant_rows)
+    assert assistant_rows[-1]["durationMs"] == 13200
+
+
 def test_queued_external_events_are_recorded_when_core_disconnects(make_node, monkeypatch):
     node = make_node()
     log = node._session_event_log
@@ -333,7 +387,7 @@ def test_queued_external_events_are_recorded_when_core_disconnects(make_node, mo
         assert node._ws is None
         await asyncio.gather(*node._external_event_tasks)
 
-        assert [json.loads(call.args[0])["type"] for call in ws.send.await_args_list] == ["auth", "TextDelta"]
+        assert [json.loads(call.args[0])["type"] for call in ws.send.await_args_list] == ["auth", "ExternalRunStarted", "TextDelta"]
         assert [event["type"] for event in events_at_send] == [
             "turn.started", "session.running", "message.assistant.delta",
         ]

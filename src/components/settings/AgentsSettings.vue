@@ -1,18 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
-import { useAutoSummarize } from '../../composables/useAutoSummarize'
 import { useAgentsStore } from '../../stores/agents'
 import { useAuthStore } from '../../stores/auth'
 import FleetNodesSection from '../chat/FleetNodesSection.vue'
 import OpusIcon from '../ui/OpusIcon.vue'
-import Toggle from '../ui/Toggle.vue'
 import SettingRow from './SettingRow.vue'
 import SettingsSection from './SettingsSection.vue'
 
 const emit = defineEmits<{ navigate: [page: string]; action: [message: string] }>()
 const auth = useAuthStore()
 const agentsStore = useAgentsStore()
-const { enabled: autoSummarizeEnabled, setEnabled: setAutoSummarizeEnabled } = useAutoSummarize()
 
 onMounted(() => {
   if (auth.token && !agentsStore.agents.length && !agentsStore.loading) {
@@ -37,9 +34,6 @@ const runningCount = computed(() => agentsStore.agents.filter(item => item.statu
       </SettingRow>
       <SettingRow label="新建智能体或令牌" description="在配置页发放或撤销 na_live_ 凭证，并管理数据作用域">
         <button type="button" class="btn btn-ghost btn-sm" @click="emit('navigate', 'Agents')"><OpusIcon name="settings" />打开管理</button>
-      </SettingRow>
-      <SettingRow label="后台任务完成后自动总结" description="关闭时只更新工具卡；开启后会在后台任务结束时让该 Agent 用一次推理总结结果（每个任务一次）。">
-        <Toggle :model-value="autoSummarizeEnabled" aria-label="后台任务完成后自动总结" @update:model-value="setAutoSummarizeEnabled" />
       </SettingRow>
     </div>
   </SettingsSection>
