@@ -57,8 +57,11 @@ def test_external_hermes_compaction_requires_evidence_and_keeps_the_external_run
             for _ in range(2):
                 adapter.on_session_event("external-session", event)
                 await asyncio.gather(*daemon._external_event_tasks)
-            [call] = socket.send.await_args_list
+            start, call = socket.send.await_args_list
+            boundary = json.loads(start.args[0])
+            assert (boundary["type"], boundary["runId"]) == ("ExternalRunStarted", run_id)
             frame = json.loads(call.args[0])
+            assert frame["type"] == "SessionCompacted"
             assert (frame["messageId"], frame["runId"]) == ("sys-cmp-42", run_id)
             assert adapter.compaction_from_transcript.await_count == 3
             snapshot = daemon._session_event_log.store.snapshot("external-session", daemon._session_event_log.epoch)
@@ -219,15 +222,17 @@ def test_run_id_stable_within_turn_and_changes_after_completed(tmp_path):
         await asyncio.gather(*list(daemon._external_event_tasks))
         sent = [json.loads(call.args[0]) for call in ws.send.await_args_list]
         assert [frame["type"] for frame in sent] == [
+            "ExternalRunStarted",
             "ThoughtDelta",
             "TextDelta",
             "TextDelta",
             "Completed",
+            "ExternalRunStarted",
             "TextDelta",
             "Completed",
         ]
-        turn1_run_ids = {frame["runId"] for frame in sent[:4]}
-        turn2_run_ids = {frame["runId"] for frame in sent[4:]}
+        turn1_run_ids = {frame["runId"] for frame in sent[:5]}
+        turn2_run_ids = {frame["runId"] for frame in sent[5:]}
         assert len(turn1_run_ids) == 1
         assert len(turn2_run_ids) == 1
         turn1_id = next(iter(turn1_run_ids))
