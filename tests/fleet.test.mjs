@@ -1549,6 +1549,51 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     f.clean()
   })
 
+  await t.test('空间光弹共用发送事件：跨页只消费一次，不重放过期事件', async t => {
+    const f = fixture(t)
+    f.fleet.nodes = [{ id: 'node', status: 'online', adapters: [] }]
+    f.fleet.wsState = 'online'
+    const id = await f.fleet.sendPromptToSpecificSession(f.key, '普通对话发送', [])
+    const other = await f.fleet.sendPromptToSpecificSession(f.key, '另一条请求', [])
+    const trace = f.fleet.promptVisualEvents.find(e => e.requestId === id)
+    const skipped = f.fleet.promptVisualEvents.find(e => e.requestId === other)
+    assert.ok(trace && skipped)
+    assert.equal(trace.sessionKey, f.key)
+    assert.equal(Object.hasOwn(trace, 'text'), false)
+    assert.equal(f.fleet.claimPromptVisual(trace.sequence, 'reply', trace.startedAt), false)
+    assert.equal(f.fleet.claimPromptVisual(trace.sequence, 'outgoing', trace.startedAt + 400), true)
+    assert.equal(f.fleet.claimPromptVisual(trace.sequence, 'outgoing', trace.startedAt + 450), false)
+    assert.equal(f.fleet.claimPromptVisual(skipped.sequence, 'outgoing', skipped.startedAt + 6_001), false)
+    f.receive({ type: 'Accepted', requestId: id, runId: 'cross-page-run' })
+    f.receive({ type: 'TextDelta', requestId: id, runId: 'cross-page-run', text: '完成' })
+    f.receive({ type: 'Completed', requestId: id, runId: 'cross-page-run' })
+    assert.equal(trace.completion?.turnKey, 'run:cross-page-run')
+    assert.equal(f.fleet.claimPromptVisual(trace.sequence, 'reply', trace.completion.at + 100), true)
+    f.receive({ type: 'Completed', requestId: id, runId: 'cross-page-run' })
+    assert.equal(f.fleet.claimPromptVisual(trace.sequence, 'reply', trace.completion.at + 500), false)
+    assert.equal(skipped.completion, undefined)
+    f.clean()
+  })
+
+  await t.test('没有活跃会话时，首条对话消息也记录空间光弹事件', async t => {
+    const f = fixture(t)
+    f.fleet.nodes = [{ id: 'node', status: 'online', adapters: [] }]
+    f.fleet.wsState = 'online'
+    f.fleet.selectedNodeId = 'node'
+    f.fleet.selectedProvider = 'codex'
+    f.fleet.activeSessionKey = ''
+    await f.fleet.sendPrompt('新对话里的第一条消息')
+    const open = f.requests('session.open').at(-1)
+    assert.ok(open)
+    f.receive({ type: 'SessionOpened', sessionId: 'new-tracer-session', requestId: open.requestId, title: '新对话' })
+    const prompt = f.requests('prompt.send').find(row => row.sessionId === 'new-tracer-session')
+    assert.ok(prompt)
+    assert.equal(f.fleet.promptVisualEvents.length, 1)
+    assert.equal(f.fleet.promptVisualEvents[0].requestId, prompt.requestId)
+    assert.equal(f.fleet.promptVisualEvents[0].sessionKey, sessionKey('node', 'codex', 'new-tracer-session'))
+    f.clean()
+  })
+
   await t.test('Accepted 的 requestId 与 outbox id 不一致时，用文本+时间窗兜底把气泡标成 sent', async t => {
     const f = fixture(t)
     const outboxId = 'outbox-req-original'
@@ -4782,7 +4827,7 @@ test('Universe 回复光弹防误触：发送瞬间状态抖动（存在上一�
   const fs = await import('node:fs')
   const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
   assert.ok(pageSrc.includes('const lastPromptSentAt = new Map<string, number>()'), 'UniversePage 应维护 lastPromptSentAt')
-  assert.ok(pageSrc.includes('lastPromptSentAt.set(sKey, Date.now())'), '发送/重试成功后应写入 lastPromptSentAt')
+  assert.ok(pageSrc.includes('lastPromptSentAt.set(sKey, event.startedAt)'), '空间消费共享发送事件时应保留实际发送时间')
   assert.ok(pageSrc.includes('{ now, lastPromptSentAt }'), '回复判定应传入 lastPromptSentAt')
   assert.ok(pageSrc.includes('getPromptDeliveryReceipt(trace.sessionKey, trace.requestId)'), '命中只查看对应请求的接收状态')
 })

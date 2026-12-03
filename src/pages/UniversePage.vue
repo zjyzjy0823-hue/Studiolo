@@ -5,7 +5,7 @@ import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
 import { desktopPlatform } from '../desktop/platform'
 import { cancelRun, decideGate, getRun, listRuns, retryRun, retryTask, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
-import { sessionKey, useFleetStore } from '../stores/fleet'
+import { PROMPT_VISUAL_REPLAY_MS, sessionKey, useFleetStore } from '../stores/fleet'
 import type { AdapterProvider, ChatMessage } from '../types/fleet'
 import { getDebrisArcPillRect, hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
 import {
@@ -675,13 +675,8 @@ watch(
       const requestId = [...(fleet.messagesBySession[sKey] ?? [])].reverse().find(m => m.role === 'assistant'
         && (extractAssistantTurnKey(m) === turnKey
           || (m.requestId && `run:${m.requestId}` === turnKey)))?.requestId
-      const outgoing = requestId && bullets.find(b => {
-        const trace = promptTracers.get(b)
-        return trace?.sessionKey === sKey && trace.requestId === requestId
-      })
-      const trace = outgoing ? promptTracers.get(outgoing) : undefined
-      if (trace) trace.returnAfterImpact = true
-      else fireReplyVisuals(planet)
+      if (fleet.promptVisualEvents.some(e => e.sessionKey === sKey && e.completion?.turnKey === turnKey)) continue
+      fireOrScheduleReply(planet, requestId)
     }
   },
 )
@@ -1224,7 +1219,44 @@ function startSessionSendPending(
   sessionSendTimers.set(sKey, timer)
 }
 
-function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: string, requestId: string) {
+function syncPromptVisuals() {
+  if (!mounted) return
+  const now = Date.now()
+  const suppress = motionPaused.value || document.hidden
+  for (const event of fleet.promptVisualEvents) {
+    if (now - event.startedAt > PROMPT_VISUAL_REPLAY_MS
+      && (!event.completion || now - event.completion.at > PROMPT_VISUAL_REPLAY_MS)) continue
+    const sKey = event.sessionKey
+    const planet = planets.value.find(p => p.kind !== 'run' && p.realSessionKey === sKey)
+    const star = stars.value.find(s => s.id === planet?.starId)
+    if (!suppress && (!planet || !star)) continue
+    if (fleet.claimPromptVisual(event.sequence, 'outgoing', now)) {
+      lastPromptSentAt.set(sKey, event.startedAt)
+      const receipt = fleet.getPromptDeliveryReceipt(sKey, event.requestId)
+      if (!suppress && planet && star && receipt !== 'failed' && receipt !== 'unknown') {
+        firePromptVisuals(planet, star, event.requestId, event.startedAt)
+      }
+    }
+    if (fleet.claimPromptVisual(event.sequence, 'reply', now) && !suppress && planet) {
+      fireOrScheduleReply(planet, event.requestId)
+    }
+  }
+}
+
+watch([() => fleet.promptVisualEvents, planets, motionPaused], syncPromptVisuals, { flush: 'post' })
+
+function fireOrScheduleReply(planet: UniversePlanet, requestId?: string) {
+  const sKey = planet.realSessionKey
+  const outgoing = requestId && bullets.find(b => {
+    const trace = promptTracers.get(b)
+    return trace?.sessionKey === sKey && trace?.requestId === requestId
+  })
+  const trace = outgoing ? promptTracers.get(outgoing) : undefined
+  if (trace) trace.returnAfterImpact = true
+  else fireReplyVisuals(planet)
+}
+
+function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, requestId: string, startedAt: number) {
   if (import.meta.env.DEV) {
     ;(window as any).__uniDebug.fireEntered++
   }
@@ -1242,11 +1274,11 @@ function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: str
   const bColor = star.online ? providerColor(planet.provider) : palette.warn
   client.value.pulse = 1
   applyMuzzleRecoil('client', core.value, bColor)
-  const bullet = createPromptBullet(client.value, planet.id, bColor, text, star.online)
+  const bullet = createPromptBullet(client.value, planet.id, bColor, '', star.online)
   promptTracers.set(bullet, {
     sessionKey: planet.realSessionKey,
     requestId,
-    expiresAt: Date.now() + SESSION_SEND_CONFIRM_TIMEOUT_MS,
+    expiresAt: startedAt + SESSION_SEND_CONFIRM_TIMEOUT_MS,
   })
   bullets.push(bullet)
   if (import.meta.env.DEV) {
@@ -1382,16 +1414,11 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
   }
   if (!mounted || fleet.coreWorkspaceRoute !== route || !requestId) return
 
-  lastPromptSentAt.set(sKey, Date.now())
-
   const current = sessionSendStates.get(sKey)
   if (current?.status === 'pending' && toRaw(current.baselineMsgIds) === baselineMsgIds) {
     current.requestId = requestId
   }
 
-  const targetPlanet = planets.value.find(p => p.realSessionKey === sKey) ?? planet
-  const targetStar = stars.value.find(s => s.id === targetPlanet.starId) ?? star
-  firePromptVisuals(targetPlanet, targetStar, text, requestId)
   bumpUi()
   reconcileSessionSendState(sKey)
   if (sessionSendStates.get(sKey)?.status !== 'failed') {
@@ -1412,8 +1439,6 @@ function retrySessionSend(planet: UniversePlanet) {
     const baselineRunningId = fleet.runningBySession[sKey]
     startSessionSendPending(sKey, state.text, baselineMsgIds, baselineRunningId, state.requestId)
     fleet.retryOutboxPrompt(state.requestId)
-    lastPromptSentAt.set(sKey, Date.now())
-    firePromptVisuals(planet, star, state.text, state.requestId)
     bumpUi()
     reconcileSessionSendState(sKey)
     if (sessionSendStates.get(sKey)?.status !== 'failed') {
@@ -2351,6 +2376,7 @@ onMounted(() => {
   resizeCanvas()
   loadUniverseData(true, true)
   seedReplyTurnTracker()
+  syncPromptVisuals()
   scheduleActivityExpiry()
   document.addEventListener('visibilitychange', syncRunPolling)
   syncRunPolling()

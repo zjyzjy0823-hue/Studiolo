@@ -8,7 +8,7 @@ export const STREAM_STALE_MS = 90_000
 
 let activeFleetStoreInstance: any = null
 import { Channel, invoke } from '@tauri-apps/api/core'
-import { computed, nextTick, onScopeDispose, ref, shallowReactive, toRaw, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { apiRequest, ApiError } from '../api/client'
 import { androidInvoke, isAndroidLocal } from '../desktop/androidLocal'
 import { desktopPlatform } from '../desktop/platform'
@@ -188,6 +188,19 @@ const snapshotFollowIntent = new Map<string, SnapshotFollowIntent>()
 
 export function sessionKey(nodeId: string, provider: AdapterProvider, sessionId: string): string {
   return `${nodeId}::${provider}::${sessionId}`
+}
+
+// Enough to switch from Chat to Space, not a backfill window for old history.
+export const PROMPT_VISUAL_REPLAY_MS = 6_000
+
+type PromptVisualEvent = {
+  sequence: number
+  sessionKey: string
+  requestId: string
+  startedAt: number
+  outgoingPlayed: boolean
+  replyPlayed: boolean
+  completion?: { at: number; turnKey: string }
 }
 
 export function createRequestId(): string {
@@ -519,6 +532,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   )
   const pendingOutboxWrites = new Set<string>()
   // Exact delivery receipts are separate from the chat row's legacy matching fallbacks.
+  // Live, local-only animation events. Never seeded from history or persisted with chat.
+  const promptVisualEvents = shallowRef<PromptVisualEvent[]>([])
+  let nextPromptVisualSequence = 0
   const promptDeliveryReceipts = new Map<string, NonNullable<ChatMessage['delivery']>>()
   const MAX_PROMPT_DELIVERY_RECEIPTS = 256
   const transmittingOutbox = shallowReactive(new Map<string, { startedAt: number; timer?: ReturnType<typeof setTimeout> }>())
@@ -904,6 +920,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     pendingOutboxWrites.clear()
     transmittingOutbox.clear()
     promptDeliveryReceipts.clear()
+    promptVisualEvents.value = []
     uploadingPromptIds.clear()
     deliveredOutbox.clear()
     cachedHistoryKeys.clear()
@@ -1798,6 +1815,34 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       ? [...prev.slice(prev.length - MAX_MESSAGES_PER_SESSION + 1), msg]
       : [...prev, msg]
     messagesBySession.value = { ...messagesBySession.value, [sKey]: next }
+  }
+
+  function startPromptVisual(sKey: string, requestId: string) {
+    promptVisualEvents.value = [
+      ...promptVisualEvents.value.filter(e => e.sessionKey !== sKey || e.requestId !== requestId).slice(-63),
+      { sequence: ++nextPromptVisualSequence, sessionKey: sKey, requestId, startedAt: Date.now(), outgoingPlayed: false, replyPlayed: false },
+    ]
+  }
+
+  function completePromptVisual(sKey: string, requestId: string, turnKey: string) {
+    if (getPromptDeliveryReceipt(sKey, requestId) !== 'sent') return false
+    const event = promptVisualEvents.value.find(e => e.sessionKey === sKey && e.requestId === requestId)
+    if (!event) return false
+    if (!event.completion) {
+      event.completion = { at: Date.now(), turnKey }
+      promptVisualEvents.value = [...promptVisualEvents.value]
+    }
+    return true
+  }
+
+  function claimPromptVisual(sequence: number, direction: 'outgoing' | 'reply', now = Date.now()) {
+    const event = promptVisualEvents.value.find(e => e.sequence === sequence)
+    if (!event) return false
+    const at = direction === 'outgoing' ? event.startedAt : event.completion?.at
+    const flag = direction === 'outgoing' ? 'outgoingPlayed' : 'replyPlayed'
+    if (at === undefined || now - at > PROMPT_VISUAL_REPLAY_MS || event[flag]) return false
+    event[flag] = true
+    return true
   }
 
   function getPromptDeliveryReceipt(sKey: string, requestId: string) {
@@ -3581,7 +3626,17 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }))
       settleSessionStreaming(sKey)
       settleSessionRunningTools(sKey)
-      const finished = messagesBySession.value[sKey]?.find(row => row.role === 'assistant' && row.runId === frame.runId)
+      const finished = messagesBySession.value[sKey]?.find(row => row.role === 'assistant'
+        && (frame.runId ? row.runId === frame.runId : frame.requestId && row.requestId === frame.requestId))
+      if (finished && !finished.error && !finished.interrupted) {
+        const delivered = frame.runId ? deliveredOutbox.get(frame.runId) : undefined
+        const candidates = [frame.requestId, finished.requestId, delivered?.id, frame.runId]
+        for (const id of new Set(candidates)) {
+          if (!id) continue
+          const runId = frame.runId || finished.runId
+          if (completePromptVisual(sKey, id, runId ? `run:${runId}` : `req:${id}`)) break
+        }
+      }
       if (effProvider === 'hermes' && finished?.toolCalls?.some(tool => tool.processFinalStatus &&
         !finished.processCompletionsAfter?.some(event => event.processId === tool.processId))) {
         void restoreProcessOrder(sKey, messagesBySession.value[sKey].map(toRaw))
@@ -4506,6 +4561,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     } else if (appendUser && attachments.length) {
       attachPromptArtifacts(sKey, reqId, attachments)
     }
+    // First messages in newly opened chats go directly through this path.
+    if (!queued && appendUser) startPromptVisual(sKey, reqId)
   }
 
   function preparePromptText(text: string, seed?: string) {
@@ -4579,6 +4636,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     item.unconfirmed = undefined
     item.steerAttemptedRunId = undefined
     updatePromptDelivery(item.sessionKey, item.id, 'sending')
+    startPromptVisual(item.sessionKey, item.id)
     void flushOutbox()
   }
 
@@ -4948,6 +5006,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
     // 进内存队列，重连后自动重投（同一 requestId，幂等）
     outbox.value = [...outbox.value, item].sort((left, right) => left.createdAt - right.createdAt)
+    startPromptVisual(sKey, id)
     void flushOutbox()
     return id
   }
@@ -6358,6 +6417,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     snapshotRestoreVersion,
     sendPromptToSpecificSession,
     getPromptDeliveryReceipt,
+    promptVisualEvents,
+    claimPromptVisual,
     sendPrompt,
     enqueuePrompt,
     removeQueuedPrompt,
