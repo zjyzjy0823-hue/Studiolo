@@ -702,37 +702,41 @@ export function groupThreadTurns(messages: ChatMessage[]): ThreadRow[] {
         stepCount: countMessageTools(item.msg),
       })
     } else {
-      rows.push(currentGroup.some(item => item.msg.episodeId)
-        ? buildLinkedEpisode(currentGroup) : buildSyntheticTurn(currentGroup))
+      rows.push(buildSyntheticTurn(currentGroup))
     }
     currentGroup = []
   }
 
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]
+  // Explicit ownership survives intervening user messages. Index before rendering
+  // so the anchor stays in place even when another episode finishes first.
+  const anchors = new Map<string, number>()
+  const linked = new Map<number, typeof currentGroup>()
+  const continuations = new Set<number>()
+  for (const [i, msg] of messages.entries()) {
+    if (msg.role !== 'assistant' || hasOperabilityBlocker(msg)) continue
     const episode = msg.episodeId ?? msg.runId
-    const eligible = msg.role === 'assistant' && !hasOperabilityBlocker(msg) && Boolean(episode)
-    if (eligible) {
-      let end = i + 1
-      while (end < messages.length) {
-        const next = messages[end]
-        if (next.role !== 'assistant' || hasOperabilityBlocker(next) || next.episodeId !== episode) break
-        end++
-      }
-      if (end > i + 1 || msg.episodeId) {
-        flushGroup()
-        if (end > i + 1) {
-          rows.push(buildLinkedEpisode(messages.slice(i, end).map((member, offset) => ({
-            msg: member, sourceIndex: i + offset,
-          }))))
-        } else {
-          rows.push({ msg, sourceIndex: i, memberIds: [msg.id], stepCount: countMessageTools(msg) })
-        }
-        i = end - 1
-        continue
-      }
+    if (!episode) continue
+    const key = JSON.stringify([msg.nodeId, msg.provider, episode])
+    const anchor = anchors.get(key)
+    if (msg.episodeId && anchor !== undefined) {
+      const group = linked.get(anchor) ?? [{ msg: messages[anchor], sourceIndex: anchor }]
+      group.push({ msg, sourceIndex: i })
+      linked.set(anchor, group)
+      continuations.add(i)
+    } else {
+      anchors.set(key, i)
     }
-    if (msg.role !== 'assistant' || hasTextOrMedia(msg) || hasOperabilityBlocker(msg)) {
+  }
+
+  for (const [i, msg] of messages.entries()) {
+    if (continuations.has(i)) continue
+    const group = linked.get(i)
+    if (group) {
+      flushGroup()
+      rows.push(buildLinkedEpisode(group))
+      continue
+    }
+    if (msg.role !== 'assistant' || msg.episodeId || hasTextOrMedia(msg) || hasOperabilityBlocker(msg)) {
       flushGroup()
       rows.push({
         msg,

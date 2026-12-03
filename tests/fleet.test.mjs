@@ -39,6 +39,7 @@ import { deleteCustomPrompt, loadCustomPrompts, saveCustomPrompt } from '../src/
 import { buildSessionHtmlReport } from '../src/services/htmlExport.ts'
 import {
   buildThreadRenderItems,
+  groupThreadTurns,
   collectMessageInlineAttachments,
   buildTurnRenderItems,
   extractHostMediaDirectives,
@@ -1054,6 +1055,38 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     assert.equal(rows().at(-1).durationMs, 13200)
     assert.equal(rows().at(-1).streaming, false)
     assert.deepEqual(f.requests('prompt.send'), [])
+    f.clean()
+  })
+
+  await t.test('Hermes 先完成 C 再完成 B，延后关联和旧结束帧仍归回原气泡', t => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [] }))
+    const f = fixture(t, 'hermes')
+    let seq = 0
+    const send = (type, runId, fields = {}) => f.receive(f.event(++seq, { type, runId, requestId: runId, ...fields }))
+    const groups = () => groupThreadTurns(f.fleet.messagesBySession[f.key]).filter(row => row.msg.role === 'assistant')
+    for (const id of ['B', 'C']) {
+      send('Accepted', id)
+      send('ToolCall', id, { callId: id + '-terminal', name: 'terminal' })
+      send('TextDelta', id, { text: id + '_START' })
+      send('Completed', id)
+    }
+    for (const id of ['C', 'B']) {
+      const rid = id + '-resume'
+      send('BackgroundProcessUpdate', rid, { processStatus: 'status' })
+      send('ExternalRunStarted', rid, { startedAt: 12345 })
+      send('ExternalRunLinked', rid, { episodeId: id })
+      send('Completed', id)
+      const active = groups().filter(row => row.msg.streaming)
+      assert.equal(active.length, 1)
+      assert.equal(active[0].msg.text, id + '_START')
+      assert.equal(active[0].msg.activeStartedAt, 12345)
+      assert.equal(active[0].msg.liveProgress.type, 'thought')
+      send('TextDelta', rid, { text: id + '_DONE' })
+      send('Completed', rid, { durationMs: 1400 })
+    }
+    assert.deepEqual(groups().map(row => [row.msg.text, row.stepCount, row.msg.streaming]),
+      [['B_START\n\nB_DONE', 1, false], ['C_START\n\nC_DONE', 1, false]])
+    assert.equal(f.fleet.messagesBySession[f.key].filter(row => row.role === 'assistant').length, 4)
     f.clean()
   })
 
