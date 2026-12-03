@@ -37,6 +37,7 @@ import { estimateTextTokens, formatTokenCount } from '../../services/tokenUsage'
 import { findProjectPermission, supportsChatPermission } from '../../services/projectPermissions'
 import { saveMediaDownload } from '../../services/saveDownload'
 import { shouldAutoLoadPreview, type AttachmentPreview } from '../../services/mediaPreviewPolicy'
+import { describeBackgroundTasks } from '../../services/backgroundTasks'
 import { summarizeSystemNotice, type SystemNoticeSummary } from '../../services/systemNotices'
 import type {
   ApprovalDecision,
@@ -1085,6 +1086,7 @@ function openRawHistory(messageId: string, sourceKey?: string) {
 
 watch(effectiveKey, () => rawHistoryDialog.value?.close())
 const assistantTurns = computed(() => {
+  const processes = new Map(activityProcesses.value.map(process => [process.id, process]))
   const previews = fleet.imagePreviewByArtifactId
   return new Map(threadRows.value.filter(r => r.msg.role === 'assistant').map(r => {
     const msg = r.msg
@@ -1092,6 +1094,7 @@ const assistantTurns = computed(() => {
     const workLogs = items.filter(item => item.type === 'work-log')
     return [msg.id, {
       items,
+      background: msg.provider === 'hermes' ? describeBackgroundTasks(msg.toolCalls ?? [], processes) : undefined,
       lastWorkLogId: workLogs.at(-1)?.id,
       standaloneDuration: (fleet.syncMode === 'epoch' || msg.epochSnapshot) && !workLogs.length
         ? formatWorkLogDuration(msg.durationMs) : '',
@@ -2839,6 +2842,7 @@ async function retryTurn(msg: ChatMessage) {
                         <WorkLog
                           v-if="item.type === 'work-log'"
                           :steps="item.steps"
+                          :process-labels="assistantTurns.get(row.msg.id)?.background?.byTool"
                           :progress="item.progress"
                           :active-started-at="item.progress ? row.msg.activeStartedAt : undefined"
                           :preserve-fold="row.msg.provider === 'hermes' && Boolean(row.msg.episodeId || row.msg.toolCalls?.some(tool => tool.processId))"
@@ -2891,9 +2895,12 @@ async function retryTurn(msg: ChatMessage) {
                   </template>
                   <div v-else-if="row.msg.streaming" class="typing" aria-label="思考与输出中"><i></i><i></i><i></i></div>
 
-                  <div v-for="tool in row.msg.toolCalls?.filter(tool => tool.processId)" :key="`process-${tool.id}`" class="faint">
-                    <template v-if="tool.processExitCode != null">后台任务已结束（exit {{ tool.processExitCode }}）</template>
-                    <template v-else-if="activityProcesses.some(process => process.id === tool.processId && process.status === 'running')">后台任务运行中</template>
+                  <details v-if="assistantTurns.get(row.msg.id)?.background?.unresolved.length" class="faint">
+                    <summary>{{ assistantTurns.get(row.msg.id)?.background?.summary }}</summary>
+                    <ul><li v-for="(detail, i) in assistantTurns.get(row.msg.id)?.background?.unresolved" :key="i">{{ detail }}</li></ul>
+                  </details>
+                  <div v-else-if="assistantTurns.get(row.msg.id)?.background?.summary" class="faint">
+                    {{ assistantTurns.get(row.msg.id)?.background?.summary }}
                   </div>
 
                   <FormQuestionCard

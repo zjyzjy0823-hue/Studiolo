@@ -8,6 +8,7 @@ import ThoughtPulseIcon from './ThoughtPulseIcon.vue'
 import ToolCallCard from './ToolCallCard.vue'
 
 const props = defineProps<{
+  processLabels?: Map<string, string>
   steps: WorkLogStep[]
   progress?: WorkLogProgress
   durationMs?: number
@@ -120,6 +121,7 @@ const label = computed(() => {
         <ToolCallCard
           v-else
           :tool="step.tool"
+          :process-label="processLabels?.get(step.tool.id)"
           :reveal="reveal?.stepId === step.id ? reveal : undefined"
           @open-file="path => emit('openFile', path)"
           @open-subagent="id => emit('openSubagent', id)"
