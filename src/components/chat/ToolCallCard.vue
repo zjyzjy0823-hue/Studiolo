@@ -8,6 +8,7 @@ import type { MessageMediaItem, ToolCallBadge } from '../../types/fleet'
 import OpusIcon from '../ui/OpusIcon.vue'
 
 const props = defineProps<{
+  processLabel?: string
   tool: ToolCallBadge
   reveal?: { stepId: string }
 }>()
@@ -109,6 +110,7 @@ onUnmounted(() => {
     <summary class="tool-card-head">
       <OpusIcon :name="description.icon" class="tool-kind-ic" />
       <span class="tool-card-label" :class="{ 'chat-progress-shimmer': tool.status === 'running' }">{{ description.label }}</span>
+      <span v-if="processLabel" class="tool-process-state faint">{{ processLabel }}</span>
       <OpusIcon name="chevR" class="tool-chev" />
     </summary>
 
@@ -256,6 +258,7 @@ onUnmounted(() => {
   flex: none;
   color: var(--text-3);
 }
+.tool-process-state { flex: none; white-space: nowrap; }
 .tool-card-label {
   min-width: 0;
   overflow: hidden;
