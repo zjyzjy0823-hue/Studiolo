@@ -1,6 +1,6 @@
 [package]
 name = "studiolo-desktop"
-version = "0.9.18"
+version = "0.9.19-rc.1"
 description = "Studiolo Desktop"
 authors = ["Studiolo contributors"]
 edition = "2021"
