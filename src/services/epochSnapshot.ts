@@ -89,6 +89,7 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
     provider: session.provider,
     runId,
     episodeId: message.episodeId,
+    causedByProcessId: message.causedByProcessId,
     turnTokens: message.turnTokens,
     turnOutputTokens: message.turnOutputTokens,
     requestId: message.requestId,
@@ -105,4 +106,14 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
       ? { activeStartedAt: liveStartedAt } : {}),
     createdAt: message.createdAt ?? fallbackCreatedAt,
   }
+}
+
+export function attachTurnCauses<T extends { turnId?: string | null; causedByProcessId?: string }>(
+  messages: T[], turns?: { turnId: string; causedByProcessId?: string }[],
+): T[] {
+  const causes = new Map(turns?.filter(turn => turn.causedByProcessId).map(turn => [turn.turnId, turn.causedByProcessId]))
+  return messages.map(message => {
+    const cause = message.turnId && causes.get(message.turnId)
+    return cause ? { ...message, causedByProcessId: cause } : message
+  })
 }
