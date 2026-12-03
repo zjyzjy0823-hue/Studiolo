@@ -37,7 +37,7 @@ import { estimateTextTokens, formatTokenCount } from '../../services/tokenUsage'
 import { findProjectPermission, supportsChatPermission } from '../../services/projectPermissions'
 import { saveMediaDownload } from '../../services/saveDownload'
 import { shouldAutoLoadPreview, type AttachmentPreview } from '../../services/mediaPreviewPolicy'
-import { describeBackgroundTasks } from '../../services/backgroundTasks'
+import { describeBackgroundTasks, episodeNotices } from '../../services/backgroundTasks'
 import { summarizeSystemNotice, type SystemNoticeSummary } from '../../services/systemNotices'
 import type {
   ApprovalDecision,
@@ -1090,11 +1090,22 @@ const assistantTurns = computed(() => {
   const previews = fleet.imagePreviewByArtifactId
   return new Map(threadRows.value.filter(r => r.msg.role === 'assistant').map(r => {
     const msg = r.msg
-    const items = buildThreadRenderItems(msg, previews)
+    const members = r.members ?? [msg]
+    const notices = msg.provider === 'hermes' ? episodeNotices(members, processes) : undefined
+    const items = notices?.inline.size ? [
+      ...members.flatMap((member, i) => [
+        ...(notices.boundaries.get(i) ?? []),
+        ...buildThreadRenderItems(member, previews).flatMap(item => [
+          ...(notices.beforeItems.get(item.id) ?? []),
+          item.type === 'text' && !member.streaming ? { ...item, isLast: false } : item,
+        ]),
+      ]),
+      ...(notices.boundaries.get(members.length) ?? []),
+    ] : buildThreadRenderItems(msg, previews)
     const workLogs = items.filter(item => item.type === 'work-log')
     return [msg.id, {
       items,
-      background: msg.provider === 'hermes' ? describeBackgroundTasks(msg.toolCalls ?? [], processes) : undefined,
+      background: msg.provider === 'hermes' ? describeBackgroundTasks(msg.toolCalls ?? [], processes, notices?.inline) : undefined,
       lastWorkLogId: workLogs.at(-1)?.id,
       standaloneDuration: (fleet.syncMode === 'epoch' || msg.epochSnapshot) && !workLogs.length
         ? formatWorkLogDuration(msg.durationMs) : '',
@@ -2842,7 +2853,7 @@ async function retryTurn(msg: ChatMessage) {
                         <WorkLog
                           v-if="item.type === 'work-log'"
                           :steps="item.steps"
-                          :process-labels="assistantTurns.get(row.msg.id)?.background?.byTool"
+                          :process-labels="assistantTurns.get(row.msg.id)?.background?.byProcess"
                           :progress="item.progress"
                           :active-started-at="item.progress ? row.msg.activeStartedAt : undefined"
                           :preserve-fold="row.msg.provider === 'hermes' && Boolean(row.msg.episodeId || row.msg.toolCalls?.some(tool => tool.processId))"
@@ -2854,6 +2865,7 @@ async function retryTurn(msg: ChatMessage) {
                           @open-file="fp => emit('openFile', fp)"
                           @open-subagent="sid => emit('openSubagent', sid)"
                         />
+                        <small v-else-if="item.type === 'process-notice'" class="process-notice faint">{{ item.text }}</small>
                         <MarkdownMessage
                           v-else-if="item.type === 'text' && item.text"
                           :text="item.text"
@@ -5763,6 +5775,7 @@ dialog.img-lightbox::backdrop {
   color: var(--text-3);
   text-align: right;
 }
+.process-notice { overflow-wrap: anywhere; }
 .msg-parts {
   display: grid;
   gap: 8px;

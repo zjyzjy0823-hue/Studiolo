@@ -121,7 +121,7 @@ const label = computed(() => {
         <ToolCallCard
           v-else
           :tool="step.tool"
-          :process-label="processLabels?.get(step.tool.id)"
+          :process-label="step.tool.name === 'terminal' && step.tool.processId ? processLabels?.get(step.tool.processId) : undefined"
           :reveal="reveal?.stepId === step.id ? reveal : undefined"
           @open-file="path => emit('openFile', path)"
           @open-subagent="id => emit('openSubagent', id)"

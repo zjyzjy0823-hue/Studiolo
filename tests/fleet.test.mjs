@@ -15,6 +15,7 @@ import {
   generateFileKey,
   sha256Hex,
 } from '../src/services/blobTransfer.ts'
+import { episodeNotices } from '../src/services/backgroundTasks.ts'
 import { buildFleetWsUrl, normalizeCoreOrigin } from '../src/services/fleetUrl.ts'
 import { useRecordedTokenUsage } from '../src/services/recordedTokenUsage.ts'
 import {
@@ -1066,19 +1067,28 @@ test('客户端续传状态机按 SPEC 恢复并释放请求', async t => {
     const groups = () => groupThreadTurns(f.fleet.messagesBySession[f.key]).filter(row => row.msg.role === 'assistant')
     for (const id of ['B', 'C']) {
       send('Accepted', id)
-      send('ToolCall', id, { callId: id + '-terminal', name: 'terminal' })
+      send('ToolCall', id, { callId: id + '-terminal', name: 'terminal', processId: 'proc_' + id })
       send('TextDelta', id, { text: id + '_START' })
       send('Completed', id)
     }
     for (const id of ['C', 'B']) {
       const rid = id + '-resume'
-      send('BackgroundProcessUpdate', rid, { processStatus: 'status' })
+      const event = { processId: 'proc_' + id, processStatus: id === 'C' ? 'stopped' : 'exited' }
+      send('BackgroundProcessUpdate', rid, event)
+      send('BackgroundProcessUpdate', rid, event)
+      const ended = groups().find(row => row.msg.runId === id)
+      const early = episodeNotices([ended.msg], new Map())
+      assert.equal(early.boundaries.get(1).length, 1)
+      assert.equal(ended.msg.streaming, false)
       send('ExternalRunStarted', rid, { startedAt: 12345 })
-      send('ExternalRunLinked', rid, { episodeId: id })
+      send('ExternalRunLinked', rid, { episodeId: id, causedByProcessId: event.processId })
       send('Completed', id)
       const active = groups().filter(row => row.msg.streaming)
       assert.equal(active.length, 1)
       assert.equal(active[0].msg.text, id + '_START')
+      const notices = episodeNotices(active[0].members, new Map())
+      assert.equal(notices.inline.size, 1)
+      assert.equal(notices.boundaries.get(1)[0].text, '后台任务 proc_' + id + (id === 'C' ? ' 已取消' : ' 已结束（结果未知）'))
       assert.equal(active[0].msg.activeStartedAt, 12345)
       assert.equal(active[0].msg.liveProgress.type, 'thought')
       send('TextDelta', rid, { text: id + '_DONE' })

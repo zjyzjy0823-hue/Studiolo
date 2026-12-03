@@ -48,6 +48,7 @@ export interface WorkLogRenderItem {
 }
 
 export type ThreadRenderItem =
+  | { type: 'process-notice'; id: string; text: string }
   | WorkLogRenderItem
   | Extract<TurnRenderItem, { type: 'text' | 'media' | 'attachment-note' }>
 
@@ -549,6 +550,7 @@ export function buildThreadRenderItems(
 }
 
 export interface ThreadRow {
+  members?: ChatMessage[]
   msg: ChatMessage        // 渲染用；合并组是"合成消息"，否则是原消息
   sourceIndex: number     // 在 effectiveMessages 里的原始下标（fork/branch/regenerate 依赖它）
   memberIds: string[]     // 合并组包含的消息 id（单条时为 [msg.id]）
@@ -663,6 +665,7 @@ function buildLinkedEpisode(group: Array<{ msg: ChatMessage; sourceIndex: number
   }
   return {
     ...row,
+    members,
     // Keep the rendered key stable, but bind actionable controls to the latest original row.
     sourceIndex: last.sourceIndex,
     msg: {
