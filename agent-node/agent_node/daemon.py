@@ -522,8 +522,14 @@ class AgentNodeDaemon:
             )
             return True, turn_started_at
         if probed_state is False and isinstance(adapter, HermesWsAdapter):
-            self._external_run_ids.pop(sid, None)
+            self._clear_external_run(sid)
         return False, None
+
+    def _clear_external_run(self, session_id: str) -> int | None:
+        self._external_run_ids.pop(session_id, None)
+        self._external_run_causes.pop(session_id, None)
+        self._external_provider_turns.pop(session_id, None)
+        return self._external_run_started_at.pop(session_id, None)
 
     def _register_external_event_handlers(self) -> None:
         for adapter in self.adapters.values():
@@ -639,7 +645,7 @@ class AgentNodeDaemon:
             bound = self._external_provider_turns.get(session_id)
             if event_type == "message.start":
                 if provider_turn and bound and provider_turn != bound:
-                    self._external_run_ids.pop(session_id, None)
+                    self._clear_external_run(session_id)
                 if provider_turn:
                     self._external_provider_turns[session_id] = provider_turn
                 self._next_external_run_id(session_id, params)
@@ -674,10 +680,7 @@ class AgentNodeDaemon:
                 if "requestId" in frame:
                     frame["requestId"] = run_id
             if frame["type"] == "Completed":
-                self._external_run_ids.pop(session_id, None)
-                self._external_run_causes.pop(session_id, None)
-                self._external_provider_turns.pop(session_id, None)
-                started_at = self._external_run_started_at.pop(session_id, None)
+                started_at = self._clear_external_run(session_id)
                 if started_at is not None:
                     frame["durationMs"] = frame.get("durationMs", max(0, int(time.time() * 1000) - started_at))
             self._queue_external_frame(self._ws, frame)
@@ -2361,8 +2364,9 @@ class AgentNodeDaemon:
                 self._compaction_usage.pop((provider, sid), None)
                 self._session_allowed_commands.pop((provider, sid), None)
                 if provider == "hermes":
-                    self._external_run_ids.pop(sid, None)
-                    self._external_process_events.pop(sid, None)
+                    self._clear_external_run(sid)
+                    self._last_external_run_ids.pop(sid, None)
+                    self._external_run_seq.pop(sid, None)
                 await self.port_previews.close((provider, sid))
                 await send_back({"type": "SessionDeleted", "provider": provider, "sessionId": sid})
             elif cmd == "session.compact":
@@ -2477,7 +2481,7 @@ class AgentNodeDaemon:
                 turn_state: dict[str, Any] = {"runId": None, "checkpointed": False}
                 codex_settled = False
                 if provider == "hermes":
-                    self._external_run_ids.pop(sid, None)
+                    self._clear_external_run(sid)
                 stream = self._session_streams.get(run_key)
                 if head is not None and (stream is None or stream.epoch != head[0]):
                     epoch, sequence = head
