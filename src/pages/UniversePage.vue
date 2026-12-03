@@ -6,16 +6,23 @@ import OpusIcon from '../components/ui/OpusIcon.vue'
 import { desktopPlatform } from '../desktop/platform'
 import { cancelRun, decideGate, getRun, listRuns, retryRun, retryTask, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
 import { sessionKey, useFleetStore } from '../stores/fleet'
-import type { AdapterProvider } from '../types/fleet'
+import type { AdapterProvider, ChatMessage } from '../types/fleet'
 import { getDebrisArcPillRect, hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
 import {
+  PROMPT_REPLY_GUARD_MS,
   RUN_WINDOW,
   SESSION_WINDOW,
+  advanceTracerBullet,
   allowThrottledSessionReply,
   buildLiveFleetUniverse,
   bulletEase,
+  collectCompletedReplySessions,
   collectFocusableBodies,
-  diffNewAssistantMessageSessions,
+  createPromptBullet,
+  createRelayBullet,
+  createReplyBullet,
+  createReplyTurnTracker,
+  createTracerBullet,
   getMoonPosition,
   getPlanetPosition,
   getProviderColor,
@@ -28,6 +35,8 @@ import {
   planRunDetailRefresh,
   projectOrchRun,
   projectRunPlanets,
+  resetReplyTurnTracker,
+  resolveBulletTarget,
   selectVisibleRuns,
   selectVisibleSessions,
   sessionActivityAt,
@@ -36,9 +45,9 @@ import {
   syncOrbitRanks,
   type ClientBeacon,
   type CoreHub,
+  type FireBulletOptions,
   type OrchRunProjection,
   type TracerBullet,
-  type TracerBulletRelay,
   type UniverseBodyTarget,
   type UniversePlanet,
   type UniverseRipple,
@@ -120,8 +129,9 @@ type SessionSendFeedback =
 const SESSION_SEND_CONFIRM_TIMEOUT_MS = 20_000
 const sessionSendStates = reactive(new Map<string, SessionSendFeedback>())
 const sessionSendTimers = new Map<string, number>()
-const seenAssistantMsgIds = new Map<string, Set<string>>()
+const replyTurnTracker = createReplyTurnTracker()
 const lastReplyBulletAt = new Map<string, number>()
+const lastPromptSentAt = new Map<string, number>()
 const planetTitleVisibility = new Map<string, number>()
 const highlightedTaskKey = ref('')
 let highlightTaskTimer: number | undefined
@@ -163,6 +173,20 @@ const core = ref<CoreHub>({
 const bullets: TracerBullet[] = []
 const ripples: UniverseRipple[] = []
 const sparks: UniverseSpark[] = []
+
+// 仅 DEV 构建存在，生产构建里必须被 tree-shake 掉
+if (import.meta.env.DEV) {
+  ;(window as any).__uniDebug = {
+    sends: 0,
+    sendEntered: 0,
+    sendRejected: [] as string[],
+    fireEntered: 0,
+    fireSkipped: [] as string[],
+    pushes: 0,
+    bulletsNow: 0,
+    firstAdvance: [] as [number, number][],
+  }
+}
 
 const selectedType = ref<RenderSelection['type']>('planet')
 const selectedId = ref('')
@@ -592,31 +616,63 @@ watch(sessionTiers, (tiers, previous) => {
   }
 })
 
-function seedSeenAssistantMsgIds() {
-  diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession, { seedOnly: true })
+function seedReplyTurnTracker() {
+  collectCompletedReplySessions(replyTurnTracker, fleet.runningBySession, fleet.messagesBySession, { seedOnly: true })
 }
 
-seedSeenAssistantMsgIds()
+seedReplyTurnTracker()
 
 watch(
-  () => Object.entries(fleet.messagesBySession).map(([key, list]) => {
-    const assistantIds: string[] = []
-    for (const msg of list ?? []) {
-      if (msg.role === 'assistant' && msg.id) assistantIds.push(msg.id)
-    }
-    return [key, assistantIds] as const
-  }),
   () => {
-    if (!mounted) {
-      seedSeenAssistantMsgIds()
+    const keys = new Set([
+      ...Object.keys(fleet.runningBySession),
+      ...Object.keys(fleet.messagesBySession),
+    ])
+    const snapshot: Array<readonly [string, string | undefined, string | undefined, boolean, boolean, boolean, number | undefined]> = []
+    for (const key of keys) {
+      const msgs = fleet.messagesBySession[key]
+      let lastAssistant: ChatMessage | undefined
+      if (msgs) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i].role === 'assistant') {
+            lastAssistant = msgs[i]
+            break
+          }
+        }
+      }
+      snapshot.push([
+        key,
+        fleet.runningBySession[key],
+        lastAssistant?.runId ?? lastAssistant?.requestId,
+        Boolean(lastAssistant?.streaming),
+        Boolean(lastAssistant?.error),
+        Boolean(lastAssistant?.interrupted),
+        lastAssistant?.createdAt,
+      ])
+    }
+    return snapshot
+  },
+  () => {
+    if (!mounted || fleet.wsState !== 'online') {
+      seedReplyTurnTracker()
       return
     }
-    const newSessionKeys = diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession)
-    if (!newSessionKeys.length || motionPaused.value || document.hidden) return
     const now = Date.now()
-    for (const sKey of newSessionKeys) {
+    const completedTurns = collectCompletedReplySessions(
+      replyTurnTracker,
+      fleet.runningBySession,
+      fleet.messagesBySession,
+      { now, lastPromptSentAt },
+    )
+    if (!completedTurns.length || motionPaused.value || document.hidden) return
+    for (const { sessionKey: sKey } of completedTurns) {
+      const sentAt = lastPromptSentAt.get(sKey)
+      if (sentAt !== undefined && now - sentAt < PROMPT_REPLY_GUARD_MS) continue
+      if (!fleet.sessionsByKey[sKey] || fleet.interruptedBySession[sKey]) continue
       const planet = planets.value.find(p => p.kind !== 'run' && p.realSessionKey === sKey)
       if (!planet) continue
+      const nodeOnline = fleet.nodes.find(n => n.id === planet.starId)?.status === 'online'
+      if (!nodeOnline) continue
       if (!allowThrottledSessionReply(lastReplyBulletAt, sKey, now)) continue
       fireReplyVisuals(planet)
     }
@@ -1096,44 +1152,8 @@ function applyMuzzleRecoil(source: 'client' | 'core' | UniversePlanet, toPt: { x
   }
 }
 
-function fireBullet(opts: {
-  kind: TracerBullet['kind']
-  fromPt: { x: number; y: number }
-  toPlanetId?: string | null
-  toClient?: boolean
-  toCore?: boolean
-  relay?: TracerBulletRelay
-  color: string
-  text?: string
-  fromName?: string
-  outbox?: boolean
-  bend?: number
-  speed?: number
-}) {
-  const defaultBend = opts.toCore
-    ? 0.16
-    : opts.kind === 'reply' ? -0.22 : opts.kind === 'cross' ? -0.28 : 0.24
-  const defaultSpeed = opts.toCore
-    ? 2.35
-    : opts.kind === 'reply' ? 1.55 : opts.kind === 'gatePing' ? 1.2 : 1.4
-  bullets.push({
-    kind: opts.kind,
-    fromPt: { x: opts.fromPt.x, y: opts.fromPt.y },
-    toPlanetId: opts.toPlanetId ?? null,
-    toClient: Boolean(opts.toClient),
-    toCore: Boolean(opts.toCore),
-    relay: opts.relay,
-    color: opts.color,
-    text: opts.text ?? '',
-    fromName: opts.fromName ?? '',
-    bend: opts.bend ?? defaultBend,
-    u: 0,
-    speed: opts.speed ?? defaultSpeed,
-    outbox: Boolean(opts.outbox),
-    stalled: false,
-    reigniteT: 0,
-    trail: [],
-  })
+function fireBullet(opts: FireBulletOptions) {
+  bullets.push(createTracerBullet(opts))
 }
 
 function clearSessionSendState(sKey: string) {
@@ -1198,42 +1218,22 @@ function startSessionSendPending(
 }
 
 function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: string) {
-  if (motionPaused.value) return
+  if (import.meta.env.DEV) {
+    ;(window as any).__uniDebug.fireEntered++
+  }
+  if (motionPaused.value) {
+    if (import.meta.env.DEV) {
+      ;(window as any).__uniDebug.fireSkipped.push('motionPaused')
+    }
+    return
+  }
   const bColor = star.online ? providerColor(planet.provider) : palette.warn
   client.value.pulse = 1
   applyMuzzleRecoil('client', core.value, bColor)
-  if (!star.online) {
-    fireBullet({
-      kind: 'outbox',
-      fromPt: client.value,
-      toCore: true,
-      color: palette.warn,
-      text,
-      relay: {
-        kind: 'outbox',
-        toPlanetId: planet.id,
-        color: palette.warn,
-        text,
-        outbox: true,
-        bend: 0.24,
-      },
-    })
-    return
+  bullets.push(createPromptBullet(client.value, planet.id, bColor, text, star.online))
+  if (import.meta.env.DEV) {
+    ;(window as any).__uniDebug.pushes++
   }
-  fireBullet({
-    kind: 'prompt',
-    fromPt: client.value,
-    toCore: true,
-    color: bColor,
-    text,
-    relay: {
-      kind: 'prompt',
-      toPlanetId: planet.id,
-      color: bColor,
-      text,
-      bend: 0.22,
-    },
-  })
 }
 
 function fireReplyVisuals(planet: UniversePlanet) {
@@ -1246,18 +1246,7 @@ function fireReplyVisuals(planet: UniversePlanet) {
     applyMuzzleRecoil(planet, core.value, bColor)
   }
   spawnRipple(fromPt.x, fromPt.y, bColor, 18)
-  fireBullet({
-    kind: 'reply',
-    fromPt,
-    toCore: true,
-    color: bColor,
-    relay: {
-      kind: 'reply',
-      toClient: true,
-      color: bColor,
-      bend: 0.16,
-    },
-  })
+  bullets.push(createReplyBullet(fromPt, bColor))
 }
 
 function reconcileSessionSendState(sKey: string) {
@@ -1339,8 +1328,16 @@ watch(
 )
 
 async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
+  if (import.meta.env.DEV) {
+    ;(window as any).__uniDebug.sendEntered++
+  }
   const star = stars.value.find(s => s.id === planet.starId)
-  if (!star || !planet.realSessionKey) return
+  if (!star || !planet.realSessionKey) {
+    if (import.meta.env.DEV) {
+      ;(window as any).__uniDebug.sendRejected.push(!star ? 'no-star' : 'no-session-key')
+    }
+    return
+  }
   const sKey = planet.realSessionKey
   const baselineMsgIds = new Set((fleet.messagesBySession[sKey] ?? []).map(m => m.id))
   const baselineRunningId = fleet.runningBySession[sKey]
@@ -1349,13 +1346,29 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
   try {
     await fleet.sendPromptToSpecificSession(sKey, text)
   } catch (error) {
-    if (!mounted) return
+    if (!mounted) {
+      if (import.meta.env.DEV) {
+        const msg = error instanceof Error && error.message ? error.message : String(error)
+        ;(window as any).__uniDebug.sendRejected.push(`send-threw-unmounted:${msg}`)
+      }
+      return
+    }
     const message = error instanceof Error && error.message ? error.message : '发送指令失败'
     setSessionSendFailed(sKey, text, message)
     emit('action', message)
+    if (import.meta.env.DEV) {
+      ;(window as any).__uniDebug.sendRejected.push(`send-threw:${message}`)
+    }
     return
   }
-  if (!mounted) return
+  if (!mounted) {
+    if (import.meta.env.DEV) {
+      ;(window as any).__uniDebug.sendRejected.push('unmounted-after-send')
+    }
+    return
+  }
+
+  lastPromptSentAt.set(sKey, Date.now())
 
   const newUserMsg = [...(fleet.messagesBySession[sKey] ?? [])]
     .reverse()
@@ -1388,6 +1401,7 @@ function retrySessionSend(planet: UniversePlanet) {
     const baselineRunningId = fleet.runningBySession[sKey]
     startSessionSendPending(sKey, state.text, baselineMsgIds, baselineRunningId, state.requestId)
     fleet.retryOutboxPrompt(state.requestId)
+    lastPromptSentAt.set(sKey, Date.now())
     firePromptVisuals(planet, star, state.text)
     bumpUi()
     reconcileSessionSendState(sKey)
@@ -1416,6 +1430,9 @@ function restoreSessionSendDraft(sKey: string) {
 }
 
 function handleSubmitMessage() {
+  if (import.meta.env.DEV) {
+    ;(window as any).__uniDebug.sends++
+  }
   const txt = draftMessage.value.trim()
   if (!txt || !activePlanet.value || !activePlanet.value.realSessionKey) return
   if (activeSendState.value?.status === 'pending') return
@@ -1437,17 +1454,7 @@ function onBulletHit(b: TracerBullet) {
         if (tp) nextTo = getPlanetPosition(stars.value, tp)
       }
       applyMuzzleRecoil('core', nextTo, b.relay.color)
-      fireBullet({
-        kind: b.relay.kind,
-        fromPt: { x: core.value.x, y: core.value.y },
-        toPlanetId: b.relay.toPlanetId,
-        toClient: b.relay.toClient,
-        color: b.relay.color,
-        text: b.relay.text,
-        fromName: b.relay.fromName,
-        outbox: b.relay.outbox,
-        bend: b.relay.bend,
-      })
+      bullets.push(createRelayBullet(core.value, b.relay))
     }
     return
   }
@@ -2170,18 +2177,10 @@ function tick(now: number) {
     // 3. 抛物线变速子弹推进
     for (let i = bullets.length - 1; i >= 0; i--) {
       const b = bullets[i]
-      let toPt: { x: number; y: number }
-      if (b.toCore) {
-        toPt = core.value
-      } else if (b.toClient) {
-        toPt = client.value
-      } else {
-        const tp = planets.value.find(p => p.id === b.toPlanetId)
-        if (!tp) {
-          bullets.splice(i, 1)
-          continue
-        }
-        toPt = getPlanetPosition(stars.value, tp)
+      const toPt = resolveBulletTarget(b, stars.value, planets.value, core.value, client.value)
+      if (!toPt) {
+        bullets.splice(i, 1)
+        continue
       }
 
       if (b.outbox) {
@@ -2210,16 +2209,20 @@ function tick(now: number) {
         continue
       }
 
-      b.u += b.speed * dt
-      const pt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
-      b.trail.push(pt)
-      const maxTrail = b.kind === 'reply' ? 11 : b.outbox ? 22 : 18
-      if (b.trail.length > maxTrail) b.trail.shift()
-
-      if (b.u >= 1) {
+      const { hit } = advanceTracerBullet(b, toPt, dt)
+      if (import.meta.env.DEV) {
+        const dbg = (window as any).__uniDebug
+        if (dbg.firstAdvance.length < 5) {
+          dbg.firstAdvance.push([b.u, b.trail.length])
+        }
+      }
+      if (hit) {
         onBulletHit(b)
         bullets.splice(i, 1)
       }
+    }
+    if (import.meta.env.DEV) {
+      ;(window as any).__uniDebug.bulletsNow = bullets.length
     }
 
     // 4. 更新微粒与冲击环
@@ -2325,7 +2328,7 @@ onMounted(() => {
   isDarkPalette.value = Boolean(palette.isDark)
   resizeCanvas()
   loadUniverseData(true, true)
-  seedSeenAssistantMsgIds()
+  seedReplyTurnTracker()
   scheduleActivityExpiry()
   document.addEventListener('visibilitychange', syncRunPolling)
   syncRunPolling()
@@ -2361,9 +2364,10 @@ watch(() => fleet.coreWorkspaceRoute, () => {
   submittedGates.clear()
   clearAllSessionGateStates()
   clearAllSessionSendStates()
-  seenAssistantMsgIds.clear()
+  resetReplyTurnTracker(replyTurnTracker)
   lastReplyBulletAt.clear()
-  seedSeenAssistantMsgIds()
+  lastPromptSentAt.clear()
+  seedReplyTurnTracker()
   planetTitleVisibility.clear()
   clearHighlightedTask()
   confirmingCancelRunId.value = ''
@@ -2395,8 +2399,9 @@ onUnmounted(() => {
   window.clearTimeout(expiryTimer)
   clearAllSessionGateStates()
   clearAllSessionSendStates()
-  seenAssistantMsgIds.clear()
+  resetReplyTurnTracker(replyTurnTracker)
   lastReplyBulletAt.clear()
+  lastPromptSentAt.clear()
   planetTitleVisibility.clear()
   clearHighlightedTask()
   releaseSessionOpen?.()

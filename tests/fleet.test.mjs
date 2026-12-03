@@ -81,15 +81,25 @@ import {
   FULL_PLANET_RADIUS,
   MAX_EXTRA_SESSIONS_PER_ORBIT,
   ORBIT_SLOTS,
+  PLANET_TITLE_MAX_WIDTH,
+  PROMPT_REPLY_GUARD_MS,
   PROVIDER_COLORS,
   PROVIDER_COLORS_LIGHT,
   REPLY_BULLET_THROTTLE_MS,
   RUN_WINDOW,
   SESSION_WINDOW,
+  advanceTracerBullet,
   allowThrottledSessionReply,
   buildLiveFleetUniverse,
+  charDisplayWidth,
+  collectCompletedReplySessions,
   collectFocusableBodies,
-  diffNewAssistantMessageSessions,
+  createPromptBullet,
+  createRelayBullet,
+  createReplyBullet,
+  createReplyTurnTracker,
+  formatPlanetTitle,
+  getDisplayWidth,
   getPlanetPosition,
   getProviderColor,
   getRunOrbitRadius,
@@ -99,9 +109,12 @@ import {
   planRunDetailRefresh,
   projectOrchRun,
   projectRunPlanets,
+  resolveBulletTarget,
   selectVisibleRuns,
   selectVisibleSessions,
+  stripPlanetTitlePrefix,
   syncEqualSpacing,
+  truncateByDisplayWidth,
 } from '../src/components/universe/universeModel.ts'
 import { contrastRatio } from '../src/theme/registry.ts'
 
@@ -3945,7 +3958,7 @@ test('行星发送状态外圈提示：发送中绘制 1~2px 1秒/圈进度弧�
   assert.equal(nearPlanetPartialArcs(ctxCleared.strokes).length, 0, '清除发送状态后外圈弧应消失')
 })
 
-test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', async t => {
+test('行星标题按缩放级别显隐、剥离装饰前缀、按 20 宽度单位截断与 200ms 淡入淡出', async t => {
   const originalPath2D = globalThis.Path2D
   const originalImage = globalThis.Image
   const originalDocument = globalThis.document
@@ -3990,14 +4003,48 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
   t.after(() => server.close())
   const {
     PLANET_TITLE_FADE_MS,
-    PLANET_TITLE_MAX_CHARS,
+    PLANET_TITLE_MAX_WIDTH: RENDERER_TITLE_MAX_WIDTH,
     renderUniverseFrame,
     shouldShowPlanetTitle,
     stepPlanetTitleVisibility,
   } = await server.ssrLoadModule('/src/components/universe/universeCanvasRenderer.ts')
 
-  assert.equal(PLANET_TITLE_MAX_CHARS, 14)
+  assert.equal(PLANET_TITLE_MAX_WIDTH, 20)
+  assert.equal(RENDERER_TITLE_MAX_WIDTH, 20)
   assert.equal(PLANET_TITLE_FADE_MS, 200)
+
+  // 宽度算法：中文/全角=2，英文/数字/半角/省略号=1
+  assert.equal(charDisplayWidth('中'), 2)
+  assert.equal(charDisplayWidth('：'), 2)
+  assert.equal(charDisplayWidth('「'), 2)
+  assert.equal(charDisplayWidth('A'), 1)
+  assert.equal(charDisplayWidth('9'), 1)
+  assert.equal(charDisplayWidth('…'), 1)
+  assert.equal(getDisplayWidth('一二三四五六七八九十'), 20)
+  assert.equal(getDisplayWidth('12345678901234567890'), 20)
+  assert.equal(getDisplayWidth('API 接口'), 8)
+
+  // 前缀剥离：# 任务：、# 、[orch:...] 及叠加前缀
+  assert.equal(stripPlanetTitlePrefix('# 任务：修复回复光弹不触发'), '修复回复光弹不触发')
+  assert.equal(stripPlanetTitlePrefix('# 任务: Fix bullet direction'), 'Fix bullet direction')
+  assert.equal(stripPlanetTitlePrefix('# 浅色主题下「在线」还是灰色的吗'), '浅色主题下「在线」还是灰色的吗')
+  assert.equal(stripPlanetTitlePrefix('[orch:run-42] 部署发布流程优化'), '部署发布流程优化')
+  assert.equal(stripPlanetTitlePrefix('[orch:run-42] # 任务：部署发布流程优化'), '部署发布流程优化')
+  assert.equal(stripPlanetTitlePrefix('#1234 Issue title'), '#1234 Issue title')
+  assert.equal(stripPlanetTitlePrefix('# '), '#')
+
+  // 宽度截断：上限 20 单位（≈10 汉字），超出用 …
+  assert.equal(truncateByDisplayWidth('一二三四五六七八九十', 20), '一二三四五六七八九十')
+  assert.equal(truncateByDisplayWidth('一二三四五六七八九十甲', 20), '一二三四五六七八九…')
+  assert.equal(getDisplayWidth('一二三四五六七八九…'), 19)
+  assert.equal(truncateByDisplayWidth('12345678901234567890', 20), '12345678901234567890')
+  assert.equal(truncateByDisplayWidth('123456789012345678901', 20), '1234567890123456789…')
+  assert.equal(getDisplayWidth('1234567890123456789…'), 20)
+  assert.equal(formatPlanetTitle('# 任务：修复 API 接口超时问题排查'), '修复 API 接口超时问…')
+  assert.equal(getDisplayWidth(formatPlanetTitle('# 任务：修复 API 接口超时问题排查')), 20)
+  assert.equal(formatPlanetTitle('[orch:task-1] # 浅色主题下「在线」还是灰色的吗'), '浅色主题下「在线」…')
+  assert.equal(getDisplayWidth(formatPlanetTitle('[orch:task-1] # 浅色主题下「在线」还是灰色的吗')), 19)
+
   assert.equal(shouldShowPlanetTitle(1.15, { selected: false, hovered: false, running: false, gate: false }), true)
   assert.equal(shouldShowPlanetTitle(1.0, { selected: false, hovered: false, running: false, gate: false }), false)
   assert.equal(shouldShowPlanetTitle(1.0, { selected: true, hovered: false, running: false, gate: false }), true)
@@ -4063,8 +4110,8 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
     isDark: false,
   }
 
-  const longTitle = '# 浅色主题下「在线」还是灰色的吗'
-  const exact14Title = '一二三四五六七八九十甲乙丙丁'
+  const longTitle = '# 任务：浅色主题下「在线」还是灰色的吗'
+  const exact10CnTitle = '[orch:run-9] 一二三四五六七八九十'
   const node = {
     id: 'node-1',
     name: 'Mac-Mini',
@@ -4078,7 +4125,7 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
   }
   const universe = buildLiveFleetUniverse(
     [node],
-    { 'node-1::hermes::h-extra': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra', title: exact14Title } },
+    { 'node-1::hermes::h-extra': { nodeId: 'node-1', provider: 'hermes', sessionId: 'h-extra', title: exact10CnTitle } },
     {},
     { 'node-1::codex::c-1': 'run-1' },
     [{
@@ -4102,7 +4149,7 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
   const idleAnchor = universe.planets.find(p => p.realSessionKey === 'node-1::hermes::h-1')
   const idleExtra = universe.planets.find(p => p.realSessionKey === 'node-1::hermes::h-extra')
 
-  // 1. 近距离（≥ 1.15）：全部显示，且最多 14 字超出用「…」
+  // 1. 近距离（≥ 1.15）：全部显示，剥离无意义前缀并按 20 显示宽度单位截断
   const closeCtx = createTextRecordingCtx()
   renderUniverseFrame(
     closeCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1.15 }, 1, palette,
@@ -4111,10 +4158,10 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
   )
   assert.deepEqual(
     new Set(closeCtx.texts.map(e => e.text)),
-    new Set(['# 浅色主题下「在线」还是…', exact14Title, 'Run Codex', 'Gate Claude']),
+    new Set(['浅色主题下「在线」…', '一二三四五六七八九十', 'Run Codex', 'Gate Claude']),
   )
   for (const ev of closeCtx.texts) {
-    assert.ok(Array.from(ev.text).length <= 14, `标题 "${ev.text}" 长度不得超过 14 字`)
+    assert.ok(getDisplayWidth(ev.text) <= 20, `标题 "${ev.text}" 显示宽度不得超过 20 单位，实际 ${getDisplayWidth(ev.text)}`)
   }
 
   // 2. 默认缩放（0.85–1.15）：无选中/悬停时只显示运行中与待审批
@@ -4135,7 +4182,7 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
   )
   assert.deepEqual(
     new Set(midFocusCtx.texts.map(e => e.text)),
-    new Set(['# 浅色主题下「在线」还是…', exact14Title, 'Run Codex', 'Gate Claude']),
+    new Set(['浅色主题下「在线」…', '一二三四五六七八九十', 'Run Codex', 'Gate Claude']),
   )
 
   // 4. 远景（< 0.85）：全部隐藏（即使选中/悬停/运行中/待审批）
@@ -4160,7 +4207,7 @@ test('行星标题按缩放级别显隐、14 字截断与 200ms 淡入淡出', a
     universe.stars, universe.planets, universe.client, universe.core,
     [], [], [], noSel, null, undefined, 1, undefined, undefined, visMap,
   )
-  const fadedAnchorText = midFadeCtx.texts.find(e => e.text === '# 浅色主题下「在线」还是…')
+  const fadedAnchorText = midFadeCtx.texts.find(e => e.text === '浅色主题下「在线」…')
   assert.ok(fadedAnchorText && Math.abs(fadedAnchorText.alpha - 0.88 * 0.5) < 1e-6)
 
   stepPlanetTitleVisibility(visMap, universe.stars, universe.planets, 1.2, noSel, null, 100)
@@ -4198,58 +4245,213 @@ test('Universe 发送光弹：立即收起浮层、非重置刷新保留飞行�
   assert.ok(pageSrc.includes('ref="sendErrorEl"') && pageSrc.includes('sendErrorEl.value?.focus'), '失败错误区应可聚焦并在重开后聚焦')
 })
 
-test('Universe 回复光弹：按 assistant 消息 ID 集合做差、800ms 同会话节流与页面接入', async () => {
-  const seen = new Map()
+test('Universe 回复光弹：回合结束信号、turnId 去重（一轮只发一次）、真实 WS 帧序列与 800ms 节流', async t => {
+  const tracker = createReplyTurnTracker()
   const s1 = 'node-1::codex::s-1'
   const s2 = 'node-1::hermes::s-2'
 
-  // 1. 初始化 seedOnly 记录已有消息，不触发光弹
+  // 1. 初始化 seedOnly：记录历史和已运行中的回合，不触发光弹
   assert.deepEqual(
-    diffNewAssistantMessageSessions(seen, {
-      [s1]: [
-        { id: 'u1', role: 'user' },
-        { id: 'a1', role: 'assistant' },
-      ],
-    }, { seedOnly: true }),
+    collectCompletedReplySessions(
+      tracker,
+      { [s2]: 'run-mounted-ongoing' },
+      {
+        [s1]: [
+          { role: 'user', createdAt: 100 },
+          { role: 'assistant', runId: 'run-old', streaming: false, createdAt: 110 },
+        ],
+        [s2]: [
+          { role: 'assistant', runId: 'run-mounted-ongoing', streaming: true, createdAt: 120 },
+        ],
+      },
+      { seedOnly: true },
+    ),
     [],
   )
 
-  // 2. 新增 user/system 消息或流式更新同一 assistant ID 不触发
+  // 2. 挂载时已在跑的 s2 结束 → 精确触发 1 次（turnKey = run:run-mounted-ongoing）
   assert.deepEqual(
-    diffNewAssistantMessageSessions(seen, {
-      [s1]: [
-        { id: 'u1', role: 'user' },
-        { id: 'a1', role: 'assistant' },
-        { id: 'u2', role: 'user' },
-        { id: 'sys1', role: 'system' },
-      ],
-    }),
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      {
+        [s1]: [
+          { role: 'user', createdAt: 100 },
+          { role: 'assistant', runId: 'run-old', streaming: false, createdAt: 110 },
+        ],
+        [s2]: [
+          { role: 'assistant', runId: 'run-mounted-ongoing', streaming: false, createdAt: 120 },
+        ],
+      },
+    ),
+    [{ sessionKey: s2, turnKey: 'run:run-mounted-ongoing', reason: 'running-ended' }],
+  )
+
+  // 3. s1 开始新回合（Accepted 创建空 assistant 占位 + 流式增量更新）→ 全程不误触发！
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-1' },
+      {
+        [s1]: [
+          { role: 'assistant', runId: 'run-1', streaming: true, createdAt: 200 },
+        ],
+      },
+    ),
+    [],
+    'Accepted 创建占位 assistant 消息时不得误发回复光弹',
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-1' },
+      {
+        [s1]: [
+          { role: 'assistant', runId: 'run-1', streaming: true, createdAt: 200 },
+        ],
+      },
+    ),
+    [],
+    '流式更新期间不得触发回复光弹',
+  )
+
+  // 4. 分两帧结束同一轮（先 streaming->false，再清空 runningBySession）→ turnKey 去重，严格只发 1 次
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-1' },
+      {
+        [s1]: [
+          { role: 'assistant', runId: 'run-1', streaming: false, createdAt: 200 },
+        ],
+      },
+    ),
+    [{ sessionKey: s1, turnKey: 'run:run-1', reason: 'stream-settled' }],
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      {
+        [s1]: [
+          { role: 'assistant', runId: 'run-1', streaming: false, createdAt: 200 },
+        ],
+      },
+    ),
+    [],
+    '同一 turnId (run:run-1) 在 runningBySession 清空时不得二次发射',
+  )
+
+  // 5. 兜底信号（无 runId，仅凭轮次开始时间戳 createdAt 去重，不依赖消息 id）
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s1]: [{ role: 'assistant', streaming: true, createdAt: 300 }] },
+    ),
+    [],
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s1]: [{ role: 'assistant', streaming: false, createdAt: 300 }] },
+    ),
+    [{ sessionKey: s1, turnKey: 'ts:300', reason: 'stream-settled' }],
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s1]: [{ role: 'assistant', streaming: false, createdAt: 300 }] },
+    ),
     [],
   )
 
-  // 3. 数组长度不变（例如 500 条裁剪掉旧消息并追加新 assistant）仍能靠 ID 集合差识别
+  // 6. 失败 / 中断回合不触发回复光弹
+  collectCompletedReplySessions(
+    tracker,
+    { [s1]: 'run-err' },
+    { [s1]: [{ role: 'assistant', runId: 'run-err', streaming: true, createdAt: 400 }] },
+  )
   assert.deepEqual(
-    diffNewAssistantMessageSessions(seen, {
-      [s1]: [
-        { id: 'u2', role: 'user' },
-        { id: 'a2', role: 'assistant' },
-      ],
-    }),
-    [s1],
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s1]: [{ role: 'assistant', runId: 'run-err', streaming: false, error: 'timeout', createdAt: 400 }] },
+    ),
+    [],
+    '失败回合不得触发回复光弹',
   )
 
-  // 4. 新会话首次出现 assistant 消息能识别；空 key 忽略；移除的会话自动清理
-  assert.deepEqual(
-    diffNewAssistantMessageSessions(seen, {
-      '': [{ id: 'a-empty', role: 'assistant' }],
-      [s2]: [{ id: 'a-s2-1', role: 'assistant' }],
-    }),
-    [s2],
-  )
-  assert.equal(seen.has(s1), false, '已移除会话应从 seen 集合清理')
-  assert.equal(seen.has(''), false, '空 sessionKey 不得记录')
+  // 7. 真实 useFleetStore WS 帧序列验证（Accepted → TextDelta×3 → ToolCall → Completed → CheckpointCreated → Failed → 第二轮 Completed）
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { useFleetStore, sessionKey: makeSessionKey } = await server.ssrLoadModule('/src/stores/fleet.ts')
+  const originalSocket = globalThis.WebSocket
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    send() {}
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: key => key === 'studiolo:access-token' ? 'test-token' : null, removeItem() {} },
+  })
+  t.after(() => {
+    globalThis.WebSocket = originalSocket
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
 
-  // 5. 同会话 800ms 节流，跨会话互不阻塞
+  const pinia = createPinia()
+  const fleet = useFleetStore(pinia)
+  t.after(() => { fleet.disconnectSocket(); disposePinia(pinia) })
+  const session = { nodeId: 'node-1', provider: 'codex', sessionId: 'sess-reply' }
+  const key = makeSessionKey(session.nodeId, session.provider, session.sessionId)
+  fleet.sessionsByKey = { [key]: { ...session, title: '回复光弹测试', cwd: '' } }
+  fleet.nodes = [{ id: 'node-1', name: 'Mac', platform: 'darwin', status: 'online', adapters: [{ provider: 'codex', status: 'ready' }] }]
+  fleet.connectSocket()
+  fleet.wsState = 'online'
+
+  const liveTracker = createReplyTurnTracker()
+  collectCompletedReplySessions(liveTracker, fleet.runningBySession, fleet.messagesBySession, { seedOnly: true })
+
+  const frames = [
+    { label: 'Accepted#1', frame: { type: 'Accepted', runId: 'turn-1', requestId: 'req-1' } },
+    { label: 'TextDelta#1', frame: { type: 'TextDelta', runId: 'turn-1', text: '正在' } },
+    { label: 'ToolCall#1', frame: { type: 'ToolCall', runId: 'turn-1', callId: 'c1', name: 'shell', status: 'running' } },
+    { label: 'TextDelta#2', frame: { type: 'TextDelta', runId: 'turn-1', text: '处理完成' } },
+    { label: 'Completed#1', frame: { type: 'Completed', runId: 'turn-1', requestId: 'req-1' } },
+    { label: 'Checkpoint#1', frame: { type: 'CheckpointCreated', runId: 'turn-1', checkpointId: 'cp-1' } },
+    { label: 'Accepted#2-fail', frame: { type: 'Accepted', runId: 'turn-2', requestId: 'req-2' } },
+    { label: 'Failed#2', frame: { type: 'Failed', runId: 'turn-2', requestId: 'req-2', message: 'boom' } },
+    { label: 'Accepted#3', frame: { type: 'Accepted', runId: 'turn-3', requestId: 'req-3' } },
+    { label: 'TextDelta#3', frame: { type: 'TextDelta', runId: 'turn-3', text: '第二轮回复' } },
+    { label: 'Completed#3', frame: { type: 'Completed', runId: 'turn-3', requestId: 'req-3' } },
+  ]
+  const fireLog = []
+  for (const { label, frame } of frames) {
+    fleet.handleWsEvent({ ...session, ...frame })
+    const fired = collectCompletedReplySessions(liveTracker, fleet.runningBySession, fleet.messagesBySession)
+    fireLog.push({ label, fired })
+  }
+  assert.deepEqual(
+    fireLog.filter(entry => entry.fired.length > 0),
+    [
+      { label: 'Completed#1', fired: [{ sessionKey: key, turnKey: 'run:turn-1', reason: 'running-ended' }] },
+      { label: 'Completed#3', fired: [{ sessionKey: key, turnKey: 'run:turn-3', reason: 'running-ended' }] },
+    ],
+    '真实 WS 帧序列中，仅在每轮成功 Completed 时精确触发 1 次，Accepted/流式增量/后置事件/Failed 均不触发',
+  )
+
+  // 8. 同会话 800ms 节流，跨会话互不阻塞
   assert.equal(REPLY_BULLET_THROTTLE_MS, 800)
   const lastFired = new Map()
   assert.equal(allowThrottledSessionReply(lastFired, s1, 1000), true)
@@ -4257,14 +4459,487 @@ test('Universe 回复光弹：按 assistant 消息 ID 集合做差、800ms 同�
   assert.equal(allowThrottledSessionReply(lastFired, s2, 1200), true, '不同会话不受同会话节流影响')
   assert.equal(allowThrottledSessionReply(lastFired, s1, 1800), true, '满 800ms 后允许再次发射')
 
-  // 6. UniversePage.vue 正确接入 reply 光弹、中继、暂停/不可见保护与 hitPop 脉冲
+  // 9. UniversePage.vue 正确接入回合结束触发、wsState/nodeOnline 保护、800ms 节流、暂停/不可见保护与 hitPop 脉冲
   const fs = await import('node:fs')
   const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
-  assert.ok(pageSrc.includes('diffNewAssistantMessageSessions(seenAssistantMsgIds, fleet.messagesBySession)'), '应监听 messagesBySession 并用 ID 集合做差')
+  assert.equal(pageSrc.includes('diffNewAssistantMessageSessions'), false, '不应再使用基于消息 ID 集合差的旧触发器')
+  assert.ok(pageSrc.includes('collectCompletedReplySessions('), '应接入基于回合结束信号的 collectCompletedReplySessions')
+  assert.ok(pageSrc.includes("fleet.wsState !== 'online'"), '断线重连清理 runningBySession 时不得误发回复光弹')
   assert.ok(pageSrc.includes('allowThrottledSessionReply(lastReplyBulletAt, sKey, now)'), '应对同一会话做 800ms 节流')
   assert.ok(pageSrc.includes('motionPaused.value || document.hidden'), '暂停动效或页面不可见时不发射回复光弹')
-  assert.ok(pageSrc.includes("kind: 'reply'") && pageSrc.includes('toClient: true') && pageSrc.includes('bend: 0.16'), '应经 Core 中继发射 kind: reply 光弹到 Client')
+  assert.ok(pageSrc.includes('createReplyBullet(fromPt, bColor)'), '应通过 createReplyBullet 经 Core 中继发射回复光弹到 Client')
+  assert.ok(pageSrc.includes('createRelayBullet(core.value, b.relay)'), '命中 Core 后应通过 createRelayBullet 发射第二段中继光弹')
   assert.ok(pageSrc.includes('planet.hitPop = 1'), '回复发射时应触发行星 hitPop 脉冲')
+})
+
+test('Universe 光弹两段接力轨迹：prompt 与 reply 均先飞向 Core 再中继到目标', async t => {
+  const originalPath2D = globalThis.Path2D
+  const originalImage = globalThis.Image
+  const originalDocument = globalThis.document
+  globalThis.Path2D = class FakePath2D {
+    moveTo() {}
+    arc() {}
+  }
+  globalThis.Image = class FakeImage {
+    complete = true
+    naturalWidth = 64
+    naturalHeight = 64
+  }
+  globalThis.document = {
+    documentElement: { dataset: { mode: 'light', fontSize: 'standard' } },
+    createElement() {
+      return {
+        width: 1,
+        height: 1,
+        getContext() {
+          return {
+            clearRect() {},
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray([100, 100, 100, 255]) }),
+            putImageData() {},
+          }
+        },
+      }
+    },
+  }
+  t.after(() => {
+    globalThis.Path2D = originalPath2D
+    globalThis.Image = originalImage
+    globalThis.document = originalDocument
+  })
+
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { renderUniverseFrame } = await server.ssrLoadModule('/src/components/universe/universeCanvasRenderer.ts')
+
+  const universe = buildLiveFleetUniverse(
+    [{ id: 'node-1', name: 'Mac', platform: 'darwin', status: 'online', adapters: [{ provider: 'codex', status: 'ready' }] }],
+    {},
+    {},
+    {},
+    [],
+    [],
+    { 'node-1::codex::s-1': { nodeId: 'node-1', provider: 'codex', sessionId: 's-1', title: 'Target' } },
+  )
+  const planet = universe.planets[0]
+  planet.angle = 0
+  planet.targetAngle = 0
+  const clientPt = { x: universe.client.x, y: universe.client.y }
+  const corePt = { x: universe.core.x, y: universe.core.y }
+  const planetPt = getPlanetPosition(universe.stars, planet)
+  assert.deepEqual(clientPt, { x: -405, y: 140 })
+  assert.deepEqual(corePt, { x: -308, y: 76 })
+  assert.deepEqual(planetPt, { x: 48, y: 0 })
+
+  const stepTwoHopBullet = firstHop => {
+    const queue = [firstHop]
+    const segments = []
+    let activePoints = [{ x: firstHop.fromPt.x, y: firstHop.fromPt.y }]
+    const dt = 1 / 60
+    let guard = 0
+    while (queue.length > 0 && guard++ < 600) {
+      const active = queue[0]
+      const toPt = resolveBulletTarget(active, universe.stars, universe.planets, universe.core, universe.client)
+      assert.ok(toPt, '光弹目标坐标必须可解析')
+      const { pt, hit } = advanceTracerBullet(active, toPt, dt)
+      activePoints.push(pt)
+      if (hit) {
+        segments.push({ bullet: active, toPt, points: activePoints })
+        queue.shift()
+        if (active.toCore && active.relay) {
+          const secondHop = createRelayBullet(corePt, active.relay)
+          queue.push(secondHop)
+          activePoints = [{ x: secondHop.fromPt.x, y: secondHop.fromPt.y }]
+        }
+      }
+    }
+    assert.equal(queue.length, 0, '两段光弹应在有限帧内全部命中终点')
+    return segments
+  }
+
+  // 1. 去程（prompt，在线）：第一段 Client → Core，第二段 Core → Planet
+  const promptBullet = createPromptBullet(clientPt, planet.id, '#047857', 'hello', true)
+  assert.equal(promptBullet.kind, 'prompt')
+  assert.deepEqual(promptBullet.fromPt, clientPt, 'prompt 第一段起点必须是 client 坐标')
+  assert.equal(promptBullet.toCore, true, 'prompt 第一段必须飞向 Core')
+  assert.equal(promptBullet.toPlanetId, null)
+  assert.equal(promptBullet.toClient, false)
+  assert.equal(promptBullet.outbox, false)
+  assert.equal(promptBullet.bend, 0.16)
+  assert.equal(promptBullet.speed, 2.35)
+  assert.deepEqual(promptBullet.relay, {
+    kind: 'prompt',
+    toPlanetId: planet.id,
+    color: '#047857',
+    text: 'hello',
+    bend: 0.22,
+  })
+  const promptHop1Target = resolveBulletTarget(promptBullet, universe.stars, universe.planets, universe.core, universe.client)
+  assert.ok(promptHop1Target)
+  assert.deepEqual(
+    { x: promptHop1Target.x, y: promptHop1Target.y },
+    corePt,
+    'prompt 第一段解析终点必须是 Core 坐标',
+  )
+
+  const promptSegments = stepTwoHopBullet(promptBullet)
+  assert.equal(promptSegments.length, 2, 'prompt 去程应为两段接力：第一段到 Core、第二段到行星')
+  assert.deepEqual(promptSegments[0].points[0], clientPt)
+  assert.ok(
+    Math.hypot(promptSegments[0].points.at(-1).x - corePt.x, promptSegments[0].points.at(-1).y - corePt.y) < 1e-6,
+    'prompt 第一段终点必须命中 Core 坐标',
+  )
+  const promptHop2 = promptSegments[1].bullet
+  assert.equal(promptHop2.kind, 'prompt')
+  assert.equal(promptHop2.toCore, false)
+  assert.equal(promptHop2.toPlanetId, planet.id)
+  assert.equal(promptHop2.relay, undefined)
+  assert.equal(promptHop2.bend, 0.22)
+  assert.equal(promptHop2.speed, 1.4)
+  assert.deepEqual(promptSegments[1].points[0], corePt, 'prompt 第二段起点必须是 Core 坐标')
+  assert.ok(
+    Math.hypot(promptSegments[1].points.at(-1).x - planetPt.x, promptSegments[1].points.at(-1).y - planetPt.y) < 1e-6,
+    'prompt 第二段终点必须命中目标行星坐标',
+  )
+
+  // 离线 outbox：第一段 Client → Core（不暂存），第二段 Core → Planet（outbox: true）
+  const outboxBullet = createPromptBullet(clientPt, planet.id, '#d97706', 'queued', false)
+  assert.equal(outboxBullet.kind, 'outbox')
+  assert.equal(outboxBullet.toCore, true)
+  assert.equal(outboxBullet.outbox, false, 'outbox 第一段飞向 Core 时不得提前挂起')
+  assert.equal(outboxBullet.bend, 0.16)
+  assert.equal(outboxBullet.speed, 2.35)
+  assert.deepEqual(outboxBullet.relay, {
+    kind: 'outbox',
+    toPlanetId: planet.id,
+    color: '#d97706',
+    text: 'queued',
+    outbox: true,
+    bend: 0.24,
+  })
+  const outboxHop2 = createRelayBullet(corePt, outboxBullet.relay)
+  assert.equal(outboxHop2.kind, 'outbox')
+  assert.equal(outboxHop2.toCore, false)
+  assert.equal(outboxHop2.toPlanetId, planet.id)
+  assert.equal(outboxHop2.outbox, true)
+  assert.equal(outboxHop2.bend, 0.24)
+  assert.equal(outboxHop2.speed, 1.4)
+  assert.deepEqual(outboxHop2.fromPt, corePt)
+
+  // 第二段飞行中段 Canvas 绘制断言：弹头圆点位于 trail 末端（更靠近目标行星）
+  const renderTestBullet = createRelayBullet(corePt, promptBullet.relay)
+  for (let f = 0; f < 10; f++) {
+    const toPt = resolveBulletTarget(renderTestBullet, universe.stars, universe.planets, universe.core, universe.client)
+    advanceTracerBullet(renderTestBullet, toPt, 1 / 60)
+  }
+  const trailHead = renderTestBullet.trail.at(-1)
+  const trailTail = renderTestBullet.trail[0]
+  assert.ok(
+    Math.hypot(trailHead.x - planetPt.x, trailHead.y - planetPt.y) < Math.hypot(trailTail.x - planetPt.x, trailTail.y - planetPt.y),
+    '去程第二段弹头必须比弹尾更靠近目标行星',
+  )
+  const drawnHeadDots = []
+  const stack = []
+  const state = { globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 1, font: '' }
+  let pendingArcs = []
+  const bulletCtx = {
+    get globalAlpha() { return state.globalAlpha },
+    set globalAlpha(v) { state.globalAlpha = v },
+    get fillStyle() { return state.fillStyle },
+    set fillStyle(v) { state.fillStyle = v },
+    get strokeStyle() { return state.strokeStyle },
+    set strokeStyle(v) { state.strokeStyle = v },
+    get lineWidth() { return state.lineWidth },
+    set lineWidth(v) { state.lineWidth = v },
+    get font() { return state.font },
+    set font(v) { state.font = v },
+    save() { stack.push({ ...state }) },
+    restore() { Object.assign(state, stack.pop() ?? {}) },
+    scale() {},
+    translate() {},
+    fillRect() {},
+    beginPath() { pendingArcs = [] },
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    bezierCurveTo() {},
+    quadraticCurveTo() {},
+    roundRect() {},
+    ellipse() {},
+    setLineDash() {},
+    clip() {},
+    createRadialGradient() { return { addColorStop() {} } },
+    arc(x, y, r) { pendingArcs.push({ x, y, r }) },
+    fill() {
+      if (state.fillStyle === '#fdfdfe' && pendingArcs.length === 1 && Math.abs(pendingArcs[0].r - 0.95) < 1e-6) {
+        drawnHeadDots.push(pendingArcs[0])
+      }
+    },
+    stroke() {},
+    drawImage() {},
+    fillText() {},
+  }
+  const palette = {
+    bg: '#fdfdfe', surface: '#ffffff', line: 'rgba(15, 23, 42, 0.09)', lineStrong: 'rgba(15, 23, 42, 0.22)',
+    text: '#111827', textMuted: '#7c8490', accent: '#111827', ok: '#16803c', warn: '#d97706',
+    danger: '#dc2626', moonBlue: '#3b82f6', isDark: false,
+  }
+  renderUniverseFrame(
+    bulletCtx, 800, 600, 1, { x: 0, y: 0, zoom: 1 }, 1, palette,
+    universe.stars, universe.planets, universe.client, universe.core,
+    [renderTestBullet], [], [], { type: 'client', id: '' }, null,
+  )
+  assert.equal(drawnHeadDots.length, 1, '应绘制 1 枚弹头亮芯')
+  assert.ok(
+    Math.hypot(drawnHeadDots[0].x - trailHead.x, drawnHeadDots[0].y - trailHead.y) < 1e-6,
+    '绘制的弹头必须严格位于 trail 末端（朝向目标行星）',
+  )
+
+  // 2. 回程（reply）：第一段 Planet → Core，第二段 Core → Client
+  const replyBullet = createReplyBullet(planetPt, '#047857')
+  assert.equal(replyBullet.kind, 'reply')
+  assert.deepEqual(replyBullet.fromPt, planetPt, 'reply 第一段起点必须是行星坐标')
+  assert.equal(replyBullet.toCore, true, 'reply 第一段必须先飞向 Core')
+  assert.equal(replyBullet.toClient, false)
+  assert.equal(replyBullet.toPlanetId, null)
+  assert.equal(replyBullet.bend, 0.16)
+  assert.equal(replyBullet.speed, 2.35)
+  assert.deepEqual(replyBullet.relay, {
+    kind: 'reply',
+    toClient: true,
+    color: '#047857',
+    bend: 0.16,
+  })
+  const replyHop1Target = resolveBulletTarget(replyBullet, universe.stars, universe.planets, universe.core, universe.client)
+  assert.ok(replyHop1Target)
+  assert.deepEqual(
+    { x: replyHop1Target.x, y: replyHop1Target.y },
+    corePt,
+    'reply 第一段解析终点必须是 Core 坐标',
+  )
+
+  const replySegments = stepTwoHopBullet(replyBullet)
+  assert.equal(replySegments.length, 2, 'reply 回程应为两段接力：第一段到 Core、第二段到 Client')
+  assert.deepEqual(replySegments[0].points[0], planetPt)
+  assert.ok(
+    Math.hypot(replySegments[0].points.at(-1).x - corePt.x, replySegments[0].points.at(-1).y - corePt.y) < 1e-6,
+    'reply 第一段终点必须命中 Core 坐标',
+  )
+  const replyHop2 = replySegments[1].bullet
+  assert.equal(replyHop2.kind, 'reply')
+  assert.equal(replyHop2.toCore, false)
+  assert.equal(replyHop2.toClient, true)
+  assert.equal(replyHop2.toPlanetId, null)
+  assert.equal(replyHop2.relay, undefined)
+  assert.equal(replyHop2.bend, 0.16)
+  assert.equal(replyHop2.speed, 1.55)
+  assert.deepEqual(replySegments[1].points[0], corePt, 'reply 第二段起点必须是 Core 坐标')
+  assert.ok(
+    Math.hypot(replySegments[1].points.at(-1).x - clientPt.x, replySegments[1].points.at(-1).y - clientPt.y) < 1e-6,
+    'reply 第二段终点必须命中 Client 坐标',
+  )
+})
+
+test('Universe 回复光弹防误触：发送瞬间状态抖动（存在上一轮 assistant 消息）不发 reply 且不污染去重键', async () => {
+  const tracker = createReplyTurnTracker()
+  const s1 = 'node-1::codex::s-jitter'
+  const prevMessages = [
+    { role: 'user', createdAt: 9_000 },
+    { role: 'assistant', runId: 'run-prev', streaming: false, createdAt: 10_000 },
+  ]
+
+  // 初始种子：已有上一轮已完成的 assistant 消息
+  assert.deepEqual(
+    collectCompletedReplySessions(tracker, {}, { [s1]: prevMessages }, { seedOnly: true, now: 15_000 }),
+    [],
+  )
+
+  // 1. 发送瞬间 running 设上又立刻清掉，仅存在上一轮的 assistant 消息（createdAt=10_000 < startedAt=20_000）
+  assert.deepEqual(
+    collectCompletedReplySessions(tracker, { [s1]: 'run-jitter' }, { [s1]: prevMessages }, { now: 20_000 }),
+    [],
+  )
+  assert.equal(tracker.turnStartedAtByRun.get('run-jitter'), 20_000)
+
+  assert.deepEqual(
+    collectCompletedReplySessions(tracker, {}, { [s1]: prevMessages }, { now: 20_020 }),
+    [],
+    '上一轮 assistant 消息早于本轮开始时间，抖动清空 running 不得误发 reply',
+  )
+  assert.equal(
+    tracker.firedTurnsBySession.get(s1)?.has('run:run-jitter') ?? false,
+    false,
+    '未通过时间边界校验时不得提前写入 run:run-jitter 去重键',
+  )
+  assert.equal(
+    tracker.firedTurnsBySession.get(s1)?.has('run:run-prev') ?? false,
+    false,
+    '未通过时间边界校验时不得提前写入上一轮消息的去重键',
+  )
+
+  // 2. 发送后 1500ms 窗口内（PROMPT_REPLY_GUARD_MS）同样跳过判定且不写去重键
+  assert.equal(PROMPT_REPLY_GUARD_MS, 1500)
+  const lastPromptSentAt = new Map([[s1, 30_000]])
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-within-guard' },
+      { [s1]: prevMessages },
+      { now: 30_050, lastPromptSentAt },
+    ),
+    [],
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      {
+        [s1]: [
+          ...prevMessages,
+          { role: 'assistant', runId: 'run-within-guard', streaming: false, createdAt: 30_100 },
+        ],
+      },
+      { now: 31_499, lastPromptSentAt },
+    ),
+    [],
+    '发送后 1500ms 内应跳过回复判定',
+  )
+  assert.equal(
+    tracker.firedTurnsBySession.get(s1)?.has('run:run-within-guard') ?? false,
+    false,
+    '发送窗口内跳过判定时不得写入去重键',
+  )
+
+  // 3. 确认 UniversePage.vue 正确接入 lastPromptSentAt
+  const fs = await import('node:fs')
+  const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
+  assert.ok(pageSrc.includes('const lastPromptSentAt = new Map<string, number>()'), 'UniversePage 应维护 lastPromptSentAt')
+  assert.ok(pageSrc.includes('lastPromptSentAt.set(sKey, Date.now())'), '发送/重试成功后应写入 lastPromptSentAt')
+  assert.ok(pageSrc.includes('{ now, lastPromptSentAt }'), '回复判定应传入 lastPromptSentAt')
+  assert.ok(pageSrc.includes('now - sentAt < PROMPT_REPLY_GUARD_MS'), '回复判定应跳过 1500ms 发送窗口内的会话')
+})
+
+test('Universe 回复光弹防误触：真正的回合结束（assistant createdAt 晚于回合开始）精确发 1 条 reply', () => {
+  const tracker = createReplyTurnTracker()
+  const s1 = 'node-1::codex::s-real'
+  const lastPromptSentAt = new Map([[s1, 20_000]])
+  const prevMessages = [
+    { role: 'user', createdAt: 9_000 },
+    { role: 'assistant', runId: 'run-prev', streaming: false, createdAt: 10_000 },
+  ]
+
+  collectCompletedReplySessions(tracker, {}, { [s1]: prevMessages }, { seedOnly: true, now: 19_000 })
+
+  // 回合开始：running 从空变为 run-real（t = 20_050）
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-real' },
+      { [s1]: prevMessages },
+      { now: 20_050, lastPromptSentAt },
+    ),
+    [],
+  )
+  assert.equal(tracker.turnStartedAtByRun.get('run-real'), 20_050)
+
+  // 真正的回合结束（t = 22_000 >= 20_000 + 1500），本轮 assistant 消息 createdAt=21_600 >= 20_050
+  const triggers = collectCompletedReplySessions(
+    tracker,
+    {},
+    {
+      [s1]: [
+        ...prevMessages,
+        { role: 'user', createdAt: 20_000 },
+        { role: 'assistant', runId: 'run-real', streaming: false, createdAt: 21_600 },
+      ],
+    },
+    { now: 22_000, lastPromptSentAt },
+  )
+  assert.deepEqual(
+    triggers,
+    [{ sessionKey: s1, turnKey: 'run:run-real', reason: 'running-ended' }],
+    '真正的回合结束应精确触发 1 条 reply',
+  )
+
+  // 兜底：若页面打开时该 runId 已在跑且尚无消息，以第一次观察到它的时间作为开始边界
+  const s2 = 'node-1::hermes::s-pre-running'
+  collectCompletedReplySessions(tracker, { [s2]: 'run-pre' }, { [s2]: [] }, { seedOnly: true, now: 40_000 })
+  assert.equal(tracker.turnStartedAtByRun.get('run-pre'), 40_000)
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s2]: [{ role: 'assistant', runId: 'run-pre', streaming: false, createdAt: 41_200 }] },
+      { now: 41_500 },
+    ),
+    [{ sessionKey: s2, turnKey: 'run:run-pre', reason: 'running-ended' }],
+  )
+})
+
+test('Universe 回复光弹防误触：同一回合重复触发只发 1 条（去重键仅在真正完成后写入）', () => {
+  const tracker = createReplyTurnTracker()
+  const s1 = 'node-1::codex::s-dedupe'
+  const lastPromptSentAt = new Map([[s1, 50_000]])
+  const prevMessages = [
+    { role: 'assistant', runId: 'run-old', streaming: false, createdAt: 10_000 },
+  ]
+
+  // 先经历一次发送瞬间抖动（同 runId）：不得写入去重键，避免吞掉真正的回复
+  collectCompletedReplySessions(tracker, { [s1]: 'run-dup' }, { [s1]: prevMessages }, { now: 50_050, lastPromptSentAt })
+  assert.deepEqual(
+    collectCompletedReplySessions(tracker, {}, { [s1]: prevMessages }, { now: 50_100, lastPromptSentAt }),
+    [],
+  )
+  assert.equal(tracker.firedTurnsBySession.get(s1)?.has('run:run-dup') ?? false, false)
+
+  // 真正跑起来并流式产出
+  const streamingMsg = { role: 'assistant', runId: 'run-dup', streaming: true, createdAt: 50_200 }
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-dup' },
+      { [s1]: [...prevMessages, streamingMsg] },
+      { now: 50_250, lastPromptSentAt },
+    ),
+    [],
+  )
+
+  // 真正结束（第 1 次触发）→ 发 1 条，并写入去重键
+  const finishedMsg = { role: 'assistant', runId: 'run-dup', streaming: false, createdAt: 50_200 }
+  const firstTriggers = collectCompletedReplySessions(
+    tracker,
+    {},
+    { [s1]: [...prevMessages, finishedMsg] },
+    { now: 52_000, lastPromptSentAt },
+  )
+  assert.deepEqual(firstTriggers, [{ sessionKey: s1, turnKey: 'run:run-dup', reason: 'running-ended' }])
+  assert.equal(tracker.firedTurnsBySession.get(s1)?.has('run:run-dup'), true)
+
+  // 同一回合再次触发（running 再次短暂出现后清空 + streaming 状态再次收敛）→ 去重生效，均返回空
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      { [s1]: 'run-dup' },
+      { [s1]: [...prevMessages, streamingMsg] },
+      { now: 52_100, lastPromptSentAt },
+    ),
+    [],
+  )
+  assert.deepEqual(
+    collectCompletedReplySessions(
+      tracker,
+      {},
+      { [s1]: [...prevMessages, finishedMsg] },
+      { now: 52_200, lastPromptSentAt },
+    ),
+    [],
+    '同一回合重复触发必须被去重拦截，整轮只发 1 条 reply',
+  )
 })
 
 

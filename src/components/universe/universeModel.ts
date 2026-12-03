@@ -239,43 +239,309 @@ export const RUN_RING_COLOR = '#34ee9f'
 export const SESSION_WINDOW = 24 * 60 * 60 * 1000
 export const RUN_WINDOW = 30 * 60 * 1000
 export const REPLY_BULLET_THROTTLE_MS = 800
+export const PROMPT_REPLY_GUARD_MS = 1500
+export const PLANET_TITLE_MAX_WIDTH = 20
+
+export type ReplyTriggerMessage = Pick<
+  ChatMessage,
+  'role' | 'runId' | 'requestId' | 'streaming' | 'error' | 'interrupted' | 'createdAt'
+>
+
+export interface CompletedReplyTrigger {
+  sessionKey: string
+  turnKey: string
+  reason: 'running-ended' | 'stream-settled'
+}
+
+export interface ReplyTurnTracker {
+  /** 上一次采样中各会话正在运行的 runId */
+  prevRunningBySession: Map<string, string>
+  /** 上一次采样中各会话处于 streaming=true 的 assistant 轮次键 */
+  prevStreamingTurnBySession: Map<string, string>
+  /** 各会话已触发过回复光弹的轮次键集合（按 turnId / 轮次时间戳去重，非消息 id） */
+  firedTurnsBySession: Map<string, Set<string>>
+  /** 各 runId 开始（或首次被观察到）的时间戳，用于回合时间边界校验 */
+  turnStartedAtByRun: Map<string, number>
+}
+
+export interface CollectCompletedReplyOptions {
+  seedOnly?: boolean
+  now?: number
+  lastPromptSentAt?: ReadonlyMap<string, number>
+  promptSendGuardMs?: number
+}
+
+const MAX_FIRED_TURNS_PER_SESSION = 64
+const MAX_TRACKED_RUN_STARTS = 256
+
+export function createReplyTurnTracker(): ReplyTurnTracker {
+  return {
+    prevRunningBySession: new Map(),
+    prevStreamingTurnBySession: new Map(),
+    firedTurnsBySession: new Map(),
+    turnStartedAtByRun: new Map(),
+  }
+}
+
+export function resetReplyTurnTracker(tracker: ReplyTurnTracker): void {
+  tracker.prevRunningBySession.clear()
+  tracker.prevStreamingTurnBySession.clear()
+  tracker.firedTurnsBySession.clear()
+  tracker.turnStartedAtByRun.clear()
+}
 
 /**
- * 同步各会话已见 assistant 消息 ID 集合，并返回本次新增了 assistant 消息的会话 key 列表。
- * 严格基于消息 id 集合做差，不依赖数组长度（兼容裁剪与流式原地更新）。
+ * 提取 assistant 消息所属轮次的去重键（严格基于 runId / requestId / 轮次创建时间戳，不依赖消息 id）。
  */
-export function diffNewAssistantMessageSessions(
-  seenBySession: Map<string, Set<string>>,
-  messagesBySession: Readonly<Record<string, readonly Pick<ChatMessage, 'id' | 'role'>[] | undefined>>,
-  options: { seedOnly?: boolean } = {},
-): string[] {
-  const newSessions: string[] = []
-  const activeKeys = new Set<string>()
+export function extractAssistantTurnKey(
+  msg: Pick<ChatMessage, 'runId' | 'requestId' | 'createdAt'>,
+): string {
+  if (msg.runId) return `run:${msg.runId}`
+  if (msg.requestId) return `req:${msg.requestId}`
+  if (typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt) && msg.createdAt > 0) {
+    return `ts:${msg.createdAt}`
+  }
+  return ''
+}
 
-  for (const [sKey, messages] of Object.entries(messagesBySession)) {
+function recordFiredTurnKeys(
+  firedBySession: Map<string, Set<string>>,
+  sessionKey: string,
+  keys: readonly string[],
+): void {
+  let set = firedBySession.get(sessionKey)
+  if (!set) {
+    set = new Set<string>()
+    firedBySession.set(sessionKey, set)
+  }
+  for (const key of keys) {
+    if (key) set.add(key)
+  }
+  while (set.size > MAX_FIRED_TURNS_PER_SESSION) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
+
+function hasAnyFiredTurnKey(
+  firedBySession: Map<string, Set<string>>,
+  sessionKey: string,
+  keys: readonly string[],
+): boolean {
+  const set = firedBySession.get(sessionKey)
+  if (!set) return false
+  return keys.some(key => Boolean(key) && set.has(key))
+}
+
+function recordTurnStartedAt(
+  turnStartedAtByRun: Map<string, number>,
+  runId: string,
+  startedAt: number,
+): void {
+  if (!runId || turnStartedAtByRun.has(runId)) return
+  turnStartedAtByRun.set(runId, startedAt)
+  while (turnStartedAtByRun.size > MAX_TRACKED_RUN_STARTS) {
+    const oldest = turnStartedAtByRun.keys().next().value
+    if (oldest === undefined) break
+    turnStartedAtByRun.delete(oldest)
+  }
+}
+
+function hasCreatedAtAtLeast(
+  msg: Pick<ReplyTriggerMessage, 'createdAt'> | undefined,
+  minCreatedAt: number,
+): boolean {
+  return Boolean(
+    msg
+    && typeof msg.createdAt === 'number'
+    && Number.isFinite(msg.createdAt)
+    && msg.createdAt >= minCreatedAt,
+  )
+}
+
+function findStreamingAssistantForRun(
+  messages: readonly ReplyTriggerMessage[] | undefined,
+  runId: string,
+): ReplyTriggerMessage | undefined {
+  if (!messages?.length || !runId) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'assistant' && m.streaming && (m.runId === runId || m.requestId === runId)) {
+      return m
+    }
+  }
+  return undefined
+}
+
+function findAssistantForRun(
+  messages: readonly ReplyTriggerMessage[] | undefined,
+  runId: string,
+  allowFallbackLast: boolean,
+  minCreatedAt: number,
+): ReplyTriggerMessage | undefined {
+  if (!messages?.length) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (
+      m.role === 'assistant'
+      && (m.runId === runId || m.requestId === runId)
+      && hasCreatedAtAtLeast(m, minCreatedAt)
+    ) {
+      return m
+    }
+  }
+  if (!allowFallbackLast) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (
+      m.role === 'assistant'
+      && (!m.runId || m.runId === runId)
+      && hasCreatedAtAtLeast(m, minCreatedAt)
+    ) {
+      return m
+    }
+  }
+  return undefined
+}
+
+function findAssistantForTurnKey(
+  messages: readonly ReplyTriggerMessage[] | undefined,
+  turnKey: string,
+): ReplyTriggerMessage | undefined {
+  if (!messages?.length || !turnKey) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'assistant' && extractAssistantTurnKey(m) === turnKey) return m
+  }
+  return undefined
+}
+
+function findStreamingAssistantTurnKey(
+  messages: readonly ReplyTriggerMessage[] | undefined,
+): string | undefined {
+  if (!messages?.length) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'assistant' && m.streaming) {
+      const key = extractAssistantTurnKey(m)
+      if (key) return key
+    }
+  }
+  return undefined
+}
+
+/**
+ * 基于回合结束信号推进回复光弹状态机，返回本帧应触发回复光弹的会话与轮次键列表。
+ *
+ * 触发优先级：
+ * 1. `runningBySession[key]` 从有值变成空（或切换到新 runId 且旧轮次已正常收敛），
+ *    且必须匹配到 `createdAt >= turnStartedAtByRun.get(runId)` 的已收敛 assistant 消息；
+ * 2. 兜底：assistant 消息 `streaming` 从 true 变为 false（无 error / interrupted）。
+ *
+ * 发送后短时间窗口（默认 1500ms）内跳过该会话的回复完成判定；
+ * 同一轮次通过 turnId（`run:<runId>` / `req:<requestId>` / `ts:<createdAt>`）去重，
+ * 且仅在通过所有检查真正判定为完成时才写入去重键，保证一轮严格只发一次。
+ */
+export function collectCompletedReplySessions(
+  tracker: ReplyTurnTracker,
+  runningBySession: Readonly<Record<string, string | undefined>>,
+  messagesBySession: Readonly<Record<string, readonly ReplyTriggerMessage[] | undefined>>,
+  options: CollectCompletedReplyOptions = {},
+): CompletedReplyTrigger[] {
+  const now = options.now ?? Date.now()
+  const promptSendGuardMs = options.promptSendGuardMs ?? PROMPT_REPLY_GUARD_MS
+  const triggers: CompletedReplyTrigger[] = []
+  const allKeys = new Set<string>([
+    ...tracker.prevRunningBySession.keys(),
+    ...tracker.prevStreamingTurnBySession.keys(),
+    ...Object.keys(runningBySession),
+    ...Object.keys(messagesBySession),
+  ])
+
+  for (const sKey of allKeys) {
     if (!sKey) continue
-    activeKeys.add(sKey)
-    const prevIds = seenBySession.get(sKey)
-    const nextIds = new Set<string>()
-    let hasNewAssistant = false
+    const prevRunId = tracker.prevRunningBySession.get(sKey)
+    const nextRunId = runningBySession[sKey] || undefined
+    const messages = messagesBySession[sKey]
+    const prevStreamingTurnKey = tracker.prevStreamingTurnBySession.get(sKey)
+    const nextStreamingTurnKey = findStreamingAssistantTurnKey(messages)
 
-    for (const msg of messages ?? []) {
-      if (msg.role !== 'assistant' || !msg.id) continue
-      nextIds.add(msg.id)
-      if (!options.seedOnly && (!prevIds || !prevIds.has(msg.id))) {
-        hasNewAssistant = true
+    if (nextRunId) {
+      tracker.prevRunningBySession.set(sKey, nextRunId)
+      if (!tracker.turnStartedAtByRun.has(nextRunId)) {
+        const activeStreamMsg = findStreamingAssistantForRun(messages, nextRunId)
+        const activeCreatedAt =
+          activeStreamMsg
+          && typeof activeStreamMsg.createdAt === 'number'
+          && Number.isFinite(activeStreamMsg.createdAt)
+          && activeStreamMsg.createdAt > 0
+            ? activeStreamMsg.createdAt
+            : undefined
+        const startedAt = activeCreatedAt !== undefined ? Math.min(now, activeCreatedAt) : now
+        recordTurnStartedAt(tracker.turnStartedAtByRun, nextRunId, startedAt)
+      }
+    } else {
+      tracker.prevRunningBySession.delete(sKey)
+    }
+
+    if (nextStreamingTurnKey) tracker.prevStreamingTurnBySession.set(sKey, nextStreamingTurnKey)
+    else tracker.prevStreamingTurnBySession.delete(sKey)
+
+    if (options.seedOnly) continue
+
+    const sentAt = options.lastPromptSentAt?.get(sKey)
+    if (sentAt !== undefined && now - sentAt < promptSendGuardMs) {
+      continue
+    }
+
+    let firedThisSession = false
+
+    // 信号 1（主信号）：runningBySession[sKey] 从有值变成空（或切到下一轮且上一轮已结束）
+    if (prevRunId && prevRunId !== nextRunId) {
+      let startedAt = tracker.turnStartedAtByRun.get(prevRunId)
+      if (startedAt === undefined) {
+        startedAt = now
+        recordTurnStartedAt(tracker.turnStartedAtByRun, prevRunId, startedAt)
+      }
+      const matched = findAssistantForRun(messages, prevRunId, nextRunId === undefined, startedAt)
+      const failedOrCanceled = Boolean(matched?.error || matched?.interrupted)
+      const stillStreaming = Boolean(matched?.streaming)
+      if (matched && !failedOrCanceled && !stillStreaming) {
+        const primaryKey = `run:${prevRunId}`
+        const msgKey = extractAssistantTurnKey(matched)
+        const dedupeKeys = msgKey && msgKey !== primaryKey ? [primaryKey, msgKey] : [primaryKey]
+        if (!hasAnyFiredTurnKey(tracker.firedTurnsBySession, sKey, dedupeKeys)) {
+          recordFiredTurnKeys(tracker.firedTurnsBySession, sKey, dedupeKeys)
+          triggers.push({ sessionKey: sKey, turnKey: primaryKey, reason: 'running-ended' })
+          firedThisSession = true
+        }
       }
     }
 
-    seenBySession.set(sKey, nextIds)
-    if (hasNewAssistant) newSessions.push(sKey)
+    // 信号 2（兜底信号）：assistant 消息 streaming 从 true 变为 false
+    if (!firedThisSession && prevStreamingTurnKey && prevStreamingTurnKey !== nextStreamingTurnKey) {
+      const matched = findAssistantForTurnKey(messages, prevStreamingTurnKey)
+      const runStartedAt = matched?.runId ? tracker.turnStartedAtByRun.get(matched.runId) : undefined
+      const meetsTimeBoundary = runStartedAt === undefined || hasCreatedAtAtLeast(matched, runStartedAt)
+      if (matched && !matched.streaming && !matched.error && !matched.interrupted && meetsTimeBoundary) {
+        const runKey = matched.runId ? `run:${matched.runId}` : ''
+        const dedupeKeys = runKey && runKey !== prevStreamingTurnKey
+          ? [prevStreamingTurnKey, runKey]
+          : [prevStreamingTurnKey]
+        if (!hasAnyFiredTurnKey(tracker.firedTurnsBySession, sKey, dedupeKeys)) {
+          recordFiredTurnKeys(tracker.firedTurnsBySession, sKey, dedupeKeys)
+          triggers.push({ sessionKey: sKey, turnKey: prevStreamingTurnKey, reason: 'stream-settled' })
+        }
+      }
+    }
+
+    if (!(sKey in runningBySession) && !(sKey in messagesBySession)) {
+      tracker.firedTurnsBySession.delete(sKey)
+    }
   }
 
-  for (const key of seenBySession.keys()) {
-    if (!activeKeys.has(key)) seenBySession.delete(key)
-  }
-
-  return newSessions
+  return triggers
 }
 
 /**
@@ -571,6 +837,151 @@ export function parabolaPoint(
   }
 }
 
+export interface FireBulletOptions {
+  kind: TracerBullet['kind']
+  fromPt: { x: number; y: number }
+  toPlanetId?: string | null
+  toClient?: boolean
+  toCore?: boolean
+  relay?: TracerBulletRelay
+  color: string
+  text?: string
+  fromName?: string
+  outbox?: boolean
+  bend?: number
+  speed?: number
+}
+
+export function createTracerBullet(opts: FireBulletOptions): TracerBullet {
+  const defaultBend = opts.toCore
+    ? 0.16
+    : opts.kind === 'reply' ? -0.22 : opts.kind === 'cross' ? -0.28 : 0.24
+  const defaultSpeed = opts.toCore
+    ? 2.35
+    : opts.kind === 'reply' ? 1.55 : opts.kind === 'gatePing' ? 1.2 : 1.4
+  return {
+    kind: opts.kind,
+    fromPt: { x: opts.fromPt.x, y: opts.fromPt.y },
+    toPlanetId: opts.toPlanetId ?? null,
+    toClient: Boolean(opts.toClient),
+    toCore: Boolean(opts.toCore),
+    relay: opts.relay,
+    color: opts.color,
+    text: opts.text ?? '',
+    fromName: opts.fromName ?? '',
+    bend: opts.bend ?? defaultBend,
+    u: 0,
+    speed: opts.speed ?? defaultSpeed,
+    outbox: Boolean(opts.outbox),
+    stalled: false,
+    reigniteT: 0,
+    trail: [],
+  }
+}
+
+export function createPromptBullet(
+  clientPt: { x: number; y: number },
+  planetId: string,
+  color: string,
+  text: string,
+  online: boolean,
+): TracerBullet {
+  if (!online) {
+    return createTracerBullet({
+      kind: 'outbox',
+      fromPt: clientPt,
+      toCore: true,
+      color,
+      text,
+      relay: {
+        kind: 'outbox',
+        toPlanetId: planetId,
+        color,
+        text,
+        outbox: true,
+        bend: 0.24,
+      },
+    })
+  }
+  return createTracerBullet({
+    kind: 'prompt',
+    fromPt: clientPt,
+    toCore: true,
+    color,
+    text,
+    relay: {
+      kind: 'prompt',
+      toPlanetId: planetId,
+      color,
+      text,
+      bend: 0.22,
+    },
+  })
+}
+
+export function createReplyBullet(
+  planetPt: { x: number; y: number },
+  color: string,
+): TracerBullet {
+  return createTracerBullet({
+    kind: 'reply',
+    fromPt: planetPt,
+    toCore: true,
+    color,
+    relay: {
+      kind: 'reply',
+      toClient: true,
+      color,
+      bend: 0.16,
+    },
+  })
+}
+
+export function createRelayBullet(
+  corePt: { x: number; y: number },
+  relay: TracerBulletRelay,
+): TracerBullet {
+  return createTracerBullet({
+    kind: relay.kind,
+    fromPt: { x: corePt.x, y: corePt.y },
+    toPlanetId: relay.toPlanetId,
+    toClient: relay.toClient,
+    color: relay.color,
+    text: relay.text,
+    fromName: relay.fromName,
+    outbox: relay.outbox,
+    bend: relay.bend,
+  })
+}
+
+export function resolveBulletTarget(
+  bullet: Pick<TracerBullet, 'toCore' | 'toClient' | 'toPlanetId'>,
+  stars: readonly UniverseStar[],
+  planets: readonly UniversePlanet[],
+  corePt: { x: number; y: number },
+  clientPt: { x: number; y: number },
+): { x: number; y: number } | null {
+  if (bullet.toCore) return corePt
+  if (bullet.toClient) return clientPt
+  const tp = planets.find(p => p.id === bullet.toPlanetId)
+  if (!tp) return null
+  return getPlanetPosition(stars as UniverseStar[], tp)
+}
+
+export function advanceTracerBullet(
+  bullet: TracerBullet,
+  toPt: { x: number; y: number },
+  dt: number,
+): { pt: { x: number; y: number }; hit: boolean } {
+  bullet.u += bullet.speed * dt
+  const pt = parabolaPoint(bullet.fromPt, toPt, bullet.bend, bulletEase(bullet.u))
+  bullet.trail.push(pt)
+  const maxTrail = bullet.kind === 'reply' ? 11 : bullet.outbox ? 22 : 18
+  if (bullet.trail.length > maxTrail) bullet.trail.shift()
+  const hit = bullet.u >= 1
+  return { pt, hit }
+}
+
 export function getPlanetPosition(stars: UniverseStar[], planet: UniversePlanet): { x: number; y: number } {
   const star = stars.find(s => s.id === planet.starId)
   if (!star) return { x: 0, y: 0 }
@@ -667,6 +1078,100 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
 export function truncateTitle(title: string, limit: number): string {
   const chars = Array.from(title)
   return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : title
+}
+
+/**
+ * 单字符显示宽度：中文/全角/东亚宽字符/Emoji 算 2，英文/数字/半角符号与省略号算 1。
+ */
+export function charDisplayWidth(ch: string): number {
+  const cp = ch.codePointAt(0)
+  if (cp === undefined) return 0
+  if (
+    (cp >= 0x1100 && cp <= 0x115f)
+    || cp === 0x2329 || cp === 0x232a
+    || (cp >= 0x2e80 && cp <= 0x303e)
+    || (cp >= 0x3040 && cp <= 0x33ff)
+    || (cp >= 0x3400 && cp <= 0x4dbf)
+    || (cp >= 0x4e00 && cp <= 0xa4cf)
+    || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0xf900 && cp <= 0xfaff)
+    || (cp >= 0xfe10 && cp <= 0xfe19)
+    || (cp >= 0xfe30 && cp <= 0xfe6f)
+    || (cp >= 0xff01 && cp <= 0xff60)
+    || (cp >= 0xffe0 && cp <= 0xffe6)
+    || (cp >= 0x1f300 && cp <= 0x1faff)
+    || (cp >= 0x20000 && cp <= 0x2fffd)
+    || (cp >= 0x30000 && cp <= 0x3fffd)
+  ) {
+    return 2
+  }
+  return 1
+}
+
+export function getDisplayWidth(text: string): number {
+  let width = 0
+  for (const ch of Array.from(text)) {
+    width += charDisplayWidth(ch)
+  }
+  return width
+}
+
+const DECORATIVE_TITLE_PREFIX_PATTERNS = [
+  /^\[orch:[^\]]*\]\s*/i,
+  /^#{1,6}\s*任务\s*[：:]\s*/,
+  /^#{1,6}\s+/,
+  /^任务\s*[：:]\s*/,
+] as const
+
+/**
+ * 剥离标题开头常见的无意义装饰性前缀（如 `# 任务：`、`# `、`[orch:...]`），支持叠加剥离。
+ * 若剥离后为空则回退到去空白后的原文。
+ */
+export function stripPlanetTitlePrefix(title: string): string {
+  const trimmed = title.trim()
+  let current = trimmed
+  let changed = true
+  while (changed && current.length > 0) {
+    changed = false
+    for (const pattern of DECORATIVE_TITLE_PREFIX_PATTERNS) {
+      const next = current.replace(pattern, '').trimStart()
+      if (next !== current) {
+        current = next
+        changed = true
+      }
+    }
+  }
+  return current || trimmed
+}
+
+/**
+ * 按显示宽度截断文本（中文 2、英文/数字 1），超出上限时以 `…`（宽 1）收尾且总宽不超过 maxWidth。
+ */
+export function truncateByDisplayWidth(text: string, maxWidth = PLANET_TITLE_MAX_WIDTH): string {
+  if (maxWidth <= 0) return ''
+  const chars = Array.from(text)
+  let totalWidth = 0
+  for (const ch of chars) totalWidth += charDisplayWidth(ch)
+  if (totalWidth <= maxWidth) return text
+
+  const ellipsisWidth = 1
+  const budget = Math.max(0, maxWidth - ellipsisWidth)
+  let used = 0
+  let out = ''
+  for (const ch of chars) {
+    const w = charDisplayWidth(ch)
+    if (used + w > budget) break
+    out += ch
+    used += w
+  }
+  return `${out.trimEnd()}…`
+}
+
+/**
+ * 格式化行星画布标题：先剥离无意义前缀，再按显示宽度上限（默认 20 单位 ≈ 10 汉字）截断。
+ */
+export function formatPlanetTitle(title: string, maxWidth = PLANET_TITLE_MAX_WIDTH): string {
+  return truncateByDisplayWidth(stripPlanetTitlePrefix(title), maxWidth)
 }
 
 function projectTaskMoon(planetId: string, task: OrchRunProjection['tasks'][number]): UniverseMoon {

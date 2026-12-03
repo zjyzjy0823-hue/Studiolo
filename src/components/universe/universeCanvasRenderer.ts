@@ -13,12 +13,13 @@
 
 import {
   MOON_RADIUS,
+  PLANET_TITLE_MAX_WIDTH,
   RUN_RING_COLOR,
+  formatPlanetTitle,
   getMoonPosition,
   getPlanetPosition,
   getProviderColor,
   getRunOrbitRadius,
-  truncateTitle,
   type ClientBeacon,
   type CoreHub,
   type StarPlatformIcon,
@@ -71,7 +72,7 @@ export interface PlanetSendIndicator {
 
 export const PLANET_TITLE_ZOOM_CLOSE = 1.15
 export const PLANET_TITLE_ZOOM_FAR = 0.85
-export const PLANET_TITLE_MAX_CHARS = 14
+export { PLANET_TITLE_MAX_WIDTH }
 export const PLANET_TITLE_FADE_MS = 200
 
 export function shouldShowPlanetTitle(
@@ -1602,7 +1603,7 @@ export function renderUniverseFrame(
           : isIdle
             ? (isAnchor ? statusTheme.anchorIdleLabelAlpha : statusTheme.idleLabelAlpha)
             : statusTheme.activeLabelAlpha) * dimFactor * titleFade
-        ctx.fillText(truncateTitle(planet.title, PLANET_TITLE_MAX_CHARS), pp.x, labelY)
+        ctx.fillText(formatPlanetTitle(planet.title, PLANET_TITLE_MAX_WIDTH), pp.x, labelY)
       }
     }
 
