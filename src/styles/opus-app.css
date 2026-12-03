@@ -232,6 +232,7 @@ dialog.dlg .dlg-check input { width: 16px; height: 16px; margin: 0; }
   --sidebar-w: 232px;
   --dock-w: 380px;
 }
+.opus-shell .main--home { overflow: clip; }
 .opus-shell .win-body {
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0;
 }

@@ -757,7 +757,7 @@ onUnmounted(() => {
           <span class="deliv-icon"><Gauge :size="15" :stroke-width="1.9" /></span>
           <div class="deliv-head-copy"><strong id="h-subscription-quota">订阅额度</strong></div>
         </div>
-        <SubscriptionQuotaPanel @sign-in="emit('navigate', 'Chat')" @action="emit('action', $event)" />
+        <SubscriptionQuotaPanel scrollable @sign-in="emit('navigate', 'Chat')" @action="emit('action', $event)" />
       </section>
     </section>
   </div>
@@ -765,20 +765,22 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* 桌面端等比放大舞台：保持 4 小卡与 2 大卡布局比例，随窗口尺寸自适应铺满 */
+/* 固定首页画布：数据量不参与两排卡片的高度计算。 */
 .home-desk-stage {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
-  min-height: 100%;
+  height: 100%;
+  min-height: 0;
   width: 100%;
+  container: home-viewport / size;
   padding: clamp(16px, 2.2vh, 34px) clamp(22px, 2.5vw, 48px);
   box-sizing: border-box;
 }
 .home-desk {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(156px, 1fr) minmax(308px, 2.15fr);
+  grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 2.15fr);
   width: 100%;
   gap: clamp(12px, 1.5vh, 22px);
 }
@@ -1000,6 +1002,7 @@ onUnmounted(() => {
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   gap: clamp(12px, 1.3cqi, 18px);
   min-width: 0;
   min-height: 0;
@@ -1007,6 +1010,7 @@ onUnmounted(() => {
 .wide-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   gap: clamp(12px, 1.3cqi, 18px);
   min-width: 0;
   min-height: 0;
@@ -1090,7 +1094,7 @@ onUnmounted(() => {
 .deliv-delta.is-bad { color: var(--danger); }
 
 /* 第二行宽卡与图表 */
-.deliv-wide { min-height: 308px; }
+.deliv-wide :deep(.usage-chart) { min-height: 0; }
 .deliv-wide-top {
   display: flex;
   align-items: flex-start;
@@ -1099,6 +1103,7 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .quota-card { gap: 5px; }
+.quota-card > .deliv-head { flex: none; }
 
 /* 骨架屏 Shimmer 动效 */
 .sk {
@@ -1124,7 +1129,7 @@ onUnmounted(() => {
   align-items: flex-end;
   gap: 14px;
   flex: 1;
-  min-height: 200px;
+  min-height: 0;
   padding: 16px 8px 8px;
 }
 .sk-bar { flex: 1; border-radius: 4px 4px 0 0; }
@@ -1132,11 +1137,26 @@ onUnmounted(() => {
 .sk-row { height: 36px; width: 100%; }
 
 @container (max-width: 820px) {
-  .home-desk { grid-template-rows: auto; min-height: 0; }
-  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .kpi-grid .deliv-card { min-height: 164px; }
-  .wide-grid { grid-template-columns: minmax(0, 1fr); }
-  .deliv-wide { height: auto; min-height: 312px; }
+  .home-desk-stage { padding-inline: 14px; }
+  .deliv-card { padding-inline: 10px; }
+  .deliv-head { gap: 6px; }
+  .deliv-split { gap: 8px; }
+}
+@container home-viewport (max-height: 600px) {
+  .deliv-card { padding-block: 10px; gap: 6px; }
+  .deliv-kpi-body { padding: 0; gap: 2px; }
+  .kpi-grid :deep(.gauge-arc svg) { width: clamp(72px, 17cqh, 108px); }
+  .kpi-grid :deep(.gauge-caption) {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sk-gauge { width: 90px; height: 48px; margin-top: 2px; }
+  .deliv-wide :deep(.usage-chart) { gap: 8px; padding-block: 8px; }
+  .deliv-wide :deep(.usage-plot) { grid-template-rows: minmax(0, 1fr) 14px; }
+  .sk-rows { gap: 7px; min-height: 0; }
+  .sk-row { height: 28px; }
 }
 @container (max-width: 560px) {
   .home-top { flex-wrap: wrap; }

@@ -5,6 +5,8 @@ import ExternalLink from './ExternalLink.vue'
 import { useFleetStore } from '../../stores/fleet'
 import type { SubscriptionQuota, SubscriptionQuotaProvider, SubscriptionQuotaWindow } from '../../types/fleet'
 
+defineProps<{ scrollable?: boolean }>()
+
 const emit = defineEmits<{ signIn: []; action: [message: string] }>()
 const demo = import.meta.env.DEV && new URLSearchParams(location.search).get('subscription-quota-demo') === '1'
 const fleet = useFleetStore()
@@ -90,7 +92,9 @@ function windowLabel(window: SubscriptionQuotaWindow) {
 </script>
 
 <template>
-  <div class="quota-panel">
+  <div class="quota-panel" :class="{ 'quota-panel--scrollable': scrollable }"
+    :tabindex="scrollable ? 0 : undefined" :role="scrollable ? 'region' : undefined"
+    :aria-label="scrollable ? '订阅额度列表' : undefined">
     <section v-for="row in rows" :key="row.id" class="quota-provider" :aria-label="`${row.label} 订阅额度`">
       <div class="provider-head">
         <div class="provider-copy">
@@ -130,6 +134,7 @@ function windowLabel(window: SubscriptionQuotaWindow) {
 
 <style scoped>
 .quota-panel { display: grid; align-content: start; gap: 0; min-height: 0; flex: 1; overflow-y: auto; }
+.quota-panel--scrollable { overscroll-behavior-y: contain; }
 .quota-provider { display: grid; gap: 12px; padding: 12px 0 16px; }
 .quota-provider + .quota-provider { border-top: 1px solid var(--line); }
 .provider-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

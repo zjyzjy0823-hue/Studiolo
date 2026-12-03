@@ -552,7 +552,7 @@ onUnmounted(() => {
               @click="toggleSidebar"
             />
           </nav>
-          <main id="main" class="main" tabindex="-1" data-desktop-scroll>
+          <main id="main" class="main" :class="{ 'main--home': page === 'Home' }" tabindex="-1" data-desktop-scroll>
             <slot :sync-status="syncStatus" :sync-label="syncLabel" :sync-kind="syncKind" :open-sync="openSyncSettings" :in-library="false" />
           </main>
           <aside class="dock" aria-label="Agent 侧板" :inert="!dockOpen">

@@ -12,7 +12,7 @@ defineProps<{ progress: number; value: string; caption: string; compact?: boolea
       </svg>
       <div class="gauge-value num" :class="{ compact }" :title="value">{{ value }}</div>
     </div>
-    <div class="gauge-caption">{{ caption }}</div>
+    <div class="gauge-caption" :title="caption">{{ caption }}</div>
   </div>
 </template>
 
