@@ -9,8 +9,9 @@ type SnapshotToolCall = Omit<ToolCallBadge, 'id' | 'status' | 'durationMs'> & {
   durationMs?: number | null
 }
 
-export type EpochSnapshotMessage = Omit<HistoryMessage, 'toolCalls'> & {
+export type EpochSnapshotMessage = Omit<HistoryMessage, 'toolCalls' | 'durationMs'> & {
   turnId?: string | null
+  episodeId?: string
   durationMs?: number | null
   toolCalls?: SnapshotToolCall[] | null
 }
@@ -41,14 +42,18 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
   fallbackId: string
   fallbackCreatedAt: number
   liveRunId?: string
+  liveStartedAt?: number
 }): ChatMessage {
-  const { session, fallbackId, fallbackCreatedAt, liveRunId } = context
+  const { session, fallbackId, fallbackCreatedAt, liveRunId, liveStartedAt } = context
+  const visibleTool = (call: { callId?: string; id?: string; name?: string }) =>
+    session.provider !== 'hermes' || !(call.callId ?? call.id)?.startsWith('proc-') || Boolean(call.name && call.name !== 'terminal')
+  const hiddenToolIds = new Set(message.toolCalls?.filter(tool => !visibleTool(tool)).map(tool => tool.callId ?? tool.id))
   const { durationMs, thought, systemEvents } = message
   const runId = message.turnId ?? message.runId
   const role = message.role === 'user' || message.role === 'system' ? message.role : 'assistant'
   const notice = role === 'user' ? classifySystemNotice(message.text) : null
   const effectiveRole = notice ? 'system' as const : role
-  const toolCalls = message.toolCalls?.map<ToolCallBadge>(({ durationMs, status, ...tool }, index) => ({
+  const toolCalls = message.toolCalls?.filter(visibleTool).map<ToolCallBadge>(({ durationMs, status, ...tool }, index) => ({
     ...tool,
     id: tool.callId || tool.id || `${fallbackId}-tool-${index}`,
     name: tool.name || 'tool',
@@ -62,7 +67,7 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
       return appendMessagePart(acc, { type: part.type, text: part.text })
     }
     const callId = part.callId || part.id
-    return part.type === 'tool' && callId ? appendMessagePart(acc, { type: 'tool', callId }) : acc
+    return part.type === 'tool' && callId && !hiddenToolIds.has(callId) ? appendMessagePart(acc, { type: 'tool', callId }) : acc
   }, [])
   if (parts?.length) {
     const represented = new Set(parts.flatMap(part => part.type === 'tool' ? [part.callId] : []))
@@ -83,6 +88,10 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
     nodeId: session.nodeId,
     provider: session.provider,
     runId,
+    episodeId: message.episodeId,
+    causedByProcessId: message.causedByProcessId,
+    turnTokens: message.turnTokens,
+    turnOutputTokens: message.turnOutputTokens,
     requestId: message.requestId,
     text: message.text ?? '',
     epochSnapshot: true,
@@ -93,6 +102,18 @@ export function mapEpochSnapshotMessage(message: EpochSnapshotMessage, context: 
     ...(mediaByUrl.size ? { media: [...mediaByUrl.values()] } : {}),
     ...(durationMs != null && durationMs > 0 && Number.isFinite(durationMs) ? { durationMs } : {}),
     streaming: Boolean(runId && effectiveRole === 'assistant' && runId === liveRunId),
+    ...(runId && effectiveRole === 'assistant' && runId === liveRunId && liveStartedAt != null
+      ? { activeStartedAt: liveStartedAt } : {}),
     createdAt: message.createdAt ?? fallbackCreatedAt,
   }
+}
+
+export function attachTurnCauses<T extends { turnId?: string | null; causedByProcessId?: string }>(
+  messages: T[], turns?: { turnId: string; causedByProcessId?: string }[],
+): T[] {
+  const causes = new Map(turns?.filter(turn => turn.causedByProcessId).map(turn => [turn.turnId, turn.causedByProcessId]))
+  return messages.map(message => {
+    const cause = message.turnId && causes.get(message.turnId)
+    return cause ? { ...message, causedByProcessId: cause } : message
+  })
 }

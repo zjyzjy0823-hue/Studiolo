@@ -37,6 +37,7 @@ import { estimateTextTokens, formatTokenCount } from '../../services/tokenUsage'
 import { findProjectPermission, supportsChatPermission } from '../../services/projectPermissions'
 import { saveMediaDownload } from '../../services/saveDownload'
 import { shouldAutoLoadPreview, type AttachmentPreview } from '../../services/mediaPreviewPolicy'
+import { describeBackgroundTasks, episodeNotices } from '../../services/backgroundTasks'
 import { summarizeSystemNotice, type SystemNoticeSummary } from '../../services/systemNotices'
 import type {
   ApprovalDecision,
@@ -1085,13 +1086,26 @@ function openRawHistory(messageId: string, sourceKey?: string) {
 
 watch(effectiveKey, () => rawHistoryDialog.value?.close())
 const assistantTurns = computed(() => {
+  const processes = new Map(activityProcesses.value.map(process => [process.id, process]))
   const previews = fleet.imagePreviewByArtifactId
   return new Map(threadRows.value.filter(r => r.msg.role === 'assistant').map(r => {
     const msg = r.msg
-    const items = buildThreadRenderItems(msg, previews)
+    const members = r.members ?? [msg]
+    const notices = msg.provider === 'hermes' ? episodeNotices(members, processes) : undefined
+    const items = notices?.inline.size ? [
+      ...members.flatMap((member, i) => [
+        ...(notices.boundaries.get(i) ?? []),
+        ...buildThreadRenderItems(member, previews).flatMap(item => [
+          ...(notices.beforeItems.get(item.id) ?? []),
+          item.type === 'text' && !member.streaming ? { ...item, isLast: false } : item,
+        ]),
+      ]),
+      ...(notices.boundaries.get(members.length) ?? []),
+    ] : buildThreadRenderItems(msg, previews)
     const workLogs = items.filter(item => item.type === 'work-log')
     return [msg.id, {
       items,
+      background: msg.provider === 'hermes' ? describeBackgroundTasks(msg.toolCalls ?? [], processes, notices?.inline) : undefined,
       lastWorkLogId: workLogs.at(-1)?.id,
       standaloneDuration: (fleet.syncMode === 'epoch' || msg.epochSnapshot) && !workLogs.length
         ? formatWorkLogDuration(msg.durationMs) : '',
@@ -2839,15 +2853,19 @@ async function retryTurn(msg: ChatMessage) {
                         <WorkLog
                           v-if="item.type === 'work-log'"
                           :steps="item.steps"
+                          :process-labels="assistantTurns.get(row.msg.id)?.background?.byProcess"
                           :progress="item.progress"
+                          :active-started-at="item.progress ? row.msg.activeStartedAt : undefined"
+                          :preserve-fold="row.msg.provider === 'hermes' && Boolean(row.msg.episodeId || row.msg.toolCalls?.some(tool => tool.processId))"
                           :duration-ms="assistantTurns.get(row.msg.id)?.lastWorkLogId === item.id ? row.msg.durationMs : undefined"
                           :epoch-snapshot="row.msg.epochSnapshot"
                           :sync-mode="fleet.syncMode"
                           :reveal="revealedWorkLog?.logId === item.id ? revealedWorkLog : undefined"
-                          :step-count="row.stepCount"
+                          :step-count="item.steps.filter(step => step.type === 'tool').length"
                           @open-file="fp => emit('openFile', fp)"
                           @open-subagent="sid => emit('openSubagent', sid)"
                         />
+                        <small v-else-if="item.type === 'process-notice'" class="process-notice faint">{{ item.text }}</small>
                         <MarkdownMessage
                           v-else-if="item.type === 'text' && item.text"
                           :text="item.text"
@@ -2888,6 +2906,14 @@ async function retryTurn(msg: ChatMessage) {
                     </div>
                   </template>
                   <div v-else-if="row.msg.streaming" class="typing" aria-label="思考与输出中"><i></i><i></i><i></i></div>
+
+                  <details v-if="assistantTurns.get(row.msg.id)?.background?.unresolved.length" class="faint">
+                    <summary>{{ assistantTurns.get(row.msg.id)?.background?.summary }}</summary>
+                    <ul><li v-for="(detail, i) in assistantTurns.get(row.msg.id)?.background?.unresolved" :key="i">{{ detail }}</li></ul>
+                  </details>
+                  <div v-else-if="assistantTurns.get(row.msg.id)?.background?.summary" class="faint">
+                    {{ assistantTurns.get(row.msg.id)?.background?.summary }}
+                  </div>
 
                   <FormQuestionCard
                     v-for="frm in row.msg.forms"
@@ -3192,13 +3218,17 @@ async function retryTurn(msg: ChatMessage) {
         :subagent-count="subagentCount"
         @open="activityDrawer?.open()"
       />
-      <button
+      <div
         v-if="!runningProcessCount && !subagentCount && activityProcesses.length"
-        type="button"
-        class="btn btn-ghost btn-sm activity-history"
-        aria-haspopup="dialog"
-        @click="activityDrawer?.open()"
-      >查看最近后台任务</button>
+        class="activity-history"
+      >
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-haspopup="dialog"
+          @click="activityDrawer?.open()"
+        >查看最近后台任务</button>
+      </div>
       <p v-if="activityUnavailable?.processes || activityUnavailable?.subagents" class="activity-unavailable" role="status">
         {{ activityUnavailable.processes && activityUnavailable.subagents ? '后台任务与子代理'
           : activityUnavailable.processes ? '后台任务' : '子代理' }}暂不可用
@@ -4288,6 +4318,10 @@ async function retryTurn(msg: ChatMessage) {
 }
 .activity-pull { overscroll-behavior-y: contain; }
 .activity-history { margin-bottom: 4px; }
+.composer :is(.composer-box, .activity-history) {
+  width: min(760px, 100%);
+  margin-inline: auto;
+}
 .activity-unavailable { margin: 0 0 6px; color: var(--text-2); font-size: calc(12px * var(--fs)); }
 .thread-root :deep(.composer),
 .thread-root :deep(.mcomposer) {
@@ -5749,6 +5783,7 @@ dialog.img-lightbox::backdrop {
   color: var(--text-3);
   text-align: right;
 }
+.process-notice { overflow-wrap: anywhere; }
 .msg-parts {
   display: grid;
   gap: 8px;

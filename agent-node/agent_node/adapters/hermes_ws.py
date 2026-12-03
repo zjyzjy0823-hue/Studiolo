@@ -26,6 +26,7 @@ from websockets.asyncio.client import ClientConnection
 
 from ..config import HermesMediaConfig, PathOutsideAllowedRootsError, ensure_allowed_path
 from ..hermes_media import transcript_attachment_paths
+from ..hermes_process import annotate_background_history, started_background_process
 from ..session_events import (
     DEFAULT_WINDOW_MESSAGES, DEFAULT_WINDOW_TURNS, MAX_SESSION_SEQ, fold, window_snapshot,
 )
@@ -213,9 +214,9 @@ def _usage_counts(raw: dict[str, Any]) -> dict[str, int]:
 def _transcript_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Fold Hermes display tool rows into assistant parts using the existing Fleet shape."""
     history: deque[dict[str, Any]] = deque()
-    for row in rows:
+    for row in annotate_background_history(rows):
         role = row.get("role")
-        rid = row.get("row_id")
+        rid = row.get("row_id", row.get("id"))
         if row.get("row_kind") == "compaction":
             history.append(transcript_compaction(row))
             continue
@@ -223,9 +224,20 @@ def _transcript_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             call_id = str(row.get("tool_call_id") or rid or f"tool-{len(history)}")
             tool = {"callId": call_id, "name": row.get("name") or "tool", "input": row.get("args"),
                     "detail": row.get("context"), "status": "completed", "output": _tool_output(row.get("content"))}
+            for field in ("processId", "processExitCode"):
+                if field in row:
+                    tool[field] = row[field]
             HermesAdapter._record_history_update(history, "tool_call_update", None, tool, None)
+            if history and (episode := row.get("episodeId")):
+                # Attach the link to the assistant that actually owns the call, not a nearby row.
+                for message in reversed(history):
+                    if message["role"] == "user":
+                        break
+                    if any(t["callId"] == call_id for t in message.get("toolCalls", [])):
+                        message["episodeId"] = episode
+                        break
             continue
-        history.extend(_gateway_history([{**row, "id": rid, "thought": row.get("reasoning") or row.get("thought")}]))
+        history.extend(_gateway_history([{**row, "id": rid, "thought": row.get("reasoning") or row.get("thought")}], annotated=True))
     return list(history)
 
 
@@ -558,6 +570,14 @@ class HermesWsAdapter(HermesAdapter):
                 asyncio.create_task(self._notify_effort(sid, current))
         if turn is not None:
             turn.events.put_nowait(params)
+            # The prompt handler owns model/tool frames, but process activity has
+            # an independent lifetime even while a local prompt is still running.
+            if self._session_cwds.get(sid) is not None and self.on_session_event and (
+                params.get("type") == "agent.terminal.output"
+                or (params.get("type") == "status.update" and isinstance(params.get("payload"), dict)
+                    and params["payload"].get("kind") == "process")
+            ):
+                self.on_session_event(sid, params)
         elif self._session_cwds.get(sid) is not None and (callback := self.on_session_event):
             if params.get("type") in ("session.info", "session.usage"):
                 payload = params.get("payload") or {}
@@ -1671,6 +1691,9 @@ class HermesWsAdapter(HermesAdapter):
                       tool_input=payload.get("args"), output=output, duration_ms=duration_ms,
                       error=_tool_output(error) if error else None)
         update = build_tool_call_update(**params, delta_output=payload.get("message") if kind == "tool.progress" else None)
+        if kind == "tool.complete" and name in (None, "terminal"):
+            if process_id := started_background_process(result, output):
+                update["processId"] = process_id
         self._record_history_update(self._history[sid], "tool_call" if kind == "tool.start" else "tool_call_update",
                                     None, {key: value for key, value in update.items()
                                            if key not in ("type", "sessionId", "deltaOutput")}, turn.request_id)

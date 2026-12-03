@@ -295,6 +295,13 @@ export interface ChatSession {
   todoCount?: number
 }
 
+export interface ProcessCompletion {
+  beforeItem?: string
+  processId: string
+  status?: string
+  exitCode?: number
+}
+
 export interface ProcessItem {
   id: string
   command: string
@@ -334,6 +341,9 @@ export interface ToolCallBadge {
   title?: string
   detail?: string
   status?: ToolCallStatus
+  processId?: string
+  processExitCode?: number
+  processFinalStatus?: string
   backgrounded?: boolean
   input?: unknown
   output?: string
@@ -483,6 +493,11 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
   runId?: string
+  episodeId?: string
+  causedByProcessId?: string
+  settledStream?: { id: string; sequence: number }
+  processCompletionsAfter?: ProcessCompletion[]
+  activeStartedAt?: number
   requestId?: string
   commandId?: string
   nodeId: string
@@ -526,6 +541,11 @@ export interface FleetWsEvent {
   provider?: AdapterProvider
   sessionId?: string
   runId?: string
+  episodeId?: string
+  causedByProcessId?: string
+  processStatus?: string
+  processId?: string
+  startedAt?: number
   requestId?: string
   commandId?: string
   text?: string
@@ -614,6 +634,11 @@ export interface FleetWsEvent {
     id?: string
     role: string
     text: string
+    episodeId?: string
+    causedByProcessId?: string
+    durationMs?: number
+    turnTokens?: number
+    turnOutputTokens?: number
     runId?: string
     requestId?: string
     createdAt?: number

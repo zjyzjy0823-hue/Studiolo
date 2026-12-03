@@ -19,9 +19,10 @@ import { normalizeCoreOrigin } from '../services/fleetUrl'
 import { FleetLocalStore, type FleetOutboxItem } from '../services/fleetLocal'
 import { messageCache, type MessageCacheRecord } from '../services/messageCache'
 import { applySystemNotices } from '../services/systemNotices'
-import { useAutoSummarize } from '../composables/useAutoSummarize'
 import { isSessionArchived } from '../composables/useSessionOrganization'
-import { hasEpochMessageContent, mapEpochSnapshotMessage, normalizeEpochMessageContent, type EpochSnapshotMessage } from '../services/epochSnapshot'
+import { liveProcessEpisode } from '../services/backgroundTasks'
+import { applyLiveProcessCompletion, finalProcessEvent, orderedProcessCompletions, type JournalPage } from '../services/processJournal'
+import { attachTurnCauses, hasEpochMessageContent, mapEpochSnapshotMessage, normalizeEpochMessageContent, type EpochSnapshotMessage } from '../services/epochSnapshot'
 import { createSessionSync, fetchOlder, readSyncMode } from '../services/sessionSync'
 import { createConnectionHealthMonitor } from '../services/connectionHealth'
 import { retainSessionProcesses } from '../services/sessionActivity'
@@ -136,7 +137,6 @@ const NODE_FILE_READ_TIMEOUT_MS = 30_000
 const MAX_PENDING_NODE_FILE_READS = 8
 const NODE_FILE_READ_REQUEST_PREFIX = 'node-file-read-'
 const ACTIVITY_TOOLS = new Set(['terminal', 'delegate_task', 'process_manage'])
-const autoSummaryCallIds = new Set<string>()
 type ActivityRequest = {
   requestedAt: number
   pending?: boolean
@@ -207,7 +207,6 @@ export function traceFleetRoute(reason: string, detail: Record<string, unknown> 
 
 const useFleetStoreInternal = defineStore('fleet', () => {
   const auth = useAuthStore()
-  const { enabled: autoSummarizeEnabled } = useAutoSummarize()
   const useLinkedCore = computed(() => auth.mode === 'local' && auth.workstation)
   const linkedCore = computed(() => useLinkedCore.value && auth.coreConnection?.connected ? auth.coreConnection : null)
   type FleetRoute = { origin: string; token: string }
@@ -501,6 +500,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   const pendingApprovalsByCall = ref<Record<string, PermissionRequestCard>>({})
   const runningBySession = ref<Record<string, string>>({}) // sessionKey -> active runId
   const lastFrameAtBySession = ref<Record<string, number>>({}) // sessionKey -> timestamp of last stream frame
+  const processOrderReads = new Map<string, AbortController>()
   const processesBySession = ref<Record<string, ProcessItem[]>>({})
   const subagentsBySession = ref<Record<string, SubagentItem[]>>({})
   const activityFetchedAt = ref<Record<string, number>>({})
@@ -976,6 +976,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   }
 
   function disconnectSocket() {
+    for (const read of processOrderReads.values()) read.abort()
+    processOrderReads.clear()
     for (const attempt of transmittingOutbox.values()) {
       if (attempt.timer) clearTimeout(attempt.timer)
     }
@@ -2143,6 +2145,48 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
   }
 
+  async function restoreProcessOrder(key: string, rows: ChatMessage[], cursor?: Pick<MessageCacheRecord, 'lastSeq' | 'epoch'>) {
+    const session = sessionsByKey.value[key]
+    const route = fleetRoute.value
+    if (!route || session?.provider !== 'hermes') return
+    if (!rows.some(row => row.toolCalls?.some(tool => tool.name === 'terminal' && tool.processId))) return
+    processOrderReads.get(key)?.abort()
+    const controller = new AbortController()
+    processOrderReads.set(key, controller)
+    const endpoint = `/api/v1/fleet/nodes/${encodeURIComponent(session.nodeId)}/session/`
+    const request = <T>(method: string, body: object) => apiRequest<T>(endpoint + method, {
+      method: 'POST', body: JSON.stringify({ sessionId: session.sessionId, ...body }), signal: controller.signal,
+    }, route.token, route.origin)
+    try {
+      const head = cursor?.epoch ? cursor : await request<{ epoch: string; lastSeq: number }>('snapshot', { provider: 'hermes' })
+      if (!head.epoch || !Number.isSafeInteger(head.lastSeq) || head.lastSeq <= 0) return
+      const { placements, outcomes } = await orderedProcessCompletions(rows, session.sessionId, head.epoch, head.lastSeq,
+        lastSeq => request<JournalPage>('events/since', { epoch: head.epoch, lastSeq, limit: 500 }))
+      if (controller.signal.aborted || (!placements.size && !outcomes.size) || fleetRoute.value !== route) return
+      const current = messagesBySession.value[key]
+      if (!current) return
+      // Do not overwrite a newer snapshot or a changed live turn.
+      messagesBySession.value[key] = current.map(message => {
+        const events = placements.get(toRaw(message))
+        const states = outcomes.get(toRaw(message))
+        if (!events && !states) return message
+        const tools = states && message.toolCalls?.map(tool => {
+          const state = tool.processId && states.get(tool.processId)
+          return state ? { ...tool, processFinalStatus: state.status, processExitCode: state.exitCode ?? tool.processExitCode } : tool
+        })
+        return {
+          ...message,
+          ...(events ? { processCompletionsAfter: events } : {}),
+          ...(tools ? { toolCalls: tools } : {}),
+        }
+      })
+    } catch {
+      // Optional replay can be unavailable offline or outside retention.
+    } finally {
+      if (processOrderReads.get(key) === controller) processOrderReads.delete(key)
+    }
+  }
+
   function applyWsEvent(frame: FleetWsEvent, epochMessages?: ChatMessage[], cacheCursor?: Pick<MessageCacheRecord, 'lastSeq' | 'epoch'>) {
     const etype = frame.type
     const seq = frame.seq ?? frame.sequence
@@ -2607,7 +2651,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           : m.systemEvents?.length
             ? existing.find(row => row.id === m.id)
             : [...existing].reverse().find(row => sameTurnContent(row, m))
-        if (!snapshot && live && live.text.length >= (m.text?.length ?? 0) && (live.thought?.length ?? 0) >= (m.thought?.length ?? 0) &&
+        if (!snapshot && !m.episodeId && live && live.text.length >= (m.text?.length ?? 0) && (live.thought?.length ?? 0) >= (m.thought?.length ?? 0) &&
           (live.toolCalls?.length ?? 0) >= (m.toolCalls?.length ?? 0)) {
           return live.delivery === 'sending' ? { ...live, delivery: 'sent' } : live
         }
@@ -2621,6 +2665,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
               detail: tc.detail,
               status: tc.status || 'completed',
               backgrounded: tc.backgrounded,
+              processId: tc.processId,
+              processExitCode: tc.processExitCode,
               input: tc.input,
               output: tc.output,
               error: tc.error,
@@ -2652,6 +2698,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           nodeId,
           provider,
           runId: m.runId,
+          episodeId: m.episodeId,
+          causedByProcessId: m.causedByProcessId,
+          durationMs: m.durationMs,
+          turnTokens: m.turnTokens,
+          turnOutputTokens: m.turnOutputTokens,
           requestId: m.requestId,
           text: m.text ?? '',
           ...(m.systemEvents?.length ? { systemEvents: m.systemEvents } : {}),
@@ -2669,6 +2720,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         messagesBySession.value = { ...messagesBySession.value, [k]: applySystemNotices([
           ...hydrated.filter(row => !existingIds.has(row.id)), ...existing,
         ]).slice(-MAX_MESSAGES_PER_SESSION) }
+        if (!preview) void restoreProcessOrder(k, messagesBySession.value[k].map(toRaw), cacheCursor)
         if (!preview) queueMessageCacheWrite(k, messagesBySession.value[k], cacheCursor)
         return
       }
@@ -2697,6 +2749,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           })
         : merged
       messagesBySession.value = { ...messagesBySession.value, [k]: reconciled }
+      void restoreProcessOrder(k, reconciled.map(toRaw), cacheCursor)
       if (historyUserTexts.size) {
         for (const item of outbox.value.filter(item => (item.sessionKey === k || item.session?.sessionId === frame.sessionId) && historyUserTexts.has(item.text.trim()))) {
           void removeOutboxPrompt(item)
@@ -2839,6 +2892,44 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       return
     }
 
+    if (etype === 'BackgroundProcessUpdate') {
+      // Hermes owns completion notifications. Updating activity must not send another prompt.
+      const completion = finalProcessEvent(frame.processId, frame.processStatus, frame.exitCode)
+      const rows = messagesBySession.value[sKey]
+      if (completion && rows) {
+        const updated = applyLiveProcessCompletion(rows, completion, frame.streamId, frame.sequence)
+        messagesBySession.value[sKey] = updated
+        if (updated !== rows && !updated.some(row => row.causedByProcessId === completion.processId ||
+          row.processCompletionsAfter?.some(event => event.processId === completion.processId))) {
+          void restoreProcessOrder(sKey, updated.map(toRaw))
+        }
+      }
+      if (frame.processStatus !== 'output') void refreshSessionActivity(sKey, true)
+      return
+    }
+
+    if (etype === 'ExternalRunLinked' && frame.runId && (frame.episodeId || frame.causedByProcessId)) {
+      const episode = liveProcessEpisode(messagesBySession.value[sKey] ?? [], frame.runId, frame.causedByProcessId, frame.episodeId)
+      updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, msg => ({
+        ...msg, episodeId: episode ?? msg.episodeId, causedByProcessId: frame.causedByProcessId ?? msg.causedByProcessId,
+      }), false)
+      return
+    }
+
+    if (etype === 'ExternalRunStarted' && frame.runId) {
+      const rid = frame.runId
+      const active = runningBySession.value[sKey]
+      if (active && active !== rid) return
+      const episode = liveProcessEpisode(messagesBySession.value[sKey] ?? [], frame.runId, frame.causedByProcessId, frame.episodeId)
+      reconcileRuntime(sKey, { ...frame, active: true })
+      updateAssistantMessage(sKey, nodeId, effProvider, rid, frame.requestId, msg => ({
+        ...msg, streaming: true, episodeId: episode ?? msg.episodeId,
+        causedByProcessId: frame.causedByProcessId ?? msg.causedByProcessId,
+        activeStartedAt: frame.startedAt, liveProgress: { type: 'thought' },
+      }))
+      return
+    }
+
     if (etype === 'Accepted') {
       const rid = frame.runId || frame.requestId || createRequestId()
       const requestId = frame.requestId || rid
@@ -2949,6 +3040,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
 
     if ((etype === 'ToolCall' || etype === 'ToolCallUpdate') && (frame.name || frame.callId)) {
+      if (effProvider === 'hermes' && frame.callId?.startsWith('proc-') && (!frame.name || frame.name === 'terminal')) {
+        // An older node still sends display-only process events on the tool channel.
+        if (frame.status === 'completed') void refreshSessionActivity(sKey, true)
+        return
+      }
       const callKey = frame.callId || `legacy-${frame.name || 'tool'}`
       const finished = frame.status === 'success' || normalizeToolStatus(frame.status) !== 'running'
       let refreshActivity = false
@@ -2968,7 +3064,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
           ...msg,
           toolCalls,
           parts: appendMessagePart(msg.parts, { type: 'tool', callId: callKey }),
-          ...(isActiveRun ? { streaming: true, liveProgress: { type: 'tool', callId: callKey } } : {}),
+          ...(isActiveRun ? { streaming: true, liveProgress: finished && msg.activeStartedAt
+            ? { type: 'thought' } : { type: 'tool', callId: callKey } } : {}),
           ...(nextMedia ? { media: nextMedia } : {}),
         }
       }, isActiveRun)
@@ -2976,10 +3073,6 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         settleApproval(frame.callId, frame.decision)
       }
       if (refreshActivity) void refreshSessionActivity(sKey, true)
-      if (etype === 'ToolCallUpdate' && frame.callId?.startsWith('proc-') && frame.status === 'completed'
-        && !isActiveRun && autoSummarizeEnabled.value) {
-        scheduleBackgroundSummary(sKey, frame.callId)
-      }
       return
     }
 
@@ -3437,13 +3530,16 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       const promptMeta =
         (frame.runId ? pendingRunPrompts.get(`${sKey}::${frame.runId}`) : undefined) ??
         (frame.requestId ? pendingRunPrompts.get(`${sKey}::${frame.requestId}`) : undefined)
-      const durationMs = promptMeta?.startedAt ? Math.max(0, Date.now() - promptMeta.startedAt) : undefined
+      const durationMs = typeof frame.durationMs === 'number' && Number.isFinite(frame.durationMs) && frame.durationMs >= 0
+        ? frame.durationMs
+        : promptMeta?.startedAt ? Math.max(0, Date.now() - promptMeta.startedAt) : undefined
       const modelIdEff = promptMeta?.model ?? sessionsByKey.value[sKey]?.currentModel ?? runSettings.value[sKey]?.model
       const modelLabel = modelIdEff
         ? (catalogs.value[`${nodeId}::${effProvider}`]?.models.find(m => m.id === modelIdEff)?.label || modelIdEff)
         : undefined
       updateAssistantMessage(sKey, nodeId, effProvider, frame.runId, frame.requestId, msg => ({
         ...msg,
+        ...(frame.streamId && frame.sequence !== undefined ? { settledStream: { id: frame.streamId, sequence: frame.sequence } } : {}),
         streaming: false,
         liveProgress: undefined,
         ...(durationMs !== undefined ? { durationMs } : {}),
@@ -3451,6 +3547,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }))
       settleSessionStreaming(sKey)
       settleSessionRunningTools(sKey)
+      const finished = messagesBySession.value[sKey]?.find(row => row.role === 'assistant' && row.runId === frame.runId)
+      if (effProvider === 'hermes' && finished?.toolCalls?.some(tool => tool.processFinalStatus &&
+        !finished.processCompletionsAfter?.some(event => event.processId === tool.processId))) {
+        void restoreProcessOrder(sKey, messagesBySession.value[sKey].map(toRaw))
+      }
       if (frame.usage && typeof frame.usage === 'object') {
         const usage = { ...(frame.usage as TokenUsageInput), runId: frame.runId, requestId: frame.requestId }
         recordedUsage.record(sKey, usage, frame.seq)
@@ -4048,7 +4149,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         if (fleetRoute.value !== route || pendingStreamResync.get(sKey) !== requestId) return
         const snapshot = value as {
           messages: EpochSnapshotMessage[]
-          turns?: Array<{ turnId: string; startedAt?: number | null }>
+          turns?: Array<{ turnId: string; startedAt?: number | null; causedByProcessId?: string }>
           lastSeq?: number
           running?: boolean
           runId?: string
@@ -4063,11 +4164,12 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         }
         const startedAt = new Map(snapshot.turns?.map(turn => [turn.turnId, turn.startedAt]))
         const now = Date.now()
-        const messages = snapshot.messages.map((message, index) => mapEpochSnapshotMessage(message, {
+        const messages = attachTurnCauses(snapshot.messages, snapshot.turns).map((message, index) => mapEpochSnapshotMessage(message, {
           session: sess,
           fallbackId: `hist-${requestId}-${index}`,
           fallbackCreatedAt: startedAt.get(message.turnId ?? '') ?? now,
           liveRunId: snapshot.running ? snapshot.runId : undefined,
+          liveStartedAt: snapshot.running && snapshot.runId ? startedAt.get(snapshot.runId) ?? undefined : undefined,
         })).filter(hasEpochMessageContent)
         if (pendingHistoryPages.value[sKey] !== requestId) {
           clearHistory(sKey)
@@ -4189,7 +4291,8 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     pendingHistoryPages.value[sKey] = requestId
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 50_000)
-    let snapshotTurns: Array<{ turnId: string; startedAt?: number | null }> | undefined
+    let snapshotTurns: Array<{ turnId: string; startedAt?: number | null; causedByProcessId?: string }> | undefined
+    let journalCursor: Pick<MessageCacheRecord, 'lastSeq' | 'epoch'> | undefined
     let olderCursor: Pick<MessageCacheRecord, 'lastSeq' | 'epoch'> | undefined
 
     void fetchOlder({
@@ -4198,7 +4301,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         const result = await apiRequest<{
           epoch?: string
           lastSeq?: number
-          snapshot?: { turns?: Array<{ turnId: string; startedAt?: number | null }> }
+          snapshot?: { turns?: Array<{ turnId: string; startedAt?: number | null; causedByProcessId?: string }> }
         }>(
           `/api/v1/fleet/nodes/${encodeURIComponent(sess.nodeId)}/session/older`,
           {
@@ -4216,6 +4319,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         )
         snapshotTurns = result?.snapshot?.turns
         if (typeof result?.epoch === 'string' && typeof result?.lastSeq === 'number') {
+          journalCursor = { epoch: result.epoch, lastSeq: result.lastSeq }
           olderCursor = { epoch: result.epoch, lastSeq: Math.max(lastSeqBySession.value[sKey] ?? 0, result.lastSeq) }
         }
         return result
@@ -4229,7 +4333,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       const startedAt = new Map(snapshotTurns?.map(turn => [turn.turnId, turn.startedAt]))
       const now = Date.now()
       const liveRunId = runningBySession.value[sKey]
-      const older = page.messages.map((message, index) => mapEpochSnapshotMessage(message as unknown as EpochSnapshotMessage, {
+      const older = attachTurnCauses(page.messages as unknown as EpochSnapshotMessage[], snapshotTurns).map((message, index) => mapEpochSnapshotMessage(message, {
         session: sess,
         fallbackId: `hist-${requestId}-${index}`,
         fallbackCreatedAt: startedAt.get((message as unknown as EpochSnapshotMessage).turnId ?? '') ?? now,
@@ -4245,6 +4349,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       }
       const merged = applySystemNotices([...uniqueOlder, ...existing])
       messagesBySession.value = { ...messagesBySession.value, [sKey]: merged }
+      void restoreProcessOrder(sKey, merged.map(toRaw), journalCursor)
       historyCursorBySession.value[sKey] = page.hasMoreBefore && page.beforeCursor ? page.beforeCursor : null
       if (merged.length && historyStateBySession.value[sKey]?.state !== 'ready') {
         historyStateBySession.value[sKey] = { state: 'ready' }
@@ -4756,28 +4861,6 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       imagePreviewByArtifactId.value = { ...imagePreviewByArtifactId.value, ...nextPreviews }
     }
     return uploadedRefs
-  }
-
-  function scheduleBackgroundSummary(sKey: string, callId: string) {
-    function skipIfBusy(): boolean {
-      if (!runningBySession.value[sKey] && !outbox.value.some(item => item.sessionKey === sKey)) return false
-      console.debug('[fleet] 跳过后台任务自动总结：会话运行中或有待发消息', { sKey, callId })
-      return true
-    }
-
-    if (autoSummaryCallIds.has(callId) || skipIfBusy()) return
-    autoSummaryCallIds.add(callId)
-    const route = fleetRoute.value
-    setTimeout(() => {
-      if (!autoSummarizeEnabled.value || intentionalClose || fleetRoute.value !== route || !sessionsByKey.value[sKey] || skipIfBusy()) {
-        autoSummaryCallIds.delete(callId)
-        return
-      }
-      const text = `后台任务 ${callId} 已完成，输出见工具卡。请用不超过 3 行总结结果与下一步建议，不要重复执行该命令。`
-      void sendPromptToSpecificSession(sKey, text).catch(error => {
-        console.debug('[fleet] 后台任务自动总结发送失败', { sKey, callId, error })
-      })
-    }, 800)
   }
 
   async function sendPromptToSpecificSession(sKey: string, text: string, files: File[] = [], options?: RunOptions) {

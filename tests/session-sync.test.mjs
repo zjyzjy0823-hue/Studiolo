@@ -561,3 +561,206 @@ test('legacy mode requestOlderHistory does not call session.older', async t => {
   assert.ok(historyReq)
   assert.equal(historyReq.beforeCursor, 'legacy-cursor')
 })
+
+test('Hermes snapshot renders interleaved completions inside their original desktop bubbles', async t => {
+  const launch = id => ({ id, role: 'assistant', turnId: id, text: id + '_START',
+    toolCalls: [{ callId: id + '-terminal', name: 'terminal', status: 'completed', processId: 'proc_' + id, processExitCode: 0 }] })
+  const done = id => ({ id: id + '-done', role: 'assistant', turnId: id + '-resume',
+    episodeId: id, causedByProcessId: 'proc_' + id, thought: id + '_THOUGHT', text: id + '_DONE', durationMs: 1400 })
+  const messages = [
+    { id: 'ask-b', role: 'user', text: 'launch B' }, launch('B'),
+    { id: 'ask-c', role: 'user', text: 'launch C' }, launch('C'), done('C'), done('B'),
+  ]
+  const { fleet, key, AgentChatThread, pinia } = await createFleetOlderFixture(t, {
+    withVue: true,
+    onFetch: async () => Response.json({ ...opened('one', 6), snapshot: { lastSeq: 6, messages } }),
+  })
+  fleet.subscribeSession(key)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fleet.messagesBySession[key].length, 6)
+  const html = await renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+  const bubbles = html.split(/data-msg-id="/).slice(1)
+  assert.deepEqual(bubbles.map(block => block.split('"')[0]), ['ask-b', 'B', 'ask-c', 'C'])
+  for (const [index, id] of [[1, 'B'], [3, 'C']]) {
+    assert.ok(bubbles[index].includes(id + '_START'))
+    assert.ok(bubbles[index].includes(id + '_DONE'))
+    assert.ok(bubbles[index].includes('后台任务 proc_' + id + ' 已完成（exit 0）'))
+    assert.equal((bubbles[index].match(/class="process-notice/g) ?? []).length, 1)
+    assert.match(bubbles[index], /class="work-log[ "]/)
+    assert.deepEqual(fleet.messagesBySession[key].find(row => row.id === id).toolCalls.map(tool => tool.callId), [id + '-terminal'])
+  }
+})
+
+test('Hermes desktop chain summarizes four processes and binds each status to its terminal', async t => {
+  const stages = ['A', 'B', 'C', 'D']
+  const messages = stages.map((id, i) => ({
+    role: 'assistant', id, turnId: id, episodeId: 'A', text: 'started ' + id,
+    toolCalls: [{ callId: 'terminal-' + id, name: 'terminal', input: { command: 'echo ' + id },
+      status: 'completed', processId: 'proc-' + id, processExitCode: i < 3 ? 0 : undefined }],
+  }))
+  const { fleet, key, AgentChatThread, pinia } = await createFleetOlderFixture(t, {
+    withVue: true, onFetch: async () => Response.json({ ...opened('one', 4), snapshot: { lastSeq: 4, messages } }),
+  })
+  fleet.subscribeSession(key)
+  await new Promise(resolve => setImmediate(resolve))
+  const render = async (expanded = false) => {
+    const app = createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia)
+    // Exercise the same toggle handler as opening each native details element.
+    if (expanded) app.mixin({ created() {
+      if (this.$options.__name === 'WorkLog') this.$.setupState.onToggle({ currentTarget: { open: true } })
+    } })
+    const html = await renderToString(app)
+    assert.equal((html.match(/data-msg-id="/g) ?? []).length, 1)
+    return html.split('data-msg-id="A"')[1].split('</article>')[0]
+  }
+  const headers = html => Array.from(html.matchAll(/<summary class="tool-card-head"[^>]*>(.*?)<\/summary>/gs), match => match[1])
+  fleet.processesBySession[key] = [{ id: 'proc-D', command: 'echo D', uptimeSeconds: null, status: 'running' }]
+  let html = await render()
+  assert.ok(html.includes('1 个后台任务运行中'))
+  assert.ok(!html.includes('后台任务已结束（exit'))
+  const commands = headers(await render(true))
+  assert.equal(commands.length, 4)
+  commands.forEach((header, i) => {
+    assert.ok(header.includes('echo ' + stages[i]))
+    assert.ok(header.includes(i < 3 ? '已完成（exit 0）' : '运行中'))
+  })
+  fleet.handleWsEvent({ type: 'BackgroundProcessUpdate', nodeId: 'node', provider: 'hermes',
+    sessionId: 'sess-older', processId: 'proc-D', processStatus: 'status', exitCode: 0 })
+  html = await render()
+  assert.equal(html.split('4 个后台任务已完成').length - 1, 1)
+  messages[3].toolCalls[0].processExitCode = 0
+  fleet.messagesBySession[key] = []
+  fleet.subscribeSession(key)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok((await render()).includes('4 个后台任务已完成'))
+  const refreshed = fleet.messagesBySession[key].at(-1).toolCalls[0]
+  refreshed.processExitCode = 7
+  assert.ok((await render()).includes('1 个失败'))
+  assert.ok(headers(await render(true))[3].includes('失败（exit 7）'))
+  delete refreshed.processExitCode
+  fleet.processesBySession[key] = [{ id: 'proc-D', command: 'echo D', uptimeSeconds: null, status: 'cancelled' }]
+  assert.ok((await render()).includes('1 个已取消'))
+  fleet.processesBySession[key] = [{ id: 'proc-D', command: 'echo D', uptimeSeconds: null, status: 'waiting' }]
+  assert.ok((await render()).includes('1 个后台任务等待中'))
+  assert.ok(!headers(await render(true))[3].includes('chat-progress-shimmer'))
+  refreshed.processId = 'proc-A'
+  html = await render(true)
+  assert.ok(html.includes('proc-A · 归属未知'))
+  assert.ok(!headers(html)[0].includes('已完成（exit 0）'))
+  assert.ok(!headers(html)[3].includes('已完成（exit 0）'))
+  delete refreshed.processId
+  refreshed.backgrounded = true
+  html = await render()
+  assert.ok(html.includes('归属未知'))
+  assert.ok(!html.includes('4 个后台任务已完成'))
+  assert.ok(!headers(await render(true))[3].includes('等待中'))
+})
+
+test('Hermes desktop places each process completion before its continuation work log', async t => {
+  const ids = ['A', 'B', 'C', 'D']
+  const messages = ids.map((id, i) => ({ id, turnId: id, role: 'assistant', episodeId: 'A',
+    thought: 'thinking ' + id, text: 'started ' + id, toolCalls: [{ callId: 'terminal-' + id,
+      name: 'terminal', input: { command: 'echo ' + id }, processId: 'proc_' + id,
+      status: 'completed', ...(i < 3 ? { processExitCode: 0 } : {}) }] }))
+  const turns = ids.map((turnId, i) => ({ turnId, ...(i ? { causedByProcessId: 'proc_' + ids[i - 1] } : {}) }))
+  const { fleet, key, AgentChatThread, pinia } = await createFleetOlderFixture(t, {
+    withVue: true, onFetch: async () => Response.json({ ...opened('one', 12), snapshot: { lastSeq: 12, turns, messages } }),
+  })
+  async function open() {
+    fleet.messagesBySession[key] = []
+    fleet.subscribeSession(key)
+    await new Promise(resolve => setImmediate(resolve))
+    const html = await renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+    assert.equal((html.match(/data-msg-id=/g) ?? []).length, 1)
+    return html
+  }
+  fleet.processesBySession[key] = [{ id: 'proc_D', command: 'echo D', uptimeSeconds: null, status: 'running' }]
+  let html = await open()
+  assert.equal((html.match(/class="process-notice/g) ?? []).length, 3)
+  assert.ok(html.includes('1 个后台任务运行中'))
+  messages[3].toolCalls[0].processExitCode = 0
+  messages.push({ id: 'end', turnId: 'end', role: 'assistant', episodeId: 'A', thought: 'finished', text: 'chain done' })
+  turns.push({ turnId: 'end', causedByProcessId: 'proc_D' })
+  html = await open()
+  let cursor = 0
+  for (const id of ids) {
+    const launch = html.indexOf('started ' + id, cursor)
+    const notice = html.indexOf('后台任务 echo ' + id + ' 已完成（exit 0）', launch)
+    const nextWork = html.indexOf('class="work-log"', launch)
+    assert.ok(cursor <= launch && launch < notice && notice < nextWork)
+    cursor = nextWork
+  }
+  assert.equal((html.match(/class="process-notice/g) ?? []).length, 4)
+  assert.ok(!html.includes('4 个后台任务已完成'))
+  assert.equal(fleet.messagesBySession[key].flatMap(m => m.toolCalls ?? []).length, 4)
+  delete turns.at(-1).causedByProcessId
+  html = await open()
+  assert.equal((html.match(/class="process-notice/g) ?? []).length, 3)
+  assert.ok(html.includes('1 个后台任务已完成'))
+
+})
+
+test('persisted Hermes exits without continuation use journal order after refresh, or fall back without evidence', async t => {
+  const { execFileSync } = await import('node:child_process')
+  const projection = (...args) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', [
+    'tests/hermes-completion-fixture.py', ...args,
+  ], { encoding: 'utf8' }))
+  let fixture = projection()
+  assert.equal(fixture.snapshot.turns.length, 1)
+  assert.deepEqual(fixture.snapshot.messages[0].toolCalls.map(tool => tool.processExitCode), [0, 9])
+  let retained = true
+  const { fleet, key, pinia, AgentChatThread } = await createFleetOlderFixture(t, {
+    withVue: true, onFetch: async url => Response.json(url.endsWith('/events/since')
+      ? { epoch: fixture.epoch, events: retained ? fixture.events : [], hasMore: false, snapshotRequired: !retained }
+      : { epoch: fixture.epoch, lastSeq: fixture.lastSeq, snapshot: fixture.snapshot }),
+  })
+  async function open() {
+    fleet.messagesBySession[key] = []
+    fleet.subscribeSession(key)
+    await new Promise(resolve => setImmediate(resolve))
+    return renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+  }
+  for (let i = 0; i < 2; i++) {
+    const html = await open()
+    assert.equal((html.match(/class="process-notice/g) ?? []).length, 2)
+    const second = html.indexOf('后台任务 echo second 失败（exit 9）')
+    assert.ok(second > html.indexOf('STARTED') && second < html.indexOf('后台任务 echo first 已完成（exit 0）'))
+  }
+  fixture = projection('within')
+  const midTurn = await open()
+  const cancelled = midTurn.indexOf('后台任务 echo second 已取消（exit 0）')
+  assert.ok(cancelled > midTurn.indexOf('class="work-log"') && cancelled < midTurn.indexOf('STARTED'))
+  assert.ok(midTurn.indexOf('后台任务 echo first 已完成（exit 0）') > midTurn.indexOf('STARTED'))
+  fixture = projection()
+  retained = false
+  const legacy = await open()
+  assert.ok(!legacy.includes('class="process-notice'))
+  assert.ok(legacy.includes('1 个失败'))
+})
+
+test('legacy Hermes SessionHistory retains the typed completion edge before the first resumed work', async t => {
+  const { fleet, key, pinia, session, AgentChatThread } = await createFleetOlderFixture(t, { withVue: true, syncMode: 'legacy' })
+  const rows = [
+    { id: '1', role: 'user', text: 'launch' },
+    { id: '2', role: 'assistant', episodeId: 'hermes-history-1', text: 'STARTED',
+      toolCalls: [{ callId: 'terminal-a', name: 'terminal', input: JSON.stringify({ command: 'echo A' }), processId: 'proc_abc123', processExitCode: 0 }] },
+    { id: '4', role: 'assistant', episodeId: 'hermes-history-1', causedByProcessId: 'proc_abc123', thought: 'checking', text: 'DONE' },
+  ]
+  fleet.handleWsEvent({ ...session, type: 'SessionHistory', messages: rows })
+  const html = await renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+  const launch = html.indexOf('STARTED')
+  const resume = html.indexOf('class="work-log"', launch)
+  const notice = html.indexOf('后台任务 echo A 已完成（exit 0）')
+  assert.ok(launch >= 0 && launch < notice && notice < resume && resume < html.indexOf('DONE'))
+  assert.equal((html.match(/data-msg-id=/g) ?? []).length, 2)
+  // Reopen during the wait. A live continuation carries the Node run's
+  // episode ID while the loaded transcript still uses hermes-history-1.
+  fleet.handleWsEvent({ ...session, type: 'SessionHistory', messages: rows.slice(0, 2) })
+  fleet.handleWsEvent({ ...session, type: 'ExternalRunStarted', runId: 'live-resume', requestId: 'live-resume',
+    episodeId: 'external-origin', causedByProcessId: 'proc_abc123' })
+  const live = await renderToString(createSSRApp(AgentChatThread, { sessionKey: key }).use(pinia))
+  assert.equal((live.match(/data-msg-id=/g) ?? []).length, 2)
+  const marker = live.indexOf('后台任务 echo A 已完成（exit 0）')
+  assert.ok(marker > live.indexOf('STARTED') && marker < live.indexOf('chat-progress-shimmer', marker))
+
+})
