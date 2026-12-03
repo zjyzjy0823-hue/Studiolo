@@ -87,11 +87,9 @@ import {
   PROMPT_REPLY_GUARD_MS,
   PROVIDER_COLORS,
   PROVIDER_COLORS_LIGHT,
-  REPLY_BULLET_THROTTLE_MS,
   RUN_WINDOW,
   SESSION_WINDOW,
   advanceTracerBullet,
-  allowThrottledSessionReply,
   buildLiveFleetUniverse,
   charDisplayWidth,
   collectCompletedReplySessions,
@@ -4206,7 +4204,7 @@ test('Universe 发送光弹：立即收起浮层、非重置刷新保留飞行�
   assert.ok(pageSrc.includes('ref="sendErrorEl"') && pageSrc.includes('sendErrorEl.value?.focus'), '失败错误区应可聚焦并在重开后聚焦')
 })
 
-test('Universe 回复光弹：回合结束信号、turnId 去重（一轮只发一次）、真实 WS 帧序列与 800ms 节流', async t => {
+test('Universe 回复光弹：回合结束信号、turnId 去重（一轮只发一次）、真实 WS 帧序列与精确送达确认', async t => {
   const tracker = createReplyTurnTracker()
   const s1 = 'node-1::codex::s-1'
   const s2 = 'node-1::hermes::s-2'
@@ -4412,21 +4410,20 @@ test('Universe 回复光弹：回合结束信号、turnId 去重（一轮只发�
     '真实 WS 帧序列中，仅在每轮成功 Completed 时精确触发 1 次，Accepted/流式增量/后置事件/Failed 均不触发',
   )
 
-  // 8. 同会话 800ms 节流，跨会话互不阻塞
-  assert.equal(REPLY_BULLET_THROTTLE_MS, 800)
-  const lastFired = new Map()
-  assert.equal(allowThrottledSessionReply(lastFired, s1, 1000), true)
-  assert.equal(allowThrottledSessionReply(lastFired, s1, 1799), false, '800ms 内同会话应被节流')
-  assert.equal(allowThrottledSessionReply(lastFired, s2, 1200), true, '不同会话不受同会话节流影响')
-  assert.equal(allowThrottledSessionReply(lastFired, s1, 1800), true, '满 800ms 后允许再次发射')
+  // 8. 接收确认必须匹配该请求，执行失败不能撤销已接收的事实。
+  assert.equal(fleet.getPromptDeliveryReceipt(key, 'req-1'), 'sent')
+  assert.equal(fleet.getPromptDeliveryReceipt(key, 'req-2'), 'sent')
+  assert.equal(fleet.getPromptDeliveryReceipt(key, 'other-request'), undefined)
+  assert.equal(fleet.getPromptDeliveryReceipt(key + '-other-session', 'req-1'), undefined)
+  fleet.handleWsEvent({ ...session, type: 'Failed', requestId: 'req-no-ack', error: 'not accepted' })
+  assert.equal(fleet.getPromptDeliveryReceipt(key, 'req-no-ack'), 'failed')
 
-  // 9. UniversePage.vue 正确接入回合结束触发、wsState/nodeOnline 保护、800ms 节流、暂停/不可见保护与 hitPop 脉冲
+  // 9. UniversePage.vue 接入回合结束触发，并保护断线、暂停和不可见状态。
   const fs = await import('node:fs')
   const pageSrc = fs.readFileSync(new URL('../src/pages/UniversePage.vue', import.meta.url), 'utf8')
   assert.equal(pageSrc.includes('diffNewAssistantMessageSessions'), false, '不应再使用基于消息 ID 集合差的旧触发器')
   assert.ok(pageSrc.includes('collectCompletedReplySessions('), '应接入基于回合结束信号的 collectCompletedReplySessions')
   assert.ok(pageSrc.includes("fleet.wsState !== 'online'"), '断线重连清理 runningBySession 时不得误发回复光弹')
-  assert.ok(pageSrc.includes('allowThrottledSessionReply(lastReplyBulletAt, sKey, now)'), '应对同一会话做 800ms 节流')
   assert.ok(pageSrc.includes('motionPaused.value || document.hidden'), '暂停动效或页面不可见时不发射回复光弹')
   assert.ok(pageSrc.includes('createReplyBullet(fromPt, bColor)'), '应通过 createReplyBullet 经 Core 中继发射回复光弹到 Client')
   assert.ok(pageSrc.includes('createRelayBullet(core.value, b.relay)'), '命中 Core 后应通过 createRelayBullet 发射第二段中继光弹')
@@ -4743,7 +4740,7 @@ test('Universe 回复光弹防误触：发送瞬间状态抖动（存在上一�
     '未通过时间边界校验时不得提前写入上一轮消息的去重键',
   )
 
-  // 2. 发送后 1500ms 窗口内（PROMPT_REPLY_GUARD_MS）同样跳过判定且不写去重键
+  // 2. 1500ms 内接受精确轮次，不接受缺少轮次 ID 的推断。
   assert.equal(PROMPT_REPLY_GUARD_MS, 1500)
   const lastPromptSentAt = new Map([[s1, 30_000]])
   assert.deepEqual(
@@ -4767,13 +4764,18 @@ test('Universe 回复光弹防误触：发送瞬间状态抖动（存在上一�
       },
       { now: 31_499, lastPromptSentAt },
     ),
-    [],
-    '发送后 1500ms 内应跳过回复判定',
+    [{ sessionKey: s1, turnKey: 'run:run-within-guard', reason: 'running-ended' }],
+    '发送窗口内也不得漏掉精确匹配的快回复',
   )
-  assert.equal(
-    tracker.firedTurnsBySession.get(s1)?.has('run:run-within-guard') ?? false,
-    false,
-    '发送窗口内跳过判定时不得写入去重键',
+  assert.equal(tracker.firedTurnsBySession.get(s1)?.has('run:run-within-guard'), true)
+  const anonymous = createReplyTurnTracker()
+  const tentative = { role: 'assistant', streaming: true, createdAt: 30_200 }
+  const options = { now: 30_500, lastPromptSentAt }
+  collectCompletedReplySessions(anonymous, {}, { [s1]: [tentative] }, options)
+  assert.deepEqual(
+    collectCompletedReplySessions(anonymous, {}, { [s1]: [{ ...tentative, streaming: false }] }, options),
+    [],
+    '发送窗口内不应根据无轮次 ID 的消息推断完成',
   )
 
   // 3. 确认 UniversePage.vue 正确接入 lastPromptSentAt
@@ -4782,7 +4784,7 @@ test('Universe 回复光弹防误触：发送瞬间状态抖动（存在上一�
   assert.ok(pageSrc.includes('const lastPromptSentAt = new Map<string, number>()'), 'UniversePage 应维护 lastPromptSentAt')
   assert.ok(pageSrc.includes('lastPromptSentAt.set(sKey, Date.now())'), '发送/重试成功后应写入 lastPromptSentAt')
   assert.ok(pageSrc.includes('{ now, lastPromptSentAt }'), '回复判定应传入 lastPromptSentAt')
-  assert.ok(pageSrc.includes('now - sentAt < PROMPT_REPLY_GUARD_MS'), '回复判定应跳过 1500ms 发送窗口内的会话')
+  assert.ok(pageSrc.includes('getPromptDeliveryReceipt(trace.sessionKey, trace.requestId)'), '命中只查看对应请求的接收状态')
 })
 
 test('Universe 回复光弹防误触：真正的回合结束（assistant createdAt 晚于回合开始）精确发 1 条 reply', () => {

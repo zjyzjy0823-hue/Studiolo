@@ -200,9 +200,8 @@ export interface TracerBullet {
   speed: number
   outbox: boolean
   stalled: boolean
-  /** 离线恢复上线时的蓄力二次点火倒计时（>0 时短暂蓄力微缩再爆发） */
+  /** 收到接收确认后，悬停光弹的二次点火倒计时 */
   reigniteT: number
-  stalledBasePt?: { x: number; y: number }
   trail: Array<{ x: number; y: number }>
 }
 
@@ -238,7 +237,6 @@ export const MOON_RADIUS = { running: 14.5, idle: 21.5 } as const
 export const RUN_RING_COLOR = '#34ee9f'
 export const SESSION_WINDOW = 24 * 60 * 60 * 1000
 export const RUN_WINDOW = 30 * 60 * 1000
-export const REPLY_BULLET_THROTTLE_MS = 800
 export const PROMPT_REPLY_GUARD_MS = 1500
 export const PLANET_TITLE_MAX_WIDTH = 20
 
@@ -396,7 +394,7 @@ function findAssistantForRun(
     const m = messages[i]
     if (
       m.role === 'assistant'
-      && (!m.runId || m.runId === runId)
+      && !m.runId && !m.requestId
       && hasCreatedAtAtLeast(m, minCreatedAt)
     ) {
       return m
@@ -439,7 +437,7 @@ function findStreamingAssistantTurnKey(
  *    且必须匹配到 `createdAt >= turnStartedAtByRun.get(runId)` 的已收敛 assistant 消息；
  * 2. 兜底：assistant 消息 `streaming` 从 true 变为 false（无 error / interrupted）。
  *
- * 发送后短时间窗口（默认 1500ms）内跳过该会话的回复完成判定；
+ * 发送后短时间窗口仅限制无 runId/requestId 的推断，不压掉已精确识别的快回复；
  * 同一轮次通过 turnId（`run:<runId>` / `req:<requestId>` / `ts:<createdAt>`）去重，
  * 且仅在通过所有检查真正判定为完成时才写入去重键，保证一轮严格只发一次。
  */
@@ -491,9 +489,7 @@ export function collectCompletedReplySessions(
     if (options.seedOnly) continue
 
     const sentAt = options.lastPromptSentAt?.get(sKey)
-    if (sentAt !== undefined && now - sentAt < promptSendGuardMs) {
-      continue
-    }
+    const withinSendGuard = sentAt !== undefined && now - sentAt < promptSendGuardMs
 
     let firedThisSession = false
 
@@ -504,7 +500,7 @@ export function collectCompletedReplySessions(
         startedAt = now
         recordTurnStartedAt(tracker.turnStartedAtByRun, prevRunId, startedAt)
       }
-      const matched = findAssistantForRun(messages, prevRunId, nextRunId === undefined, startedAt)
+      const matched = findAssistantForRun(messages, prevRunId, nextRunId === undefined && !withinSendGuard, startedAt)
       const failedOrCanceled = Boolean(matched?.error || matched?.interrupted)
       const stillStreaming = Boolean(matched?.streaming)
       if (matched && !failedOrCanceled && !stillStreaming) {
@@ -520,7 +516,8 @@ export function collectCompletedReplySessions(
     }
 
     // 信号 2（兜底信号）：assistant 消息 streaming 从 true 变为 false
-    if (!firedThisSession && prevStreamingTurnKey && prevStreamingTurnKey !== nextStreamingTurnKey) {
+    if (!firedThisSession && prevStreamingTurnKey && prevStreamingTurnKey !== nextStreamingTurnKey
+      && (!withinSendGuard || !prevStreamingTurnKey.startsWith('ts:'))) {
       const matched = findAssistantForTurnKey(messages, prevStreamingTurnKey)
       const runStartedAt = matched?.runId ? tracker.turnStartedAtByRun.get(matched.runId) : undefined
       const meetsTimeBoundary = runStartedAt === undefined || hasCreatedAtAtLeast(matched, runStartedAt)
@@ -542,22 +539,6 @@ export function collectCompletedReplySessions(
   }
 
   return triggers
-}
-
-/**
- * 同一会话在节流窗口内最多发射一次回复光弹。
- * 允许发射时记录时间戳并返回 true，否则返回 false。
- */
-export function allowThrottledSessionReply(
-  lastFiredAtBySession: Map<string, number>,
-  sessionKey: string,
-  now: number,
-  throttleMs = REPLY_BULLET_THROTTLE_MS,
-): boolean {
-  const lastFired = lastFiredAtBySession.get(sessionKey)
-  if (lastFired !== undefined && now - lastFired < throttleMs) return false
-  lastFiredAtBySession.set(sessionKey, now)
-  return true
 }
 
 function timeInMilliseconds(value: number | string | undefined): number {

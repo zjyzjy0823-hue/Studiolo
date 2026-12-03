@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { ApiError } from '../api/client'
 import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
@@ -9,11 +9,9 @@ import { sessionKey, useFleetStore } from '../stores/fleet'
 import type { AdapterProvider, ChatMessage } from '../types/fleet'
 import { getDebrisArcPillRect, hitDebrisArc, type ArcGeometry } from '../components/universe/nebulaArc'
 import {
-  PROMPT_REPLY_GUARD_MS,
   RUN_WINDOW,
   SESSION_WINDOW,
   advanceTracerBullet,
-  allowThrottledSessionReply,
   buildLiveFleetUniverse,
   bulletEase,
   collectCompletedReplySessions,
@@ -23,6 +21,7 @@ import {
   createReplyBullet,
   createReplyTurnTracker,
   createTracerBullet,
+  extractAssistantTurnKey,
   getMoonPosition,
   getPlanetPosition,
   getProviderColor,
@@ -130,7 +129,6 @@ const SESSION_SEND_CONFIRM_TIMEOUT_MS = 20_000
 const sessionSendStates = reactive(new Map<string, SessionSendFeedback>())
 const sessionSendTimers = new Map<string, number>()
 const replyTurnTracker = createReplyTurnTracker()
-const lastReplyBulletAt = new Map<string, number>()
 const lastPromptSentAt = new Map<string, number>()
 const planetTitleVisibility = new Map<string, number>()
 const highlightedTaskKey = ref('')
@@ -171,6 +169,9 @@ const core = ref<CoreHub>({
   pulse: 0, recoilX: 0, recoilY: 0, muzzleFlash: 0, hoverScale: 1,
 })
 const bullets: TracerBullet[] = []
+type PromptTracer = { sessionKey: string; requestId: string; expiresAt: number; returnAfterImpact?: boolean }
+const promptTracers = new WeakMap<TracerBullet, PromptTracer>()
+const PROMPT_TRACER_HOLD_PROGRESS = 0.72
 const ripples: UniverseRipple[] = []
 const sparks: UniverseSpark[] = []
 
@@ -665,16 +666,22 @@ watch(
       { now, lastPromptSentAt },
     )
     if (!completedTurns.length || motionPaused.value || document.hidden) return
-    for (const { sessionKey: sKey } of completedTurns) {
-      const sentAt = lastPromptSentAt.get(sKey)
-      if (sentAt !== undefined && now - sentAt < PROMPT_REPLY_GUARD_MS) continue
-      if (!fleet.sessionsByKey[sKey] || fleet.interruptedBySession[sKey]) continue
+    for (const { sessionKey: sKey, turnKey } of completedTurns) {
+      if (!fleet.sessionsByKey[sKey]) continue
       const planet = planets.value.find(p => p.kind !== 'run' && p.realSessionKey === sKey)
       if (!planet) continue
       const nodeOnline = fleet.nodes.find(n => n.id === planet.starId)?.status === 'online'
       if (!nodeOnline) continue
-      if (!allowThrottledSessionReply(lastReplyBulletAt, sKey, now)) continue
-      fireReplyVisuals(planet)
+      const requestId = [...(fleet.messagesBySession[sKey] ?? [])].reverse().find(m => m.role === 'assistant'
+        && (extractAssistantTurnKey(m) === turnKey
+          || (m.requestId && `run:${m.requestId}` === turnKey)))?.requestId
+      const outgoing = requestId && bullets.find(b => {
+        const trace = promptTracers.get(b)
+        return trace?.sessionKey === sKey && trace.requestId === requestId
+      })
+      const trace = outgoing ? promptTracers.get(outgoing) : undefined
+      if (trace) trace.returnAfterImpact = true
+      else fireReplyVisuals(planet)
     }
   },
 )
@@ -1217,7 +1224,7 @@ function startSessionSendPending(
   sessionSendTimers.set(sKey, timer)
 }
 
-function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: string) {
+function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: string, requestId: string) {
   if (import.meta.env.DEV) {
     ;(window as any).__uniDebug.fireEntered++
   }
@@ -1227,10 +1234,21 @@ function firePromptVisuals(planet: UniversePlanet, star: UniverseStar, text: str
     }
     return
   }
+  if (!planet.realSessionKey) return
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const trace = promptTracers.get(bullets[i])
+    if (trace?.sessionKey === planet.realSessionKey && trace.requestId === requestId) bullets.splice(i, 1)
+  }
   const bColor = star.online ? providerColor(planet.provider) : palette.warn
   client.value.pulse = 1
   applyMuzzleRecoil('client', core.value, bColor)
-  bullets.push(createPromptBullet(client.value, planet.id, bColor, text, star.online))
+  const bullet = createPromptBullet(client.value, planet.id, bColor, text, star.online)
+  promptTracers.set(bullet, {
+    sessionKey: planet.realSessionKey,
+    requestId,
+    expiresAt: Date.now() + SESSION_SEND_CONFIRM_TIMEOUT_MS,
+  })
+  bullets.push(bullet)
   if (import.meta.env.DEV) {
     ;(window as any).__uniDebug.pushes++
   }
@@ -1241,10 +1259,9 @@ function fireReplyVisuals(planet: UniversePlanet) {
   const fromPt = getPlanetPosition(stars.value, planet)
   const bColor = providerColor(planet.provider)
   const star = stars.value.find(s => s.id === planet.starId)
-  if (star?.online) {
-    planet.hitPop = 1
-    applyMuzzleRecoil(planet, core.value, bColor)
-  }
+  if (!star?.online) return
+  planet.hitPop = 1
+  applyMuzzleRecoil(planet, core.value, bColor)
   spawnRipple(fromPt.x, fromPt.y, bColor, 18)
   bullets.push(createReplyBullet(fromPt, bColor))
 }
@@ -1342,9 +1359,11 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
   const baselineMsgIds = new Set((fleet.messagesBySession[sKey] ?? []).map(m => m.id))
   const baselineRunningId = fleet.runningBySession[sKey]
   startSessionSendPending(sKey, text, baselineMsgIds, baselineRunningId)
+  const route = fleet.coreWorkspaceRoute
+  let requestId: string | undefined
 
   try {
-    await fleet.sendPromptToSpecificSession(sKey, text)
+    requestId = await fleet.sendPromptToSpecificSession(sKey, text)
   } catch (error) {
     if (!mounted) {
       if (import.meta.env.DEV) {
@@ -1361,26 +1380,18 @@ async function sendMessageToPlanet(planet: UniversePlanet, text: string) {
     }
     return
   }
-  if (!mounted) {
-    if (import.meta.env.DEV) {
-      ;(window as any).__uniDebug.sendRejected.push('unmounted-after-send')
-    }
-    return
-  }
+  if (!mounted || fleet.coreWorkspaceRoute !== route || !requestId) return
 
   lastPromptSentAt.set(sKey, Date.now())
 
-  const newUserMsg = [...(fleet.messagesBySession[sKey] ?? [])]
-    .reverse()
-    .find(m => m.role === 'user' && !baselineMsgIds.has(m.id))
   const current = sessionSendStates.get(sKey)
-  if (current?.status === 'pending' && newUserMsg?.requestId) {
-    current.requestId = newUserMsg.requestId
+  if (current?.status === 'pending' && toRaw(current.baselineMsgIds) === baselineMsgIds) {
+    current.requestId = requestId
   }
 
   const targetPlanet = planets.value.find(p => p.realSessionKey === sKey) ?? planet
   const targetStar = stars.value.find(s => s.id === targetPlanet.starId) ?? star
-  firePromptVisuals(targetPlanet, targetStar, text)
+  firePromptVisuals(targetPlanet, targetStar, text, requestId)
   bumpUi()
   reconcileSessionSendState(sKey)
   if (sessionSendStates.get(sKey)?.status !== 'failed') {
@@ -1402,7 +1413,7 @@ function retrySessionSend(planet: UniversePlanet) {
     startSessionSendPending(sKey, state.text, baselineMsgIds, baselineRunningId, state.requestId)
     fleet.retryOutboxPrompt(state.requestId)
     lastPromptSentAt.set(sKey, Date.now())
-    firePromptVisuals(planet, star, state.text)
+    firePromptVisuals(planet, star, state.text, state.requestId)
     bumpUi()
     reconcileSessionSendState(sKey)
     if (sessionSendStates.get(sKey)?.status !== 'failed') {
@@ -1454,7 +1465,10 @@ function onBulletHit(b: TracerBullet) {
         if (tp) nextTo = getPlanetPosition(stars.value, tp)
       }
       applyMuzzleRecoil('core', nextTo, b.relay.color)
-      bullets.push(createRelayBullet(core.value, b.relay))
+      const relay = createRelayBullet(core.value, b.relay)
+      const trace = promptTracers.get(b)
+      if (trace) promptTracers.set(relay, trace)
+      bullets.push(relay)
     }
     return
   }
@@ -1471,6 +1485,7 @@ function onBulletHit(b: TracerBullet) {
   p.hitPop = 1
   spawnRipple(pp.x, pp.y, b.color, 20)
   emitImpactSparks(pp.x, pp.y, pp.x - tail.x, pp.y - tail.y, b.color, 5)
+  if (promptTracers.get(b)?.returnAfterImpact) fireReplyVisuals(p)
 }
 
 function recallMoon(planet: UniversePlanet, moonId: string) {
@@ -2183,18 +2198,25 @@ function tick(now: number) {
         continue
       }
 
-      if (b.outbox) {
-        const tp = planets.value.find(p => p.id === b.toPlanetId)
-        const st = tp ? stars.value.find(s => s.id === tp.starId) : undefined
-        if (st && !st.online && b.u >= 0.72) {
-          if (!b.stalled) {
-            b.stalled = true
-            b.stalledBasePt = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
-          }
-          if (b.stalledBasePt) {
-            const drift = Math.sin(clock * 3.2) * 1.6
-            b.trail = [{ x: b.stalledBasePt.x + drift, y: b.stalledBasePt.y + drift * 0.5 }]
-          }
+      const trace = promptTracers.get(b)
+      if (trace) {
+        const receipt = fleet.getPromptDeliveryReceipt(trace.sessionKey, trace.requestId)
+        const pending = receipt !== 'sent'
+        if (receipt === 'failed' || receipt === 'unknown' || (pending && (
+          Date.now() >= trace.expiresAt
+          || (!fleet.outbox.some(item => item.id === trace.requestId && item.sessionKey === trace.sessionKey)
+            && !(fleet.messagesBySession[trace.sessionKey] ?? []).some(m => m.role === 'user' && m.requestId === trace.requestId))
+        ))) {
+          bullets.splice(i, 1)
+          continue
+        }
+
+        if (!b.toCore && pending && b.u + b.speed * dt >= PROMPT_TRACER_HOLD_PROGRESS) {
+          b.u = PROMPT_TRACER_HOLD_PROGRESS
+          b.stalled = true
+          const point = parabolaPoint(b.fromPt, toPt, b.bend, bulletEase(b.u))
+          const drift = Math.sin(clock * 3.2) * 1.6
+          b.trail = [{ x: point.x + drift, y: point.y + drift * 0.5 }]
           continue
         }
         if (b.stalled) {
@@ -2364,8 +2386,8 @@ watch(() => fleet.coreWorkspaceRoute, () => {
   submittedGates.clear()
   clearAllSessionGateStates()
   clearAllSessionSendStates()
+  bullets.length = 0
   resetReplyTurnTracker(replyTurnTracker)
-  lastReplyBulletAt.clear()
   lastPromptSentAt.clear()
   seedReplyTurnTracker()
   planetTitleVisibility.clear()
@@ -2400,7 +2422,6 @@ onUnmounted(() => {
   clearAllSessionGateStates()
   clearAllSessionSendStates()
   resetReplyTurnTracker(replyTurnTracker)
-  lastReplyBulletAt.clear()
   lastPromptSentAt.clear()
   planetTitleVisibility.clear()
   clearHighlightedTask()

@@ -518,6 +518,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       : 'auto',
   )
   const pendingOutboxWrites = new Set<string>()
+  // Exact delivery receipts are separate from the chat row's legacy matching fallbacks.
+  const promptDeliveryReceipts = new Map<string, NonNullable<ChatMessage['delivery']>>()
+  const MAX_PROMPT_DELIVERY_RECEIPTS = 256
   const transmittingOutbox = shallowReactive(new Map<string, { startedAt: number; timer?: ReturnType<typeof setTimeout> }>())
   const uploadingPromptIds = shallowReactive(new Set<string>())
   const deliveredOutbox = new Map<string, FleetOutboxItem>()
@@ -900,6 +903,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     outbox.value = []
     pendingOutboxWrites.clear()
     transmittingOutbox.clear()
+    promptDeliveryReceipts.clear()
     uploadingPromptIds.clear()
     deliveredOutbox.clear()
     cachedHistoryKeys.clear()
@@ -1796,12 +1800,30 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     messagesBySession.value = { ...messagesBySession.value, [sKey]: next }
   }
 
+  function getPromptDeliveryReceipt(sKey: string, requestId: string) {
+    return promptDeliveryReceipts.get(`${sKey}::${requestId}`)
+  }
+
+  function rememberPromptDelivery(sKey: string, requestId: string, delivery: NonNullable<ChatMessage['delivery']>) {
+    const receiptKey = `${sKey}::${requestId}`
+    // A later execution failure cannot undo a receipt. Explicit retry starts a new attempt.
+    if (getPromptDeliveryReceipt(sKey, requestId) !== 'sent' || delivery === 'sending') {
+      promptDeliveryReceipts.delete(receiptKey)
+      promptDeliveryReceipts.set(receiptKey, delivery)
+      if (promptDeliveryReceipts.size > MAX_PROMPT_DELIVERY_RECEIPTS) {
+        const oldest = promptDeliveryReceipts.keys().next().value
+        if (oldest !== undefined) promptDeliveryReceipts.delete(oldest)
+      }
+    }
+  }
+
   function updatePromptDelivery(
     sKey: string,
     requestId: string,
     delivery: 'sent' | 'failed' | 'unknown' | 'sending',
     options?: { commandId?: string; text?: string; at?: number },
   ) {
+    rememberPromptDelivery(sKey, requestId, delivery)
     const rows = messagesBySession.value[sKey] ?? []
     let index = rows.findIndex(row => row.role === 'user' && (row.requestId === requestId || row.id === `user-${requestId}`))
     if (index === -1 && options?.commandId) {
@@ -2975,6 +2997,11 @@ const useFleetStoreInternal = defineStore('fleet', () => {
       })
 
       if (delivered) {
+        // A relay may report the original ID as commandId instead of requestId.
+        // Only an exact ID match, not the chat text fallback, is a tracer receipt.
+        if (commandId === delivered.id && commandId !== requestId) {
+          rememberPromptDelivery(sKey, delivered.id, 'sent')
+        }
         deliveredOutbox.set(rid, delivered)
         void removeOutboxPrompt(delivered)
       }
@@ -4922,6 +4949,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     // 进内存队列，重连后自动重投（同一 requestId，幂等）
     outbox.value = [...outbox.value, item].sort((left, right) => left.createdAt - right.createdAt)
     void flushOutbox()
+    return id
   }
 
   async function sendPrompt(text: string, files: File[] = [], options?: RunOptions) {
@@ -6329,6 +6357,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     snapshotRestorePending,
     snapshotRestoreVersion,
     sendPromptToSpecificSession,
+    getPromptDeliveryReceipt,
     sendPrompt,
     enqueuePrompt,
     removeQueuedPrompt,
