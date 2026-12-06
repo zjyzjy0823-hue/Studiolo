@@ -50,7 +50,6 @@ npm run build                                                   # 构建
 新增测试至少覆盖：
 - `inbox_preview`：允许 roots 内非 inbox 文件、拒绝 roots 外、**节点 allowedRoots 为空时必须 404**、50 MiB 边界、HTML/SVG 响应带 CSP sandbox
 - `media_policy.is_sensitive_path`：`.env`/`*.pem`/`secrets/` 命中
-- 前端 `mediaPreviewPolicy`：后缀→模式映射、HTML 走 html-sandbox、zip 走 download-only
 
 ## 交付格式
 1. 改动文件清单（每个文件的 `文件:行号` 与一句话说明）
@@ -61,4 +60,3 @@ npm run build                                                   # 构建
 ## 硬性禁止
 - **不要 `git commit` / `git add` / push**
 - 不要为了让测试变绿而删测试或放宽断言
-- 不要把 50 MiB 文件读进内存

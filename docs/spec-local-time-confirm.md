@@ -60,12 +60,7 @@ assert.equal(result.writes.length, 2)   // profile 一次 + reset 一次
 
 ## 验收（自己跑，回贴真实输出）
 
-1. `npm run test:local-time` —— 必须 13/13 全绿
-2. 依次跑完所有前端测试脚本，把每个脚本的 pass/fail 贴回来：
-   `npm run test:timestamps`、`test:font-scale`、`test:worklog`、`test:automation`、`test:outbox`、`test:local-time`、`test:core-sync`、`test:fleet`、`test:space-crypto`、`test:theme-engine`、`test:scheduler`、`test:desktop`、`test:data-bounded-reads`、`test:attachment`、`test:downloads`、`test:downloads-view`、`test:cors`、`test:streaming`、`test:updater`、`test:updater-android`
-   - 已知既有失败：`test:updater-android` 用例 7（`make-latest-json` 结构）在 main 基线上同样失败，**不算你引入的**，如实报告即可
-   - 若出现其它失败，先判断是不是你的改动引起，再修
-3. `git status --short`：只应出现 `tests/local-time.test.mjs`（外加未跟踪的 node_modules）
+- `git status --short`：只应出现 `tests/local-time.test.mjs`（外加未跟踪的 node_modules）
 
 ## 不要做
 

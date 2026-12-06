@@ -96,21 +96,8 @@ export async function openSavedDownload(record: { name: string; displayPath?: st
 
 接入：`DownloadHistory.vue` 行点击 → `openSavedDownload(record)`；`InlineAttachmentCard` 已下载（✓）状态点击同样调用。
 
-## 5. 测试
+## 5. 验收
 
-新增 `tests/download-progress.test.mjs`（顶层 test 块）：
-
-1. `percentOf(0, 1000) === 0`、`percentOf(500, 1000) === 50`、`percentOf(1000,1000) === 100`
-2. 超出范围钳制：`percentOf(2000,1000) === 100`、`percentOf(-5,1000) === 0`
-3. 未知总长：`percentOf(123, null) === null`、`percentOf(123, 0) === null`
-4. 进度 store：set → 订阅者收到；clear → 收到 undefined；重复 set 相同值不重复通知
-5. 节流函数（若抽成纯函数 `shouldReport(now, lastAt)`）：间隔 < 100ms 不报，≥100ms 报
-
-`package.json` 增加 `test:downloads`。
-
-## 6. 验收
-
-- `npm run test:downloads`、`test:fleet`、`test:timestamps`、`test:cors` 全绿；`npx vue-tsc --noEmit` 0 报错
 - `node scripts/android-prepare.mjs` 成功（把 Kotlin 源同步到 gen）
 - 交付说明必须给出：改动文件清单 + `android_open_download` 在 `lib.rs` 的注册行号 + Kotlin `openDownload` 的行号
 - 不 commit
