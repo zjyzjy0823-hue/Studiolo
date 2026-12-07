@@ -4,6 +4,7 @@
   "version": "0.9.19",
   "type": "module",
   "scripts": {
+    "test": "node scripts/test-registered.mjs",
     "test:timestamps": "node --experimental-strip-types --test tests/timestamps.test.mjs",
     "test:font-scale": "node --test tests/font-scale.test.mjs",
     "test:worklog": "node --experimental-strip-types --test tests/worklog-grouping.test.mjs",

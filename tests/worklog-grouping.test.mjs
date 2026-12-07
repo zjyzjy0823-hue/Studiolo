@@ -290,3 +290,52 @@ test('明确关联的续跑保持原卡 key，并恢复折叠工作行', () => {
   }
   assert.equal(groupThreadTurns([initial, userC, { ...completed, episodeId: undefined }]).length, 3)
 })
+
+const auditRow = (id, overrides = {}) => ({
+  id, role: 'assistant', nodeId: 'n1', provider: 'hermes', createdAt: 1, text: id,
+  ...overrides,
+})
+
+test('续跑链接按节点和提供方隔离，即使三轮共用同一个 runId', () => {
+  const start = (id, overrides) => auditRow(id, { runId: 'same', ...overrides })
+  const completion = (id, overrides) => auditRow(id, { runId: 'resume-' + id, episodeId: 'same', ...overrides })
+  const rows = groupThreadTurns([
+    start('host-a'), auditRow('next-ask', { role: 'user' }),
+    start('host-b', { nodeId: 'n2' }), start('host-c', { provider: 'codex' }),
+    completion('done-b', { nodeId: 'n2' }), completion('done-c', { provider: 'codex' }),
+    completion('done-a'),
+  ])
+  assert.deepEqual(rows.map(row => row.memberIds), [
+    ['host-a', 'done-a'], ['next-ask'], ['host-b', 'done-b'], ['host-c', 'done-c'],
+  ])
+})
+
+test('操作卡单独保留，但不会清除后续正常完成事件的原卡归属', () => {
+  const continuation = (id, overrides) => auditRow(id, { runId: id, episodeId: 'launch', ...overrides })
+  const rows = groupThreadTurns([
+    auditRow('origin', { runId: 'launch' }), auditRow('later-user', { role: 'user' }),
+    continuation('error', { error: 'must remain actionable' }),
+    continuation('approval', { approvals: [{ decision: 'pending' }] }),
+    continuation('form', { forms: [{ id: 'fill-in' }] }),
+    continuation('interrupted', { interrupted: true }), continuation('normal'),
+  ])
+  assert.deepEqual(rows.map(row => row.memberIds), [
+    ['origin', 'normal'], ['later-user'], ['error'], ['approval'], ['form'], ['interrupted'],
+  ])
+  assert.equal(rows[2].msg.error, 'must remain actionable')
+  assert.equal(rows[3].msg.approvals[0].decision, 'pending')
+  assert.equal(rows[4].msg.forms[0].id, 'fill-in')
+})
+
+test('18 个后台任务乱序完成、各续两次，锚点和成员都不串行', () => {
+  const ids = Array.from({ length: 18 }, (_, index) => String(index))
+  const initial = ids.flatMap(id => [
+    auditRow('ask-' + id, { role: 'user' }), auditRow('turn-' + id, { runId: 'run-' + id }),
+  ])
+  const order = [...ids.slice(5), ...ids.slice(0, 5)].reverse()
+  const complete = suffix => order.map(id => auditRow(suffix + id, { runId: suffix + id, episodeId: 'run-' + id }))
+  const rows = groupThreadTurns([...initial, ...complete('first-'), ...complete('second-')])
+  const members = rows.map(row => row.memberIds)
+  assert.deepEqual(members, ids.flatMap(id => [['ask-' + id], ['turn-' + id, 'first-' + id, 'second-' + id]]))
+  assert.equal(new Set(members.flat()).size, 72)
+})

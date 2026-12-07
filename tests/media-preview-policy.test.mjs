@@ -76,3 +76,52 @@ test('HTML 预览使用空 sandbox 和独立 CSP', () => {
   assert.match(thread, /default-src 'none'; img-src data: blob:/)
   assert.doesNotMatch(thread, /sandbox="[^"]*allow-scripts/)
 })
+
+test('未知长度流：恰好达到上限可用，超过内存阈值后转存，超总上限中止并清理', async t => {
+  const { MEDIA_MEMORY_MAX_BYTES: memory, PREVIEW_MAX_BYTES: limit } = await import('../src/services/mediaPreviewPolicy.ts')
+  assert.equal(limit, 50 * 1024 * 1024)
+  const part = new Uint8Array(1024 * 1024)
+  const writes = []
+  let aborted = 0, closed = 0, removed = 0, produced = 0, producedAtFirstWrite = 0
+  const file = {
+    createWritable: async () => ({
+      write: async chunk => {
+        if (!writes.length) producedAtFirstWrite = produced
+        writes.push(chunk.byteLength)
+      },
+      abort: async () => { aborted++ },
+      close: async () => { closed++ },
+    }),
+    getFile: async () => ({ size: writes.reduce((a, b) => a + b, 0), slice: (a, b) => ({ size: b - a }) }),
+  }
+  const directory = { getFileHandle: async () => file, removeEntry: async () => { removed++ } }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true, value: { storage: { getDirectory: async () => ({ getDirectoryHandle: async () => directory }) } },
+  })
+  t.after(() => original ? Object.defineProperty(globalThis, 'navigator', original) : delete globalThis.navigator)
+  function unknown(length) {
+    let bytes = 0
+    return new Response(new ReadableStream({ pull(controller) {
+      if (bytes === length) return controller.close()
+      const n = Math.min(part.length, length - bytes)
+      bytes += n
+      produced = bytes
+      controller.enqueue(part.subarray(0, n))
+    } }))
+  }
+  const small = await readMediaBlob(unknown(memory))
+  assert.equal(small.blob.size, memory)
+  assert.deepEqual(writes, [])
+  const exact = await readMediaBlob(unknown(limit))
+  assert.equal(exact.blob.size, limit)
+  assert.ok(producedAtFirstWrite <= memory + 2 * part.length, '首批落盘不能延迟到整份文件读完')
+  assert.equal(closed, 1)
+  exact.dispose()
+  assert.equal(removed, 1)
+  writes.length = 0
+  await assert.rejects(readMediaBlob(unknown(limit + 1)), /50 MiB/)
+  assert.equal(writes.reduce((a, b) => a + b, 0), limit)
+  assert.equal(aborted, 1)
+  assert.equal(removed, 2)
+})

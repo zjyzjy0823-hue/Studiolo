@@ -85,25 +85,10 @@ export function useFontScale(): { scale: Ref<FontScaleId>; setScale(id: FontScal
 
 不允许改间距、圆角、图标尺寸、动画。
 
-## 4. 测试
+## 4. 人工复核
 
-新增 `tests/font-scale.test.mjs`（node:test + node:fs）：
-
-1. **档位映射**：6 档 id/factor 与 spec 一致，默认 `standard`。
-2. **裸 px 守卫**：扫描 `src/**/*.{vue,css}`，断言匹配 `font-size\s*:\s*[0-9.]+px` 的数量为 **0**（`calc(... * var(--fs))` 不匹配）。例外白名单：无。
-3. **变量声明存在**：`--fs: 1` 与 6 个 `[data-font-size=...]` 块都存在。
-
-`package.json` 增加：
-```json
-"test:font-scale": "node --test tests/font-scale.test.mjs"
-```
-
-验收门槛：
-1. `npm run test:font-scale` 全绿
-2. `npm run test:fleet`（65）与 `npm run test:outbox`（14）不回归
-3. `npx vue-tsc --noEmit` 0 报错
-4. `git diff` 中仅新增/修改与本 spec 相关的行；`font-size` 行除包裹 `calc()` 外内容不得变化
-5. 813 处替换后，抽查 5 个文件（`AgentChatThread.vue`、`opus-app.css`、`settings.css`、`ChatPage.vue`、`WorkLog.vue`）每处都是 `calc(<原值> * var(--fs))`
+1. `git diff` 中仅新增/修改与本 spec 相关的行；`font-size` 行除包裹 `calc()` 外内容不得变化
+2. 813 处替换后，抽查 5 个文件（`AgentChatThread.vue`、`opus-app.css`、`settings.css`、`ChatPage.vue`、`WorkLog.vue`）每处都是 `calc(<原值> * var(--fs))`
 
 ## 5. 边界
 

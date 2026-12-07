@@ -400,3 +400,35 @@ test('12. 更新流：manifest.sha256 与下载字节一致 -> 正常走到 andr
   assert.equal(updater.state.value, 'ready')
   assert.equal(updater.error.value, null)
 })
+
+test('显式 APK 不得由目录里的正确版本掩盖，也不得匹配较长版号的前缀', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studiolo-explicit-apk-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const target = path.join(dir, 'Studiolo_1.2.3_arm64-release.apk')
+  const wrong = path.join(dir, 'Studiolo_1.2.30_arm64-release.apk')
+  fs.writeFileSync(target, 'right')
+  fs.writeFileSync(wrong, 'wrong')
+  const options = { version: '1.2.3', baseUrl: 'https://example.invalid', releaseDir: dir }
+  assert.throws(() => generateAndroidManifest({ ...options, apk: wrong }), /1\.2\.30.*1\.2\.3/)
+  const manifest = generateAndroidManifest({ ...options, apk: target })
+  assert.equal(manifest.sha256, crypto.createHash('sha256').update('right').digest('hex'))
+})
+
+test('有摘要但无法计算时：提示校验失败，不写入、不调用安装器', async t => {
+  const apk = Uint8Array.of(1, 2, 3)
+  const hash = crypto.createHash('sha256').update(apk).digest('hex')
+  const calls = []
+  const digest = t.mock.method(globalThis.crypto.subtle, 'digest', async () => { throw new Error('digest unavailable') })
+  const getFeed = feedInvoke({ version: '1.0.1', url: 'https://example.invalid/new.apk', size: apk.length, sha256: hash })
+  const updater = createUpdater({
+    platform: 'android', isTauri: () => true, currentVersion: '1.0.0',
+    fetch: apkFetch(apk), invoke: (name, args) => { calls.push(name); return getFeed(name, args) },
+  })
+  await updater.check({ force: true })
+  assert.equal(updater.state.value, 'available')
+  await updater.install()
+  assert.equal(digest.mock.callCount(), 1)
+  assert.equal(updater.state.value, 'error')
+  assert.match(updater.error.value, /校验失败/)
+  assert.deepEqual(calls, ['android_fetch_text'])
+})

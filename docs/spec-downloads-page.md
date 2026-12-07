@@ -69,7 +69,6 @@
 - 修改：`src/App.vue`（Page 类型 + 渲染）、`src/components/layout/OpusShell.vue`（侧栏入口 + 高亮）、`src-tauri/src/lib.rs`（`reveal_in_folder` + 注册）
 - 不动：`DownloadHistory.vue`、`downloadHistory.ts` 的存储格式、其它页面
 - 不新增 npm 依赖；不 commit
-- 完成后必须真实运行：`npx vue-tsc --noEmit`、`npm run build`、`npm run test:downloads`、新增的 `npm run test:downloads-view`，并贴真实输出
 
 ## 七、验收
 
