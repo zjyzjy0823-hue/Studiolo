@@ -144,9 +144,14 @@ class Launch:
                 t = ack.get("ts")
                 valid = (req.get("nonce") == nonce and ack.get("nonce") == nonce
                          and type(ack.get("pid")) == int and ack["pid"] == pid
-                         and ack.get("idle") is True and ack.get("node_id") == self.l.node_id
+                         and ack.get("node_id") == self.l.node_id
                          and type(t) in (int, float) and math.isfinite(t) and 0 <= time.time() - t <= 8)
                 need(valid, "node_quiescence_unverified")
+                if ack.get("idle") is False and ack.get("blocker") == "external_gateway_drain_unsupported":
+                    # Only a fresh authenticated Node's negative ends the wait.
+                    # Untrusted, stale, malformed or conflicting fields are not proof.
+                    break
+                need(ack.get("idle") is True and "blocker" not in ack, "node_quiescence_unverified")
                 if after is not None:
                     beat = ack.get("last_heartbeat")
                     need(type(beat) in (float, int) and after < beat <= time.time() + 1, "node_heartbeat_pending")
@@ -160,3 +165,4 @@ class Launch:
                     raise Block("node_heartbeat_unverified" if after is not None else
                                 "node_busy_or_quiescence_unverified") from None
                 time.sleep(0.6)
+        raise Block("external_gateway_drain_unsupported")

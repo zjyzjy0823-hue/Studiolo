@@ -85,7 +85,11 @@ def _write(result, as_json):
         if result.get(key):
             print(("未通过：" if key == "blockers" else "提示：") + ", ".join(result[key]))
     if result.get("error") and not result.get("blockers"):
-        print("原因：" + str(result["error"]))
+        reason = result["error"]
+        if reason == "external_gateway_drain_unsupported":
+            print("原因：已启用的外部网关尚不能证明全部入口停止接单，未放行切换。")
+        else:
+            print("原因：" + str(reason))
 
 
 def main(argv=None):

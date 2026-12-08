@@ -33,7 +33,8 @@ from .adapters.codex import CodexAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.hermes_ws import HermesWsAdapter, ProviderError, ResumeTimeoutError
 from .adapters.jsonrpc import JsonRpcError
-from .adapters.opencode import OpenCodeOrchModelUnavailable
+from .adapters.openclaw import OpenClawAdapter
+from .adapters.opencode import OpenCodeAdapter, OpenCodeOrchModelUnavailable
 from .adapters.registry import build_adapter_registry
 from .alist_publish import LinkPublisher, PublishResult
 from .audit import audit_event
@@ -470,6 +471,17 @@ class AgentNodeDaemon:
             )
         self._register_external_event_handlers()
 
+    def _maintenance_unsupported_gateway(self) -> bool:
+        # Actual built-in adapter instances, not a name, external "idle" cache,
+        # provider reply, or a caller-supplied assertion.
+        return any(type(adapter) in (HermesWsAdapter, OpenCodeAdapter, OpenClawAdapter) or
+                   type(adapter) is HermesAdapter and (adapter.mode != "acp" or bool(adapter.serve_url))
+                   for adapter in self.adapters.values())
+
+    def _refresh_maintenance(self, heartbeat: float | None) -> None:
+        self._maintenance.refresh(self._maintenance_idle, self._maintenance_node_id, heartbeat,
+                                  unsupported_gateway=self._maintenance_unsupported_gateway())
+
     def _maintenance_idle(self) -> bool:
         # There is no provider-wide drain primitive for Hermes WS/gateway,
         # OpenCode, or OpenClaw. A cached empty list (or failed probe) is not
@@ -570,7 +582,7 @@ class AgentNodeDaemon:
 
     async def _maintenance_monitor(self):
         while True:
-            self._maintenance.refresh(self._maintenance_idle, self._maintenance_node_id, self._maintenance_heartbeat)
+            self._refresh_maintenance(self._maintenance_heartbeat)
             await asyncio.sleep(1)
 
     def _session_busy(self, key: tuple[str, str]) -> bool:
@@ -3057,7 +3069,7 @@ class AgentNodeDaemon:
             finally:
                 self._maintenance_heartbeat = None  # prior connection's sends cannot verify a reconnect
                 if self._maintenance:
-                    self._maintenance.refresh(self._maintenance_idle, self._maintenance_node_id, None)
+                    self._refresh_maintenance(None)
                 self._planner_connection = None
                 self.workspace_terminal_control.disconnect(ws)
                 if self._ws is ws:

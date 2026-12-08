@@ -130,7 +130,8 @@ class MaintenanceFence:
                 await send({'type': 'http.response.body', 'body': b'Node is in maintenance'})
         return guarded
 
-    def refresh(self, idle: Callable[[], bool], node_id: str | None, heartbeat: float | None) -> None:
+    def refresh(self, idle: Callable[[], bool], node_id: str | None, heartbeat: float | None,
+                *, unsupported_gateway: bool = False) -> None:
         """Only called in our event loop, with the last authenticated Core-issued identity."""
         try:
             with self._directory() as directory:
@@ -144,7 +145,11 @@ class MaintenanceFence:
                         self._wrote_ack = False
                     return
                 data = {'nonce': nonce, 'pid': os.getpid(), 'node_id': node_id, 'ts': time.time(),
-                        'idle': not self.uncertain and not self.operations and idle(), 'last_heartbeat': heartbeat}
+                        'idle': not unsupported_gateway and not self.uncertain and not self.operations and idle(),
+                        'last_heartbeat': heartbeat}
+                if unsupported_gateway:
+                    # Optionally explains a permanent negative; never adds a path to idle.
+                    data['blocker'] = 'external_gateway_drain_unsupported'
                 tmp = '.maintenance-' + secrets.token_hex(16)
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 try:

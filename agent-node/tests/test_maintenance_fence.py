@@ -204,6 +204,7 @@ def test_external_adapter_receipt_does_not_prove_gateway_drained(setup, provider
     adapter = (HermesWsAdapter((s.work,)) if provider == "hermes"
                else OpenCodeAdapter((s.work,), serve_url="http://127.0.0.1:1"))
     d = node(s, {provider: adapter})
+    d._maintenance_node_id = s.node_id
 
     class Wire:
         def __init__(self):
@@ -232,8 +233,10 @@ def test_external_adapter_receipt_does_not_prove_gateway_drained(setup, provider
         try:
             await asyncio.wait_for(started.wait(), 5)
             nonce = hold(s)
-            d._maintenance.refresh(d._maintenance_idle, s.node_id, time.time())
-            assert json.loads(s.ack.read_text())["idle"] is False
+            d._refresh_maintenance(time.time())
+            active_ack = json.loads(s.ack.read_text())
+            assert active_ack["idle"] is False
+            assert active_ack["blocker"] == "external_gateway_drain_unsupported"
             await d.handle_command(ws, prompt("second"), node_id=s.node_id)
             assert any(f["type"] == "Failed" and f.get("requestId") == "second"
                        and f.get("code") == "node_maintenance" for f in ws.frames)
@@ -247,10 +250,11 @@ def test_external_adapter_receipt_does_not_prove_gateway_drained(setup, provider
             # A completed Node receipt is not proof that another gateway entry
             # cannot have work. Losing fresh evidence also cannot create proof.
             for heartbeat in (time.time(), None):
-                d._maintenance.refresh(d._maintenance_idle, s.node_id, heartbeat)
+                d._refresh_maintenance(heartbeat)
                 ack = json.loads(s.ack.read_text())
                 assert ack["nonce"] == nonce and ack["idle"] is False
                 assert ack["last_heartbeat"] == heartbeat
+                assert ack["blocker"] == "external_gateway_drain_unsupported"
         finally:
             finish.set()
             if not first.done():
