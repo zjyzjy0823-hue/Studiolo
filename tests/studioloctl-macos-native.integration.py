@@ -88,17 +88,21 @@ class NativeObservation(unittest.TestCase):
             for revision, claimed, actual in ((old, "1.0.0", "1.0.0"), (bad, "1.0.1", "0.0.1")):
                 rel = ctl / "releases" / revision
                 for file, body in {
-                    "backend/qa_core.py": """from http.server import BaseHTTPRequestHandler, HTTPServer
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(PAYLOAD)
-    def log_message(self, *_):
-        pass
-HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
-""".replace("PAYLOAD", repr(json.dumps({"service": "studiolo", "status": "ok",
-                                                                  "version": actual}).encode())),
+                    "backend/qa_core.pl": r"""use strict;
+use warnings;
+use IO::Socket::INET;
+my $listener = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 8000,
+                                    Proto => 'tcp', Listen => 8, ReuseAddr => 1)
+    or die "failed to create fixture listener: $!";
+my $payload = 'PAYLOAD';
+while (my $client = $listener->accept()) {
+    $client->autoflush(1);
+    while (defined(my $line = <$client>)) { last if $line =~ /^\r?$/; }
+    print {$client} "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  . length($payload) . "\r\nConnection: close\r\n\r\n" . $payload;
+    close($client);
+}
+""".replace("PAYLOAD", json.dumps({"service": "studiolo", "status": "ok", "version": actual})),
                     "backend/migrations/versions/base.py": "revision='qa_base'\ndown_revision=None\n",
                     "agent-node/qa_marker": "no real provider",
                 }.items():
@@ -130,7 +134,7 @@ HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
                 plist = layout.plist("core")
                 plist.parent.mkdir(parents=True)
                 plist.write_bytes(plistlib.dumps({"Label": label,
-                    "ProgramArguments": [sys.executable, "-B", "-S", "qa_core.py"],
+                    "ProgramArguments": ["/usr/bin/perl", "qa_core.pl"],
                     "WorkingDirectory": str(pointer/"backend"), "RunAtLoad": True, "KeepAlive": True,
                     "StandardErrorPath": str(home / "qa-core.stderr")}))
                 plist.chmod(0o600)
