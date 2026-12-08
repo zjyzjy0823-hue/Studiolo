@@ -1,0 +1,66 @@
+name: Attach verified Android APK to existing 0.9.22 release
+on:
+  push:
+    branches: ["ops/android-asset-v0922-20261209"]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'zjyzjy0823-hue/Studiolo' && github.ref == 'refs/heads/ops/android-asset-v0922-20261209'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zjyzjy0823-hue/Studiolo
+      VERSION_TAG: windows-v0.9.22
+      VERSION_COMMIT: fee3f912a3078cb870ae4a05142d28c2676b3fc4
+      RELEASE_ID: '473593182'
+      ARTIFACT_ID: '16158328553'
+      RUN_ID: '48041825968'
+      ARCHIVE_SHA: f951b6360c4ed898c882af1748855475d6e2ecf1180af73759b4a5cfeb272350
+      APK_SHA: 1b84fe3a5bb975186b01b4a45e8c432fa8629be536aeb7506897438c0f99407c
+      APK_NAME: Studiolo_0.9.22_arm64-release.apk
+    steps:
+      - name: Verify the existing release and exact CI artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION_TAG")
+          jq -e '.object.type == "tag"' <<<"$ref" >/dev/null
+          annotated=$(jq -r '.object.sha' <<<"$ref")
+          gh api "repos/$GH_REPO/git/tags/$annotated" |
+            jq -e --arg c "$VERSION_COMMIT" '.object.sha == $c and .object.type == "commit"' >/dev/null
+          gh api "repos/$GH_REPO/releases/tags/$VERSION_TAG" |
+            jq -e --arg id "$RELEASE_ID" --arg t "$VERSION_TAG" \
+              '(.id|tostring)==$id and .tag_name==$t and .draft==false and .prerelease==false and .immutable!=true' >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" |
+            jq -e --arg c "$VERSION_COMMIT" '.head_sha == $c and .head_branch == "main" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg c "$VERSION_COMMIT" --arg r "$RUN_ID" --arg d "sha256:$ARCHIVE_SHA" \
+              '.name=="studiolo-android-arm64-release" and .expired==false and .digest==$d and .workflow_run.head_sha==$c and (.workflow_run.id|tostring)==$r' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/verified-android.zip"
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$RUNNER_TEMP/verified-android.zip" | sha256sum -c
+          unzip -p "$RUNNER_TEMP/verified-android.zip" universal/release/app-universal-release.apk > "$RUNNER_TEMP/$APK_NAME"
+          printf '%s  %s\n' "$APK_SHA" "$RUNNER_TEMP/$APK_NAME" | sha256sum -c
+      - name: Add exactly one file without replacing any release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          list_assets() { gh api --paginate "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" | jq -s 'add'; }
+          found=$(list_assets | jq -c --arg n "$APK_NAME" '[.[]|select(.name==$n)]')
+          if jq -e 'length == 0' <<<"$found" >/dev/null; then
+            gh release upload "$VERSION_TAG" "$RUNNER_TEMP/$APK_NAME" --repo "$GH_REPO"
+          elif ! jq -e --arg d "sha256:$APK_SHA" 'length==1 and .[0].digest==$d and .[0].state=="uploaded"' <<<"$found" >/dev/null; then
+            echo 'A different file already uses this name; refusing replacement.'
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5; do
+            if list_assets | jq -e --arg n "$APK_NAME" --arg d "sha256:$APK_SHA" \
+              '([.[]|select(.name==$n)] | length==1 and .[0].digest==$d and .[0].state=="uploaded")' >/dev/null; then
+              echo 'Verified the GitHub Release exposes the exact signed Android APK.'
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
