@@ -1,4 +1,5 @@
 """Hosted rehearsal: one unique user launchd job, no installed service or credentials."""
+import http.client
 import json
 import os
 from pathlib import Path
@@ -130,7 +131,8 @@ HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
                 plist.parent.mkdir(parents=True)
                 plist.write_bytes(plistlib.dumps({"Label": label,
                     "ProgramArguments": [sys.executable, "-B", "-S", "qa_core.py"],
-                    "WorkingDirectory": str(pointer/"backend"), "RunAtLoad": True, "KeepAlive": True}))
+                    "WorkingDirectory": str(pointer/"backend"), "RunAtLoad": True, "KeepAlive": True,
+                    "StandardErrorPath": str(home / "qa-core.stderr")}))
                 plist.chmod(0o600)
                 native = launch.Launch(layout)
                 try:
@@ -159,6 +161,28 @@ HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
                     recovered = until(lambda: native.core(old))
                     self.assertNotEqual(recovered, candidate)
                     self.assertEqual(layout.active("core"), old)
+                except Exception:
+                    # This job starts only a tiny synthetic service. Surface only
+                    # its own lsof rows and bounded fixture stderr on failure.
+                    stderr = home / "qa-core.stderr"
+                    if stderr.is_file():
+                        print("fixture stderr:", stderr.read_bytes()[-2048:].decode(errors="replace"))
+                    pid = native.pid("core")
+                    if pid is not None:
+                        observed = native.cmd("/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
+                                              "-iTCP:8000", "-sTCP:LISTEN", "-Fn")
+                        print("fixture listener rc:", observed.returncode,
+                              "rows:", [line.decode(errors="replace") for line in observed.stdout.splitlines()
+                                        if line.startswith((b"n", b"p"))])
+                        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=.4)
+                        try:
+                            conn.request("GET", "/api/health")
+                            print("fixture loopback status:", conn.getresponse().status)
+                        except OSError:
+                            print("fixture loopback unavailable")
+                        finally:
+                            conn.close()
+                    raise
                 finally:
                     # Only the randomly named QA job in this disposable runner.
                     native.cmd("/bin/launchctl", "bootout", f"{native.domain}/{label}")
