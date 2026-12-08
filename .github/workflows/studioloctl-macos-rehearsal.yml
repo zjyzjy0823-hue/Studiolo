@@ -1,0 +1,36 @@
+name: Studioloctl macOS rehearsal
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/studioloctl-macos-rehearsal.yml'
+      - 'ops/studioloctl/**'
+      - 'scripts/studioloctl'
+      - 'tests/studioloctl*.py'
+      - 'agent-node/agent_node/maintenance.py'
+permissions:
+  contents: read
+jobs:
+  disposable-mac:
+    name: Disposable Intel Mac rehearsal
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify native launchd observation of a disposable fixture
+        run: python -B tests/studioloctl-macos-native.integration.py -v
+      - name: Rehearse guarded switches and failed Core recovery with fixture processes
+        run: |
+          python -B -m unittest discover -s ops/studioloctl/tests -v
+          python -B tests/studioloctl-managed.integration.py -v
+      - name: Restore and verify a disposable PostgreSQL backup
+        run: |
+          brew list --versions postgresql@16 || brew install postgresql@16
+          python -B tests/studioloctl.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" -v
