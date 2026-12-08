@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from studiolo_transport import Failure, FixedHTTP, MAX, decode, read_private_config
     from studiolo_local import LOCAL_NAMES, Local
+    from studiolo_ops import OPS_NAMES, Ops
 finally:
     sys.path.pop(0)
 
@@ -21,7 +22,7 @@ CORE_NAMES = frozenset((
     "ticket_list", "ticket_get", "ticket_create", "ticket_note", "ticket_start", "ticket_defer",
     "ticket_resolve", "ticket_reopen", "ticket_set_labels", "workspace_graph", "workspace_receipts", "workspace_propose",
 ))
-NAMES = CORE_NAMES | LOCAL_NAMES
+NAMES = CORE_NAMES | LOCAL_NAMES | OPS_NAMES
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -66,11 +67,13 @@ class Core:
 
 
 class Router:
-    def __init__(self, config):
+    def __init__(self, config, config_path=None):
         self.groups = {}
         for label, names, cls in (("Core", CORE_NAMES, Core), ("Local", LOCAL_NAMES, Local)):
             if label.lower() in config:
                 self.groups[label] = (names, cls(*config[label.lower()]))
+        if "ops" in config:
+            self.groups["Ops"] = (OPS_NAMES, Ops(config["ops"][0], config_path))
         self.unavailable = set()
 
     def catalog(self):
@@ -164,7 +167,7 @@ def main(server_name="studiolo"):
     try:
         if len(sys.argv) != 2:
             raise Failure("Expected an absolute private config path")
-        serve(Router(read_private_config(sys.argv[1])), sys.stdin.buffer, server_name)
+        serve(Router(read_private_config(sys.argv[1]), sys.argv[1]), sys.stdin.buffer, server_name)
     except (OSError, Failure, ValueError, TypeError, RecursionError):
         # Do not echo the config, a header or an uncontrolled exception.
         print("Studiolo MCP stopped: check the private config, permissions and protocol.", file=sys.stderr)

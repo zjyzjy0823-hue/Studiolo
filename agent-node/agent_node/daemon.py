@@ -23,6 +23,9 @@ from uuid import uuid4
 import uvicorn
 import websockets
 
+from .adapters.antigravity import AntigravityAdapter
+from .adapters.dsh import DshAdapter
+from .adapters.mock import MockAdapter
 from .adapters.base import (
     AgentAdapter, ApprovalCallback, EventEmitter, compaction_frame, compaction_record, merge_prompt_with_attachments,
 )
@@ -39,6 +42,7 @@ from .core_ingest import CoreIngestUploader
 from .crypto_chunks import generate_file_key
 from .hermes_process import completion_exit_code, completion_process, started_background_process
 from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, relay_hermes_attachment
+from .maintenance import MaintenanceFence
 from .orch import DISPATCH_V2, WORKTREE_V1, OrchDispatcher, StartPrompt
 from .terminal_session import TerminalManager
 from .workspace_control import ATTACH_V1, CONTROL_V1, PRIVATE_OUTPUT_V1, WorkspaceTerminalControl
@@ -392,11 +396,17 @@ class AgentNodeDaemon:
         staging_dir: Path | None = None,
     ) -> None:
         self.config = config
+        self._maintenance = MaintenanceFence.from_environment()
+        self._maintenance_node_id: str | None = None
+        self._maintenance_heartbeat: float | None = None
+        self._maintenance_dispatch_tasks: set[asyncio.Task] = set()
+        self._maintenance_used_stdio: set[str] = set()
+        self._maintenance_last_routes: list[dict[str, Any]] = []
         self.adapters = adapters if adapters is not None else build_adapter_registry(config)
         self.staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "studiolo-node-direct")
         self.direct_store = DirectArtifactStore(self.staging_dir) if config.direct.enabled else None
         self.terminal_manager = TerminalManager(config.allowed_roots)
-        self.port_previews = PortPreviewManager()
+        self.port_previews = PortPreviewManager(guard_app=self._maintenance.guard_app if self._maintenance else None)
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_cmds: dict[str, str] = {}
         self._pending_approval_events: dict[str, dict[str, Any]] = {}
@@ -456,8 +466,112 @@ class AgentNodeDaemon:
             self._core_ingest = CoreIngestUploader(
                 self._core_ingest_store, config.core_url, config.node_token,
                 interval=config.core_ingest_interval_seconds,
+                background_guard=self._maintenance.admit_background if self._maintenance else None,
             )
         self._register_external_event_handlers()
+
+    def _maintenance_idle(self) -> bool:
+        # There is no provider-wide drain primitive for Hermes WS/gateway,
+        # OpenCode, or OpenClaw. A cached empty list (or failed probe) is not
+        # authoritative. Never accept extension/plugin declarations here.
+        managed = self._maintenance.home / '.studiolo-core'
+        if any(root.is_relative_to(managed) or managed.is_relative_to(root) for root in self.config.allowed_roots):
+            # Workspace file APIs must not have access to the controller's proof
+            # files, release pointers, configuration or backup material.
+            return False
+        for name, adapter in self.adapters.items():
+            if type(adapter) is MockAdapter:
+                if adapter._active_runs:
+                    return False
+            elif type(adapter) is DshAdapter:
+                if any(p.returncode is None for p in (*adapter._owned_children, *adapter._procs.values())):
+                    return False
+            elif (type(adapter) in (CodexAdapter, AntigravityAdapter)
+                  or type(adapter) is HermesAdapter and adapter.mode == 'acp' and not adapter.serve_url):
+                # A persistent stdio server can emit late callbacks or own
+                # descendants after a turn. V1 only certifies untouched ones.
+                if name in self._maintenance_used_stdio or adapter._proc is not None:
+                    return False
+            else:
+                return False
+        orch = self._orch_dispatcher
+        return not (
+            self._active_runs or self._compacting_sessions or self._external_run_ids or self._external_event_tasks
+            or self._pending_approvals or self._pending_form_events
+            or orch._preparing or orch._worktree_preparing or orch._dispatches or orch._reports
+            or self.port_previews._opening or self.port_previews._leases
+            or any(not terminal._closed or any(not t.done() for t in terminal._reader_tasks)
+                   for terminal in self.terminal_manager._sessions.values())
+            # Issued direct-transfer tickets live in process memory. Do not
+            # invalidate them, even between requests for successive chunks.
+            or self.direct_store is not None and self.direct_store.artifacts
+        )
+
+    def _maintenance_continuation(self, frame: dict, orch_prompt: bool) -> bool:
+        cmd = frame.get('type')
+        key = (str(frame.get('provider') or 'mock'), str(frame.get('sessionId') or ''))
+        if orch_prompt and cmd == 'prompt.send':
+            # Only a nested continuation of this same already-admitted dispatch.
+            return asyncio.current_task() in self._maintenance_dispatch_tasks
+        if cmd == 'permission.respond':
+            return str(frame.get('callId') or '') in self._pending_approvals
+        if cmd == 'form.reply':
+            return (*key, str(frame.get('formId') or '')) in self._pending_form_events
+        if cmd == 'prompt.cancel':
+            return key in self._active_runs
+        if cmd == 'session.subscribe':
+            return (key in self._active_runs or key in self._compacting_sessions
+                    or key[0] == 'hermes' and key[1] in self._external_run_ids
+                    or any(k[:2] == key for k in self._pending_form_events)
+                    or any((row.get('provider'), row.get('sessionId')) == key
+                           for row in self._pending_approval_events.values()))
+        if cmd in ('terminal.signal', 'terminal.close'):
+            current = self.terminal_manager._sessions.get(str(frame.get('terminalId') or ''))
+            return bool(current and not current._closed)
+        if cmd in ('workspace.control.probe', 'workspace.control.action'):
+            terminal = frame.get('terminal')
+            live = any(not entry._closed for tid, entry in self.terminal_manager._sessions.items()
+                       if tid in self.terminal_manager._managed)
+            return live and (cmd == 'workspace.control.probe' or (
+                isinstance(terminal, dict) and terminal.get('action') in ('attach', 'signal', 'close')))
+        return False
+
+    async def _maintenance_reply(self, ws, frame, node_id):
+        # Never synthesize a Failed session-log event for a run that we didn't
+        # start. Give multiplexed control RPCs their own typed negative reply.
+        cmd, rpc = str(frame.get('type') or ''), frame.get('_rpcId')
+        error = {'ok': False, 'code': 'node_maintenance'}
+        if cmd == 'workspace.plan_draft':
+            if (not self._planner_connection or self._planner_connection != (ws, node_id)
+                    or not planner_uuid(rpc) or '_clientConnId' in frame or 'requestId' in frame):
+                return
+            reply = {'type': PLAN_RESULT, '_rpcId': rpc, 'result': {'ok': False, 'code': 'planner_busy'}}
+        elif isinstance(rpc, str) and rpc:
+            if cmd.startswith('workspace.control.'):
+                reply = {'type': 'WorkspaceControlResult', '_rpcId': rpc, 'result': error}
+            elif cmd in ('session.snapshot', 'session.events.since', 'session.older', 'orch.session.read',
+                         'session.processes', 'session.subagents'):
+                reply = {'type': 'SessionReplayResult', '_rpcId': rpc, 'result': error}
+            else:
+                response = {'orch.dispatch': 'OrchDispatchResult', 'hermes.media.relay': 'HermesMediaResult',
+                            'subscription.quota.read': 'SubscriptionQuotaResult'}.get(cmd)
+                if cmd.startswith('cron.'):
+                    response = 'CronRpcResult'
+                if not response:
+                    return
+                reply = {'type': response, '_rpcId': rpc, **error}
+        else:
+            reply = {'type': 'Failed', 'code': 'node_maintenance', 'message': '节点正在维护，请稍后重试'}
+            for k in ('requestId', '_clientConnId'):
+                if isinstance(frame.get(k), str):
+                    reply[k] = frame[k]
+        async with self._send_lock:
+            await ws.send(json.dumps(reply, ensure_ascii=False))
+
+    async def _maintenance_monitor(self):
+        while True:
+            self._maintenance.refresh(self._maintenance_idle, self._maintenance_node_id, self._maintenance_heartbeat)
+            await asyncio.sleep(1)
 
     def _session_busy(self, key: tuple[str, str]) -> bool:
         return key in self._active_runs or key in self._compacting_sessions
@@ -880,6 +994,22 @@ class AgentNodeDaemon:
         return {**meta, "projectDirectory": str(worktree[0] if worktree else cwd)}
 
     async def probe_adapters(self) -> list[dict[str, Any]]:
+        if self._maintenance is None:
+            return await self._probe_adapters()
+        if self._maintenance.held():
+            # Core checks this capability before it can forward a managed terminal
+            # close. Keep only already-known terminal routes during its lifetime;
+            # never start provider probes or planner children to answer a heartbeat.
+            if self.terminal_manager._managed:
+                return [{**row, "capabilities": [cap for cap in row["capabilities"]
+                                                    if cap in (CONTROL_V1, ATTACH_V1, PRIVATE_OUTPUT_V1)]}
+                        for row in self._maintenance_last_routes if CONTROL_V1 in row["capabilities"]]
+            return []
+        with self._maintenance.work(latch_on_cancel=True):
+            self._maintenance_last_routes = await self._probe_adapters()
+            return self._maintenance_last_routes
+
+    async def _probe_adapters(self) -> list[dict[str, Any]]:
         results = []
         for name, adapter in self.adapters.items():
             try:
@@ -907,7 +1037,7 @@ class AgentNodeDaemon:
         return results
 
     def build_transfer_endpoints(self) -> list[dict[str, Any]]:
-        if not self.config.direct.enabled:
+        if not self.config.direct.enabled or (self._maintenance and self._maintenance.held()):
             return []
         eps: list[dict[str, Any]] = []
         for idx, url in enumerate(self.config.direct.advertise_urls):
@@ -1431,6 +1561,29 @@ class AgentNodeDaemon:
                         await connection[0].send(json.dumps(event, ensure_ascii=False))
 
     async def handle_command(
+        self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None, _orch_prompt: bool = False,
+    ) -> None:
+        fence = self._maintenance
+        if fence is None:
+            return await self._handle_admitted(ws, frame, node_id=node_id, _orch_prompt=_orch_prompt)
+        if fence.held() and not self._maintenance_continuation(frame, _orch_prompt):
+            return await self._maintenance_reply(ws, frame, node_id)
+        # No await between testing the fence and reserving this command; the
+        # acknowledgment publisher runs on this same event loop.
+        with fence.work(latch_on_cancel=True):
+            provider = str(frame.get('provider') or 'mock')
+            if type(self.adapters.get(provider)) in (HermesAdapter, CodexAdapter, AntigravityAdapter):
+                self._maintenance_used_stdio.add(provider)
+            dispatch = frame.get('type') == 'orch.dispatch'
+            if dispatch:
+                self._maintenance_dispatch_tasks.add(asyncio.current_task())
+            try:
+                await self._handle_admitted(ws, frame, node_id=node_id, _orch_prompt=_orch_prompt)
+            finally:
+                if dispatch:
+                    self._maintenance_dispatch_tasks.discard(asyncio.current_task())
+
+    async def _handle_admitted(
         self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None, _orch_prompt: bool = False,
     ) -> None:
         cmd = str(frame.get("type") or "")
@@ -2840,6 +2993,9 @@ class AgentNodeDaemon:
             ready = json.loads(await ws.recv())
             if ready.get("type") != "NodeReady":
                 raise RuntimeError(f"Unexpected handshake frame: {ready}")
+            if self._maintenance:
+                self._maintenance_node_id = ready.get('nodeId') if planner_uuid(ready.get('nodeId')) else None
+                self._maintenance_heartbeat = None
             self.workspace_terminal_control.connect(
                 ws, ready.get("nodeId"), ready.get("controlConnectionId"), ready.get("serverCapabilities"),
             )
@@ -2859,16 +3015,33 @@ class AgentNodeDaemon:
                 hermes.on_effort_update = send_effort_update
 
             async def heartbeat_loop() -> None:
+                if self._maintenance is None:
+                    while True:
+                        await asyncio.sleep(30.0)
+                        await self._send_ws(ws, {"type": "NodeHeartbeat", "adapters": await self.probe_adapters()})
+                # The same authenticated socket remains alive while fenced.
+                # No optimistic acknowledgment from the hello/NodeReady alone.
+                last_sent, prior_hold = time.monotonic(), False
                 while True:
-                    await asyncio.sleep(30.0)
-                    await self._send_ws(ws, {"type": "NodeHeartbeat", "adapters": await self.probe_adapters()})
+                    held = self._maintenance.held()
+                    if held != prior_hold or time.monotonic() - last_sent >= (5 if held else 30):
+                        await self._send_ws(ws, {'type': 'NodeHeartbeat', 'adapters': await self.probe_adapters(),
+                                                 'transferEndpoints': self.build_transfer_endpoints()})
+                        self._maintenance_heartbeat = time.time()
+                        last_sent, prior_hold = time.monotonic(), held
+                    await asyncio.sleep(1)
 
             hb_task = asyncio.create_task(heartbeat_loop())
             bg_tasks: set[asyncio.Task[None]] = set()
             if self.config.orch_dispatch_enabled:
                 async def reconcile_loop() -> None:
                     while True:
-                        await self._orch_dispatcher.reconcile_reports(ready.get("nodeId"))
+                        if self._maintenance is None:
+                            await self._orch_dispatcher.reconcile_reports(ready.get("nodeId"))
+                        elif not self._maintenance.held() or self._orch_dispatcher._dispatches:
+                            # A previously admitted dispatch can still deliver its receipt.
+                            with self._maintenance.work():
+                                await self._orch_dispatcher.reconcile_reports(ready.get("nodeId"))
                         await asyncio.sleep(15.0)
                 reconcile = asyncio.create_task(reconcile_loop())
                 bg_tasks.add(reconcile)
@@ -2882,6 +3055,9 @@ class AgentNodeDaemon:
                     bg_tasks.add(task)
                     task.add_done_callback(bg_tasks.discard)
             finally:
+                self._maintenance_heartbeat = None  # prior connection's sends cannot verify a reconnect
+                if self._maintenance:
+                    self._maintenance.refresh(self._maintenance_idle, self._maintenance_node_id, None)
                 self._planner_connection = None
                 self.workspace_terminal_control.disconnect(ws)
                 if self._ws is ws:
@@ -2900,6 +3076,8 @@ class AgentNodeDaemon:
         direct_task: asyncio.Task[None] | None = None
         if self.direct_store is not None:
             app = create_direct_transfer_app(self.direct_store)
+            if self._maintenance:
+                app = self._maintenance.guard_app(app)
             uv_cfg = uvicorn.Config(
                 app,
                 host=self.config.direct.bind_host,
@@ -2909,6 +3087,7 @@ class AgentNodeDaemon:
             direct_server = uvicorn.Server(uv_cfg)
             direct_task = asyncio.create_task(direct_server.serve())
 
+        maintenance_task = asyncio.create_task(self._maintenance_monitor()) if self._maintenance else None
         backoff = 1.0
         try:
             if self._core_ingest is not None:
@@ -2921,6 +3100,9 @@ class AgentNodeDaemon:
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 2.0)
         finally:
+            if maintenance_task is not None:
+                maintenance_task.cancel()
+                await asyncio.gather(maintenance_task, return_exceptions=True)
             if self._core_ingest is not None:
                 await self._core_ingest.stop()
             if self._core_ingest_store is not None:

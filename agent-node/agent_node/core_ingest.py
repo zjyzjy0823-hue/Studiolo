@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from itertools import chain
 import json
@@ -196,6 +196,7 @@ class CoreIngestUploader:
         interval: float = 30, transport: httpx.AsyncBaseTransport | None = None,
         before_batch: Callable[[], Awaitable[None]] | None = None,
         on_batch_uploaded: Callable[[str, int], None] | None = None,
+        background_guard=None,
     ) -> None:
         self._store = store
         self._url = core_url.rstrip("/") + "/api/v1/fleet/ingest/batch"
@@ -203,6 +204,7 @@ class CoreIngestUploader:
         self._enabled = enabled
         self._interval = interval
         self._transport = transport
+        self._background_guard = background_guard or (lambda: nullcontext(True))
         self._before_batch = before_batch
         self._on_batch_uploaded = on_batch_uploaded
         self._wake = asyncio.Event()
@@ -246,19 +248,28 @@ class CoreIngestUploader:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), timeout=timeout)
             self._wake.clear()
-            try:
-                sessions = await _run_in_thread(self._scan)
-            except Exception:
-                _LOG.error("Could not scan Core ingest queue")
-                await asyncio.sleep(min(self._interval, 1))
-                continue
-            session_ids = set(sessions)
-            self._retries = {sid: retry for sid, retry in self._retries.items() if sid in session_ids}
-            self._just_deleted.intersection_update(session_ids)
-            for session_id in sessions:
-                if session_id in self._just_deleted or self._retries.get(session_id, (0, 0))[1] <= loop.time():
-                    self._just_deleted.discard(session_id)
-                    await self.upload_session(session_id)
+            with self._background_guard() as admitted:
+                if not admitted:
+                    # No lost notifications or tight retry spin while fenced.
+                    self._wake.set()
+                    await asyncio.sleep(1)
+                    continue
+                await self._upload_cycle(loop)
+
+    async def _upload_cycle(self, loop) -> None:
+        try:
+            sessions = await _run_in_thread(self._scan)
+        except Exception:
+            _LOG.error("Could not scan Core ingest queue")
+            await asyncio.sleep(min(self._interval, 1))
+            return
+        session_ids = set(sessions)
+        self._retries = {sid: retry for sid, retry in self._retries.items() if sid in session_ids}
+        self._just_deleted.intersection_update(session_ids)
+        for session_id in sessions:
+            if session_id in self._just_deleted or self._retries.get(session_id, (0, 0))[1] <= loop.time():
+                self._just_deleted.discard(session_id)
+                await self.upload_session(session_id)
 
     async def upload_session(self, session_id: str, epoch: str | None = None) -> None:
         if not self._enabled:

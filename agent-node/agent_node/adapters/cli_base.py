@@ -38,6 +38,7 @@ class SubprocessCliAdapter(AgentAdapter):
         self._sessions: dict[str, dict[str, Any]] = {}
         self._histories: dict[str, list[dict[str, Any]]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._owned_children: set[asyncio.subprocess.Process] = set()
 
     async def probe(self) -> AdapterProbe:
         return probe_cli_binary(
@@ -141,6 +142,7 @@ class SubprocessCliAdapter(AgentAdapter):
             stderr=asyncio.subprocess.STDOUT,
         )
         self._procs[run_id] = proc
+        self._owned_children.add(proc)
         out_lines: list[str] = []
         try:
             assert proc.stdout
@@ -185,7 +187,17 @@ class SubprocessCliAdapter(AgentAdapter):
                 self._histories[session_id].append({"role": "assistant", "text": full_out})
                 await emit({"type": "Completed", "sessionId": session_id, "runId": run_id, "requestId": request_id})
         finally:
-            self._procs.pop(run_id, None)
+            def finished(_task=None):
+                if proc.returncode is not None:
+                    self._owned_children.discard(proc)
+                    if self._procs.get(run_id) is proc:
+                        self._procs.pop(run_id, None)
+            if proc.returncode is not None:
+                finished()
+            else:
+                # Losing the transport/emitter is not proof the spawned CLI
+                # exited. Keep it visible even if a request ID was reused.
+                asyncio.create_task(proc.wait()).add_done_callback(finished)
 
     async def cancel(self, *, session_id: str, run_id: str | None = None) -> None:
         if run_id and run_id in self._procs:
