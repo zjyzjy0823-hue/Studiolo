@@ -3,7 +3,7 @@ name: Desktop Windows
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, qa/v2-windows-2be000c]
     paths:
       - 'src/**'
       - 'src-tauri/**'
