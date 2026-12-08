@@ -1866,6 +1866,10 @@ class OpenCodeAdapter(AgentAdapter):
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
         async with c.stream("GET", f"{self.serve_url}/api/event", timeout=stream_timeout) as stream:
             if stream.status_code != 200:
+                if not receipt_protocol and worktree_cwd is None:
+                    # Older interactive clients expect the local Accepted/Failed
+                    # sequence. No POST is made and no provider receipt is implied.
+                    await emit({"type": "Accepted", "provider": self.provider, **scoped})
                 self.metrics.inc("upstream_errors")
                 await emit({
                     "type": "Failed", "provider": self.provider, "sessionId": session_id,

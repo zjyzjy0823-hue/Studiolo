@@ -243,6 +243,83 @@ class RealPG(unittest.TestCase):
                 self.assertTrue(b.verify(head).is_file())
 
 
+    def test_rehearse_legacy_restore_then_migrate_only_the_clone(self):
+        """Run the real upgrade path on synthetic 0034 data, never on a live DB."""
+        if not APP_SCHEMA:
+            self.skipTest("request --app-schema for the real legacy-to-head rehearsal")
+        import psycopg
+        from alembic.script import ScriptDirectory
+        old = "0034_dev_inbox"
+        expected, = ScriptDirectory(str(ROOT / "backend/migrations")).get_heads()
+
+        def migrate(cfg, home, revision):
+            self.assertEqual(cfg["PGHOST"], "127.0.0.1")
+            self.assertEqual(cfg["PGDATABASE"], "proof")
+            url = f"postgresql+psycopg://app_owner@127.0.0.1:{cfg['PGPORT']}/proof"
+            env = {"PATH": os.defpath, "HOME": str(home), "LC_ALL": "C", "PGPASSFILE": cfg["PGPASSFILE"],
+                   "PYTHONPATH": os.pathsep.join((str(ROOT/"backend"), str(Path(psycopg.__file__).resolve().parents[1]))),
+                   "PYTHON_DOTENV_DISABLED": "1", "PYTHONDONTWRITEBYTECODE": "1", "DATABASE_URL": url,
+                   "STUDIOLO_MODE": "core", "JWT_SECRET": secrets.token_urlsafe(42)}
+            got = subprocess.run([sys.executable, "-B", "-m", "alembic", "-c", "alembic.ini", "upgrade", revision],
+                                 cwd=ROOT/"backend", env=env, capture_output=True, timeout=100)
+            self.assertEqual(got.returncode, 0, "isolated Alembic migration failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            original, clone = root/"legacy", root/"clone"
+            original.mkdir(mode=0o700); clone.mkdir(mode=0o700)
+            with source_cluster(original) as (source, source_sql):
+                migrate(source, original, old)
+                source_sql("""
+                  INSERT INTO users(id, username, email, password_hash, created_at, updated_at)
+                    VALUES(101, 'fixture-owner', 'owner@fixture.invalid', 'fixture-hash', now(),now());
+                  INSERT INTO workspaces(id, owner_user_id, name, kind, created_at, updated_at)
+                    VALUES ('fixture-tenant-a',101,'Rehearsal A','personal',now(),now()),
+                           ('fixture-tenant-b',101,'Rehearsal B','personal',now(),now());
+                  INSERT INTO dev_inbox_tickets(id,workspace_id,source,source_key,title,description,created_at,status,revision)
+                    VALUES ('fixture-ticket-a','fixture-tenant-a','studiolo','a','Original ticket A','fixture',now(),'pending',1),
+                           ('fixture-ticket-b','fixture-tenant-b','studiolo','b','Original ticket B','fixture',now(),'pending',1);
+                  INSERT INTO dev_inbox_events(id,workspace_id,ticket_id,request_key,kind,note,revision,status,actor_user_id,created_at)
+                    VALUES ('fixture-event-a','fixture-tenant-a','fixture-ticket-a','key-a','note','Preserve this note',1,'pending',101,now());
+                  GRANT SELECT (id,title) ON public.dev_inbox_tickets TO safe_observer;
+                """)
+                backup = Backup(BINDIR, source, root/"backups")
+                source_fingerprint = backup.schema_fingerprint()
+                archive = backup.verify(old)
+                self.assertTrue(archive.is_file())
+                with source_cluster(clone) as (restored, clone_sql):
+                    self.assertNotEqual(restored["PGPORT"], source["PGPORT"])
+                    ident = "SELECT system_identifier FROM pg_control_system();"
+                    self.assertNotEqual(clone_sql(ident), source_sql(ident))
+                    pg_env = {"PATH": os.defpath, "HOME": str(clone), "LC_ALL": "C", **restored}
+                    result = subprocess.run(
+                        [str(BINDIR/"pg_restore"), "-w", "--exit-on-error", "--dbname=proof", str(archive)],
+                        cwd=clone, env=pg_env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90,
+                    )
+                    self.assertEqual(result.returncode, 0, "archive could not be restored to second cluster")
+                    self.assertEqual(clone_sql("SELECT version_num FROM alembic_version;"), old.encode())
+                    migrate(restored, clone, expected)
+                    self.assertEqual(clone_sql("SELECT version_num FROM alembic_version;"), expected.encode())
+                    self.assertEqual(
+                        clone_sql("SELECT number || ':' || actor_key || ':' || comment_count || ':' || title "
+                                  "FROM dev_inbox_tickets WHERE id='fixture-ticket-a';"),
+                        b"1:user:101:1:Original ticket A")
+                    self.assertEqual(
+                        clone_sql("SELECT actor_key || ':' || note FROM dev_inbox_events WHERE id='fixture-event-a' "
+                                  "AND labels IS NULL AND previous_labels IS NULL;"),
+                        b"user:101:Preserve this note")
+                    scoped = "SET app.workspace_id='fixture-tenant-a'; SET ROLE app_owner; " \
+                             "SELECT count(*) FROM dev_inbox_tickets;"
+                    self.assertEqual(clone_sql(scoped), b"1")
+                    self.assertEqual(clone_sql("SELECT has_column_privilege('safe_observer','dev_inbox_tickets',"
+                                               "'title','SELECT');"), b"t")
+                    self.assertEqual(clone_sql("SELECT pg_get_userbyid(relowner) FROM pg_class "
+                                               "WHERE oid='public.dev_inbox_tickets'::regclass;"), b"app_owner")
+                self.assertEqual(backup.schema(), old)
+                self.assertEqual(backup.schema_fingerprint(), source_fingerprint)
+                self.assertEqual(source_sql("SELECT count(*) FROM dev_inbox_tickets;"), b"2")
+
+
 if __name__ == "__main__":
     ap=argparse.ArgumentParser(add_help=False)
     ap.add_argument("--pg-bin",type=Path)

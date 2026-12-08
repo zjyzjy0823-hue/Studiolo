@@ -36,3 +36,7 @@ jobs:
         run: |
           brew list --versions postgresql@16 || brew install postgresql@16
           python -B tests/studioloctl.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" -v
+      - name: Restore 0034 and migrate only a second disposable database
+        run: |
+          python -m pip install -r backend/requirements-postgres.txt
+          python -B tests/studioloctl-pg.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" --app-schema -v RealPG.test_rehearse_legacy_restore_then_migrate_only_the_clone
