@@ -1,7 +1,7 @@
 """Passive work intake. Nothing in these tables authorizes an Agent to act."""
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Text, UniqueConstraint
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
@@ -51,7 +51,8 @@ class Ticket(Base):
 
     @property
     def labels(self) -> list[str]:
-        return [row.label for row in self.label_rows]
+        # Match Labels' canonical order even when the database uses a different text collation.
+        return sorted(row.label for row in self.label_rows)
 
 
 class TicketLabel(Base):
@@ -73,7 +74,10 @@ class TicketEvent(Base):
                              name="fk_dev_inbox_event_tenant_ticket", ondelete="CASCADE"),
         UniqueConstraint("workspace_id", "ticket_id", "actor_key", "request_key", name="uq_dev_inbox_actor_event_request"),
         UniqueConstraint("workspace_id", "ticket_id", "revision", name="uq_dev_inbox_event_revision"),
-        CheckConstraint("kind IN ('note','resolve','reopen','start','defer')", name="ck_dev_inbox_event_kind"),
+        CheckConstraint("kind IN ('note','resolve','reopen','start','defer','set_labels')", name="ck_dev_inbox_event_kind"),
+        CheckConstraint("(kind = 'set_labels' AND previous_labels IS NOT NULL AND labels IS NOT NULL) OR "
+                        "(kind != 'set_labels' AND previous_labels IS NULL AND labels IS NULL)",
+                        name="ck_dev_inbox_event_labels"),
         CheckConstraint("status IN ('pending','active','resolved')", name="ck_dev_inbox_event_status"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -82,6 +86,9 @@ class TicketEvent(Base):
     request_key: Mapped[str] = mapped_column(String(36))
     kind: Mapped[str] = mapped_column(String(16))
     note: Mapped[str | None] = mapped_column(Text)
+    # Immutable before/after labels let a historical event and the original create request replay exactly.
+    previous_labels: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    labels: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     revision: Mapped[int] = mapped_column()
     status: Mapped[str] = mapped_column(String(16))
     actor_key: Mapped[str] = mapped_column(String(80))

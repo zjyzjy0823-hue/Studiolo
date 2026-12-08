@@ -16,7 +16,7 @@ export type TicketLink = {
 type Attribution = { authorKind?: 'user' | 'agent'; authorName?: string }
 export type Summary = Attribution & { id: string; title: string; source: string; status: TicketStatus; revision: number; createdAt: string; type?: DevTicketType; labels?: string[]; number?: number; commentCount?: number; updatedAt?: string }
 export type Ticket = Summary & { description: string; rationale?: string | null; linkedRuns?: TicketLink[] }
-export type TicketEvent = Attribution & { id: string; ticketId: string; kind: EventKind; note: string | null; revision: number; status: TicketStatus; createdAt: string }
+export type TicketEvent = Attribution & { id: string; ticketId: string; kind: EventKind | 'set_labels'; note: string | null; previousLabels?: string[] | null; labels?: string[] | null; revision: number; status: TicketStatus; createdAt: string }
 
 function get<T>(core: DevWorkspaceCore, path: string, signal: AbortSignal) {
   return apiRequest<T>(base + path, { signal, cache: 'no-store' }, core.token, core.origin)
