@@ -7,6 +7,7 @@ on:
       - 'scripts/studioloctl'
       - 'tests/studioloctl*.py'
       - 'agent-node/agent_node/maintenance.py'
+      - 'agent-adapters/hermes/maintenance/**'
 permissions:
   contents: read
 jobs:
@@ -40,3 +41,36 @@ jobs:
         run: |
           python -m pip install -r backend/requirements-postgres.txt
           python -B tests/studioloctl-pg.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" --app-schema -v RealPG.test_rehearse_legacy_restore_then_migrate_only_the_clone
+  hermes-private-native:
+    name: Hermes isolated native socket on Intel Mac
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare pinned upstream and temporary dependency environment
+        run: |
+          staging="$(mktemp -d "$RUNNER_TEMP/hermes-reference.XXXXXX")"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            'https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/v0.23.6' -o "$staging/hermes.tar.gz"
+          printf '%s  %s\n' bca0f1f0b7a240ae11d0ccda09187701dbd2dab25df52fb8cf20b5cc815b306c "$staging/hermes.tar.gz" | shasum -a 256 -c
+          tar -xzf "$staging/hermes.tar.gz" -C "$staging"
+          source="$staging/hermes-agent-0.23.6"
+          patches="$GITHUB_WORKSPACE/agent-adapters/hermes/maintenance"
+          for patch in hermes-agent-v0.23.6-canonical-maintenance.patch hermes-agent-v0.23.6-managed-native.patch; do
+            git -C "$source" apply --check "$patches/$patch"
+            git -C "$source" apply "$patches/$patch"
+          done
+          python -m venv "$staging/test-env"
+          "$staging/test-env/bin/python" -m pip install -r "$patches/managed_native_ci_requirements.txt"
+          echo "HERMES_QA_STAGING=$staging" >> "$GITHUB_ENV"
+      - name: Rehearse with real local Unix socket and synthetic model
+        env:
+          TMPDIR: /private/tmp
+        run: |
+          "$HERMES_QA_STAGING/test-env/bin/python" -B agent-adapters/hermes/maintenance/managed_native_qa.py \
+            "$HERMES_QA_STAGING/hermes-agent-0.23.6" --native-process

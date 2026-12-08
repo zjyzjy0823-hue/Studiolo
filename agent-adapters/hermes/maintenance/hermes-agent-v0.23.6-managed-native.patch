@@ -1,0 +1,534 @@
+diff --git a/gateway/run_api.py b/gateway/run_api.py
+--- a/gateway/run_api.py
++++ b/gateway/run_api.py
+@@ -267,6 +267,9 @@
+     global _ACTIVE_RUNNER
+     from gateway.studiolo_canonical_maintenance import CanonicalMaintenance
+     from gateway.webapp_listener import dial_origin, loopback_companion
++    native_only = getattr(runner, 'studiolo_managed_native', None)
++    if native_only is not None and (host != '127.0.0.1' or webapp is not None):
++        raise ValueError('managed native Hermes requires its private loopback listener')
+     from hermes_cli.web_server_boundary import (
+         _dashboard_public_hosts, listener_auth_required, public_hosts_engage_gate, public_url_hosts,
+         should_require_auth,
+@@ -282,7 +285,9 @@
+             loaded_app is not None and getattr(loaded_app.state, "gateway_runner", None) is not None):
+         raise RuntimeError("gateway API already started")
+     public_url = _listener_public_url(webapp)
+-    if public_url is None:
++    if native_only is not None:
++        trusted, auth_required = [], False
++    elif public_url is None:
+         trusted = _dashboard_public_hosts()
+         auth_required = listener_auth_required(host, trusted)
+     else:
+@@ -329,7 +334,7 @@
+         # A gated listener needs the dashboard's auth providers (and refuses to start without one);
+         # an already-imported dashboard costs nothing to mount now; the Webapp serves its page and
+         # mints launch links from the start.
+-        if state.auth_required or loaded_web is not None or webapp is not None:
++        if native_only is None and (state.auth_required or loaded_web is not None or webapp is not None):
+             await mount.ensure()
+         server.lifespan = config.lifespan_class(config)
+         install_proactor_accept_guard(asyncio.get_running_loop())
+@@ -499,7 +504,18 @@
+             raise
+
+     async def _serve(self, scope, receive, send):
++        native_only = getattr(self.runner, 'studiolo_managed_native', None)
+         descriptor = getattr(self.runner, 'session_runtime_descriptor', None)
++        if native_only is not None:
++            if scope['type'] == 'http':
++                from starlette.responses import JSONResponse
++                await JSONResponse({'error': 'managed_native_http_disabled'}, status_code=404)(scope, receive, send)
++                return
++            if (scope['type'] != 'websocket' or scope.get('path') != '/api/ws'
++                    or scope.get('query_string') or not native_only.bound or descriptor is None):
++                if scope['type'] == 'websocket':
++                    await send({'type': 'websocket.close', 'code': 4403})
++                return
+         if scope['type'] not in {'http', 'websocket'} or descriptor is None:
+             return await self.app(scope, receive, send)
+         draining_socket = (descriptor['state'] in {'ready', 'draining'}
+@@ -548,6 +564,9 @@
+         # Native grants are loopback-only, so a remote ticket is the Webapp's (the mobile app sends no
+         # Origin, #147361). Origin is client-controlled, so this reaches no gate an Origin could not.
+         native_peer = bool(ws.client) and ws.client.host in {'127.0.0.1', '::1'}
++        if native_only is not None and (reason != 'ok' or not native_peer or ws.headers.get('origin')):
++            await ws.close(code=4403)
++            return
+         if reason == 'none' or ws.headers.get('origin') or (reason == 'ok' and not native_peer):
+             if draining_socket:
+                 # Let a Webapp tab's ticket reach its normal upgrade gate during restart wait: only a
+@@ -570,6 +589,9 @@
+         try:
+             grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='interactive')
+         except PermissionError:
++            if native_only is not None:
++                await ws.close(code=4403)
++                return
+             operator = False
+             try:
+                 grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='worker-adoption')
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -329,6 +329,24 @@
+         return handlers
+
+     async def dispatch(self, request):
++        from gateway.session_server_requests import is_response_frame
++        runner = getattr(self.authority, 'runner', None)
++        native = getattr(runner, 'studiolo_managed_native', None)
++        if native is None or is_response_frame(request):
++            return await self._dispatch(request)
++        checked = native.check_wire(self, request)
++        if checked is None:
++            return {'jsonrpc': '2.0', 'id': request.get('id'), 'error': {
++                'code': 4001, 'message': 'managed_native_method_disabled',
++                'data': {'reason': 'managed_native_method_disabled'}}}
++        with native.request():
++            if checked.get('method') in ('session.create', 'prompt.submit') and not await asyncio.to_thread(native.provisioned):
++                return {'jsonrpc': '2.0', 'id': request.get('id'), 'error': {
++                    'code': 4001, 'message': 'managed_native_profile_unverified',
++                    'data': {'reason': 'managed_native_profile_unverified'}}}
++            return await self._dispatch(checked)
++
++    async def _dispatch(self, request):
+         from gateway.session_server_requests import is_response_frame
+         if is_response_frame(request):
+             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
+@@ -693,9 +711,12 @@
+         requested = ref.session_id
+         maintenance = getattr(getattr(self.authority, 'runner', None), 'studiolo_canonical_maintenance', None)
+         maintenance_resume = maintenance is not None and maintenance.held
+-        if maintenance_resume:
+-            if maintenance.refuses('session.resume', params, self.authority.sessions):
+-                raise AuthorityRefusal('runtime_draining')
++        controlled_resume = maintenance_resume or getattr(self.authority.runner, 'studiolo_managed_native', None) is not None
++        if controlled_resume:
++            if ref.session_id not in self.authority.sessions or (
++                    maintenance_resume and maintenance.refuses(
++                        'session.resume', {'session_id': ref.session_id, **params}, self.authority.sessions)):
++                raise AuthorityRefusal('runtime_draining' if maintenance_resume else 'not_found')
+         elif 'latest' in params:
+             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
+             # actor may read (workspace first), resolved by the owner like a title.
+@@ -746,7 +767,7 @@
+         self.authority.authorize(self.actor, ref, 'session:read')
+         mounted = self.authority.sessions[ref.session_id].source
+         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.
+-        if (not maintenance_resume and 'session:control' in self.actor.capabilities
++        if (not controlled_resume and 'session:control' in self.actor.capabilities
+                 and getattr(mounted, 'platform', None) == Platform.LOCAL):
+             # A client attaching (main's `hermes -c` was a new process) re-reads the config-derived settings
+             # (CFG-2); a snapshot poll on this attachment does not. Any open still adopts a frozen Bot Chat
+@@ -760,7 +781,7 @@
+         # A client opening the session (not a poll on its attachment, not a reconnect): the open is queued
+         # before the attach yields, so no turn another viewer submits meanwhile runs ahead of it.
+         opening = None
+-        if (not maintenance_resume and ref.session_id not in self.subscriptions
++        if (not controlled_resume and ref.session_id not in self.subscriptions
+                 and not (reconnect and ref.session_id == requested)):
+             from gateway.session_open import open_local
+             opening = open_local(self.authority, ref)
+@@ -768,13 +789,13 @@
+             snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
+             self.subscriptions[ref.session_id] = snapshot.subscription_id
+             self.handed_back.discard(ref.session_id)
+-            if not maintenance_resume:
++            if not controlled_resume:
+                 self._spawn_notice(ref)
+             # Only local routes have a frozen local launch policy to project; with it, main's banner and
+             # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
+             info = {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
+             live = self.authority.sessions[snapshot.handle.ref.session_id]
+-            if not maintenance_resume and live.source is not None and live.source.platform == Platform.LOCAL:
++            if not controlled_resume and live.source is not None and live.source.platform == Platform.LOCAL:
+                 from gateway.session_policy import policy_for_source, refresh_profile_hooks
+                 policy = policy_for_source(self.authority.runner, live.source)
+                 await asyncio.to_thread(refresh_profile_hooks, policy)
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -297,6 +297,10 @@
+
+
+ async def execute_admission(authority, ref, row):
++    managed = getattr(getattr(authority, 'runner', None), 'studiolo_managed_native', None)
++    if managed is not None and not managed.allows_admitted_row(authority, ref, row):
++        # Refuse a foreign stored producer before the cron/API/worker path.
++        raise AuthorityRefusal('managed_native_admission_unsupported')
+     busy_turn_started(row['admission_id'])
+     from gateway.session_completion_notes import note_if_unviewed
+     noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+diff --git a/gateway/studiolo_canonical_maintenance.py b/gateway/studiolo_canonical_maintenance.py
+--- a/gateway/studiolo_canonical_maintenance.py
++++ b/gateway/studiolo_canonical_maintenance.py
+@@ -143,7 +143,7 @@
+         except (OSError, ValueError, RuntimeError):
+             return _UNKNOWN
+
+-    def _publish(self, nonce, instance_id):
++    def _publish(self, nonce, instance_id, extra):
+         try:
+             with self._directory() as fd:
+                 # A slow writer must not describe a changed or released lease.
+@@ -159,7 +159,7 @@
+                     with os.fdopen(out, 'w', encoding='ascii') as stream:
+                         json.dump({'nonce': nonce, 'pid': os.getpid(), 'instanceId': instance_id,
+                                    'publishedAt': time.time(), 'canonicalAdmitting': False,
+-                                   'scope': 'canonical-ws', 'wholeGatewayProven': False}, stream)
++                                   'scope': 'canonical-ws', 'wholeGatewayProven': False, **extra}, stream)
+                     os.replace(temporary, _STATUS, src_dir_fd=fd, dst_dir_fd=fd)
+                 finally:
+                     with suppress(FileNotFoundError):
+@@ -175,7 +175,13 @@
+         instance_id = desc.get('instance_id')
+         if desc.get('state') != 'ready' or not isinstance(instance_id, str) or _NONCE.fullmatch(instance_id) is None:
+             instance_id = None
+-        await asyncio.to_thread(self._publish, self._nonce, instance_id)
++        extra = {}
++        managed = getattr(self.runner, 'studiolo_managed_native', None)
++        if managed is not None and instance_id is not None and self._nonce:
++            from gateway.studiolo_managed_native import SCOPE
++            extra = {'scope': SCOPE, 'managedNativeIdle': await managed.idle(self.runner),
++                     'nativeControlVerified': managed.native_control_verified()}
++        await asyncio.to_thread(self._publish, self._nonce, instance_id, extra)
+
+     async def watch(self):
+         while True:
+diff --git a/gateway/studiolo_managed_native.py b/gateway/studiolo_managed_native.py
+new file mode 100644
+--- /dev/null
++++ b/gateway/studiolo_managed_native.py
+@@ -0,0 +1,305 @@
++"""Dedicated loopback, text-only Hermes runtime. Never boots the full gateway."""
++from __future__ import annotations
++
++import argparse
++import asyncio
++from contextlib import contextmanager
++import json
++import logging
++import os
++from pathlib import Path
++import re
++import signal
++import stat
++from urllib.parse import urlsplit
++
++SCOPE = 'managed-native-loopback-text-v1'
++_CREATE = frozenset({'request_id', 'source', 'cwd', 'toolsets', 'model', 'provider', 'base_url'})
++_PROMPT = frozenset({'session_id', 'input_id', 'submission_id', 'text', 'finite', 'queued'})
++_ALLOWED = frozenset({
++    'ping', 'gateway.ping', 'client.capabilities', 'runtime.describe',
++    'session.create', 'session.resume', 'session.detach', 'session.list', 'session.active_list', 'session.info',
++    'session.events.since', 'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'session.interrupt',
++    'approval.pending', 'approval.received', 'approval.respond', 'clarify.respond', 'clarify.lock',
++})
++_RESUME = frozenset({'session_id', 'omit_messages', 'display_projection', 'defer_history', 'cols'})
++_UNRESOLVED = frozenset({'queued', 'started', 'unknown'})
++_FORBID = frozenset({'.env', 'cron.json', 'webhooks', 'kanban', 'state.db-journal', 'AGENTS.md', 'mcp.json'})
++
++
++def required_config(model, url):
++    return {'model': {'provider': 'custom', 'default': model, 'base_url': url, 'context_length': 65536},
++            'gateway': {'multiplex_profiles': False, 'managed_workers': False},
++            'platform_toolsets': {'cli': [], 'acp': []},
++            'auxiliary': {'title_generation': {'enabled': False}},
++            'memory': {'memory_enabled': False, 'user_profile_enabled': False}}
++
++
++def _strict_json(pairs):
++    value = dict(pairs)
++    if len(value) != len(pairs):
++        raise ValueError('duplicate managed profile field')
++    return value
++
++
++def _read_local_json(path):
++    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    try:
++        info = os.fstat(fd)
++        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
++                or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 4096):
++            raise ValueError('managed profile configuration is not private')
++        data = os.read(fd, 4097)
++    finally:
++        os.close(fd)
++    if len(data) != info.st_size:
++        raise ValueError('managed profile configuration changed during read')
++    return json.loads(data.decode('utf-8'), object_pairs_hook=_strict_json)
++
++
++class ManagedNativeProfile:
++    def __init__(self, home):
++        if (os.name != 'posix' or not home.is_absolute() or home.resolve(strict=True) != home
++                or home.name != 'studiolo-native-hermes'):
++            raise ValueError('requires a separate canonical studiolo-native-hermes home')
++        self.home = home
++        self.operations = self.generation = 0
++        self.uncertain = self.bound = False
++        self._native_control = None
++        self.config = _read_local_json(home / 'config.yaml')
++        model = self.config.get('model', {}) if isinstance(self.config, dict) else {}
++        url = model.get('base_url') if isinstance(model, dict) else None
++        name = model.get('default') if isinstance(model, dict) else None
++        if not isinstance(name, str) or re.fullmatch(r'[A-Za-z0-9._:-]{1,80}', name) is None or not isinstance(url, str):
++            raise ValueError('managed profile requires a pinned text model')
++        endpoint = urlsplit(url)
++        if (endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1' or not endpoint.port
++                or url != f'http://127.0.0.1:{endpoint.port}/v1'
++                or json.dumps(self.config, sort_keys=True) != json.dumps(required_config(name, url), sort_keys=True)):
++            raise ValueError('managed profile requires the exact text-only loopback configuration')
++        self.model, self.url = name, url
++        if not self.provisioned():
++            raise ValueError('unverified or unsupported managed Hermes home contents')
++
++    def provisioned(self):
++        try:
++            info = self.home.lstat()
++            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
++                    or _read_local_json(self.home / '.studiolo-native.json') != {'profile': SCOPE}
++                    or _read_local_json(self.home / 'config.yaml') != self.config):
++                return False
++            if any(item.name in _FORBID or item.is_symlink() for item in self.home.iterdir()):
++                return False
++            for name in ('profiles', 'plugins', 'hooks', 'cron'):
++                directory = self.home / name
++                if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
++                    return False
++            soul = self.home / 'SOUL.md'
++            if soul.exists() and soul.read_bytes() != (Path(__file__).resolve().parents[1] / 'SOUL.md').read_bytes():
++                return False
++            for name in ('state.db', 'state.db-wal', 'state.db-shm'):
++                path = self.home / name
++                if path.exists():
++                    info = path.lstat()
++                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
++                        return False
++            return True
++        except (OSError, ValueError, RuntimeError):
++            return False
++
++    def native_control_verified(self):
++        server = getattr(self._native_control, '_server', None)
++        return self.bound and server is not None and server.is_serving()
++
++    def check_wire(self, connection, request):
++        method, params = request.get('method'), request.get('params') or {}
++        if (not self.bound or not connection.native_owner or connection._operator is not True
++                or not isinstance(method, str) or method not in _ALLOWED or not isinstance(params, dict)):
++            return None
++        if method == 'session.create':
++            if (params.keys() - _CREATE or params.get('source') not in ('cli', 'tui', 'gui')
++                    or params.get('cwd', str(self.home)) != str(self.home) or params.get('toolsets', []) != []
++                    or params.get('model', self.model) != self.model or params.get('provider', 'custom') != 'custom'
++                    or params.get('base_url', self.url) != self.url):
++                return None
++            params = {**params, 'cwd': str(self.home), 'model': self.model, 'provider': 'custom', 'base_url': self.url,
++                      'toolsets': [], 'ignore_rules': True, 'max_turns': 1}
++        elif method == 'session.resume':
++            if params.keys() - _RESUME or not isinstance(params.get('session_id'), str):
++                return None
++        elif method == 'prompt.submit':
++            text = params.get('text')
++            if (params.keys() - _PROMPT or not isinstance(text, str) or not 0 < len(text) <= 32768
++                    or text.lstrip().startswith('/')):
++                return None
++        elif 'profile' in params:
++            return None
++        return {**request, 'params': params}
++
++    @contextmanager
++    def request(self):
++        self.generation += 1
++        self.operations += 1
++        try:
++            yield
++        except asyncio.CancelledError:
++            self.uncertain = True
++            raise
++        finally:
++            self.operations -= 1
++            self.generation += 1
++
++    def _trusted_policy(self, authority, source):
++        from gateway.config import Platform
++        from gateway.session_policy import policy_for_source
++        policy = policy_for_source(authority.runner, source) if source is not None else None
++        if (source is None or source.platform != Platform.LOCAL or policy is None
++                or policy.source not in ('cli', 'tui', 'gui') or policy.model != self.model
++                or policy.cwd != str(self.home) or policy.toolsets):
++            return False
++        launch = json.loads(policy.request_json)
++        return (launch.get('provider') == 'custom' and launch.get('base_url') == self.url
++                and launch.get('ignore_rules') is True and launch.get('toolsets') == [])
++
++    def allows_admitted_row(self, authority, ref, row):
++        live = authority.sessions.get(ref.session_id)
++        payload = row.get('payload', {})
++        return (self._trusted_policy(authority, live.source if live else None) and isinstance(payload, dict)
++                and not payload.keys() - {'text', 'finite', 'client', 'client_v1', 'local_operator_v1'}
++                and isinstance(payload.get('text'), str) and not payload['text'].lstrip().startswith('/'))
++
++    @staticmethod
++    def _runtime_idle(runner):
++        from gateway.config import Platform
++        from gateway.session_authorities import all_authorities
++        from gateway.session_runtime_workers import mutation_tasks, physical_workers, side_agents, owner_threads
++        authority = getattr(runner, 'session_authority', None)
++        if (authority is None or list(all_authorities(runner)) != [authority]
++                or runner.config.multiplex_profiles is not False or set(runner.adapters) - {Platform.LOCAL}
++                or runner._profile_adapters or runner._running_agents or runner._completion_deliveries_inflight
++                or runner._completion_notification_batches or runner._background_tasks
++                or mutation_tasks(authority) or tuple(physical_workers(authority)) or owner_threads(authority)
++                or side_agents(authority) or authority.pending_results or authority.pending_deliveries
++                or authority.native_waiters or authority.waiters or authority.executing):
++            return None
++        if any((live.task is not None and not live.task.done()) or live.controls.pending or live.settling
++               for live in authority.sessions.values()):
++            return None
++        return authority.persistence
++
++    async def idle(self, runner):
++        if not self.bound or self.operations or self.uncertain or not await asyncio.to_thread(self.provisioned):
++            return False
++        generation = self.generation
++        try:
++            store = self._runtime_idle(runner)
++            if store is None:
++                return False
++            pending = await asyncio.to_thread(store.admissions.pending_targets, statuses=_UNRESOLVED)
++            return (not pending and generation == self.generation and not self.operations and not self.uncertain
++                    and self._runtime_idle(runner) is store)
++        except Exception:
++            return False
++
++
++async def prepare(profile):
++    """Prepare the real native authority; the caller holds the upstream profile lock."""
++    from gateway.config import GatewayConfig
++    from gateway.run import GatewayRunner
++    from gateway.run_runtime import initialize_gateway_runtime
++    from gateway.session_ingress import executing_admission
++
++    class NativeRunner(GatewayRunner):
++        async def _handle_message(self, event, *args, **kwargs):
++            if (not executing_admission.get() or event.internal or event.get_command()
++                    or not profile._trusted_policy(self.session_authority, event.source)
++                    or not await asyncio.to_thread(profile.provisioned)):
++                raise ValueError('noncanonical or unverified ingress disabled')
++            return await super()._handle_message(event, *args, **kwargs)
++
++    runner = NativeRunner(GatewayConfig(platforms={}, multiplex_profiles=False))
++    runner.studiolo_managed_native = profile
++    runner._gateway_loop = asyncio.get_running_loop()
++    runner._running = True
++    await initialize_gateway_runtime(runner)
++    return runner
++
++
++async def serve(profile):
++    from gateway.control_socket import GatewayControlServer, build_identify_payload
++    from gateway.run_api import start_gateway_api, stop_gateway_api
++    from gateway.runtime_ownership import process_ownership
++    from gateway.status import remove_pid_file, write_pid_file
++    from hermes_constants import get_hermes_home
++    from persistence_assembly import close_stores_under
++
++    if get_hermes_home() != profile.home:
++        raise RuntimeError('boot home changed')
++    process_ownership.reserve([profile.home], purpose='studiolo-native')
++    control = api = runner = None
++    pid_record = False
++    try:
++        write_pid_file()
++        pid_record = True
++        runner = await prepare(profile)
++        desc = runner.session_runtime_descriptor
++
++        def identify():
++            return {**build_identify_payload(), **desc, 'studioloProfile': SCOPE}
++
++        control = GatewayControlServer(home=profile.home, verb_handlers={'identify': identify})
++        control.ticket_store = runner.session_ticket_store
++        # Do not register profile, cron-fire, plugin or lifecycle verbs.
++        if not await control.start():
++            raise RuntimeError('managed Hermes requires a real private native control socket')
++        profile._native_control = control
++        profile.bound = True
++        api = await start_gateway_api(runner)
++        desc.update(state='ready', api_origin=api.api_origin, capabilities=['session-authority-v1'])
++        stop = asyncio.Event()
++        loop = asyncio.get_running_loop()
++        for signum in (signal.SIGTERM, signal.SIGINT):
++            loop.add_signal_handler(signum, stop.set)
++        while True:
++            await stop.wait()
++            gate = runner.studiolo_canonical_maintenance
++            held = await asyncio.to_thread(gate._snapshot)
++            if (gate.held and held and held == gate._nonce and await profile.idle(runner)
++                    and await asyncio.to_thread(gate._snapshot) == held and await profile.idle(runner)):
++                profile.bound = False
++                desc['state'] = 'draining'
++                break
++            stop.clear()
++            logging.getLogger(__name__).warning('managed Hermes stop refused: hold and settle work first')
++    finally:
++        if runner is not None:
++            runner._running = False
++        if api is not None:
++            await stop_gateway_api(api)
++        if control is not None:
++            await control.stop()
++        if pid_record:
++            remove_pid_file()
++        close_stores_under(profile.home)
++        process_ownership.release(profile.home)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.parse_args()
++    if os.environ.get('HERMES_STUDIOLO_CANONICAL_MAINTENANCE') != '1' or not os.environ.get('HERMES_HOME'):
++        parser.error('explicit isolated HERMES_HOME and canonical maintenance opt-in required')
++    profile = ManagedNativeProfile(Path(os.environ['HERMES_HOME']))
++    # Rebuild the ambient environment before loading Hermes's own config and plugins.
++    keep = {'HOME', 'PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'HERMES_HOME',
++            'HERMES_STUDIOLO_CANONICAL_MAINTENANCE'}
++    for key in tuple(os.environ):
++        if key not in keep:
++            os.environ.pop(key)
++    os.environ.update(HERMES_DISABLE_LAZY_INSTALLS='1', OPENAI_BASE_URL=profile.url,
++                      OPENAI_API_KEY='managed-loopback-fixture', NO_PROXY='*')
++    asyncio.run(serve(profile))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tui_gateway/ws.py b/tui_gateway/ws.py
+--- a/tui_gateway/ws.py
++++ b/tui_gateway/ws.py
+@@ -668,7 +668,9 @@
+                 **({"session_authority": True} if authority_connection is not None else {}),
+             }},
+         })
+-        if ready_ok:
++        dedicated = authority_connection is not None and getattr(
++            authority_connection.authority.runner, 'studiolo_managed_native', None) is not None
++        if ready_ok and not dedicated:
+             # Live-apply skins Hermes activates mid-conversation, and track this peer for session-less
+             # global broadcasts write_json can't route.
+             server._ensure_skin_watcher()
+@@ -680,7 +682,8 @@
+         # Cross-backend liveness: a heartbeat row lets the startup orphan sweep tell "live but idle
+         # backend" from "truly orphaned". Idempotent and once-per-process, like the orphan sweep (the
+         # desktop app and web dashboard reach the agent via this sidecar, not entry.main()).
+-        _start_backend_liveness()
++        if not dedicated:
++            _start_backend_liveness()
+         if not ready_ok:
+             disconnect_reason = "ready_send_failed"
+             send_failures += 1
