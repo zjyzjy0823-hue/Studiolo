@@ -118,7 +118,10 @@ def respond(ident, *, result=None, code=None, message=None):
         out["result"] = result
     else:
         out["error"] = {"code": code, "message": message}
-    print(json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":")), flush=True)
+    # MCP stdio is UTF-8 even when a Windows pipe uses a legacy system code page.
+    line = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+    sys.stdout.buffer.write(line.encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def serve(core, stream):
@@ -127,7 +130,7 @@ def serve(core, stream):
         if len(raw) > MAX:
             raise Failure("MCP input exceeds limit")
         try:
-            obj = json.loads(raw)
+            obj = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeError):
             respond(None, code=-32700, message="Parse error")
             continue

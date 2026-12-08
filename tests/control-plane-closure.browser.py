@@ -38,7 +38,7 @@ TOOLS = "/api/v1/agent/dev-tools"
 ALL_SCOPES = ["ticket:read", "ticket:create", "ticket:note", "workspace:graph:read",
               "workspace:receipt:read", "workspace:draft:write"]
 BRIDGE = Path("agent-adapters/hermes/dev_tools_mcp.py").resolve()
-TITLE, TASK, NOTE = "隔离验收：原始工单", "验证源文件与基线相符", "Hermes 工具回执用例"
+TITLE, TASK, NOTE = "隔离验收：原始工单", "验证源文件与基线相符 🧪", "Hermes 工具回执用例"
 ACCEPT = "检查隔离工作树中的 marker.txt"
 uid = lambda: str(uuid4())
 ok = fixture.checked
@@ -58,7 +58,7 @@ class Mcp:
         message = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notify:
             message["id"] = self.serial
-        self.proc.stdin.write((json.dumps(message) + "\n").encode())
+        self.proc.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
         await self.proc.stdin.drain()
         if not notify:
             async with asyncio.timeout(20):
@@ -81,9 +81,13 @@ async def mcp(base, token, state, suffix):
     config = state / ("tool-" + suffix + ".json")
     with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
         json.dump({"coreUrl": base, "token": token}, out)
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(state)}
+    if os.name == "nt":
+        # Winsock loads its TCP providers from SystemRoot; keep the rest of the user environment private.
+        env["SystemRoot"] = os.environ["SystemRoot"]
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(BRIDGE), str(config),
-        env={"PATH": os.environ.get("PATH", ""), "HOME": str(state)}, stdin=asyncio.subprocess.PIPE,
+        env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         client = Mcp(proc)
@@ -117,7 +121,7 @@ class EvidenceNode:
     async def run(self):
         async with websockets.connect(self.wsurl) as ws:
             await ws.send(json.dumps({"type":"auth","token":self.token,"hello":{
-                "platform":"linux","hostname":"disposable-closure","allowedRoots":[str(self.repo)],
+                "platform":"windows" if os.name == "nt" else "linux","hostname":"disposable-closure","allowedRoots":[str(self.repo)],
                 "adapters":[{"provider":"opencode","status":"ready","version":"test","capabilities":
                              ["history","models","orch.worktree.v1","orch.dispatch.v2"]}]}}))
             assert json.loads(await ws.recv())["type"] == "NodeReady"
@@ -248,7 +252,8 @@ async def scenario(base, root):
             bad_draft = {**write_graph,"requestKey":uid(),"expectedRevision":revision,
                          "nodes":[{**draft,"state":"succeeded","headSha":commit}]}
             await tools.call("workspace_propose",bad_draft,denied=True)
-            assert (await tools.call("workspace_graph",{"workspaceId":wid,"generation":gen}))["revision"] == revision
+            wire_graph = await tools.call("workspace_graph",{"workspaceId":wid,"generation":gen})
+            assert wire_graph["revision"] == revision and wire_graph["nodes"][0]["title"] == TASK
             no_targets = await create(TOOLS+"/grants",{"agentId":agent["id"],"scopes":["ticket:create"]})
             async with mcp(base,no_targets["token"],root,"write-only") as limited:
                 offered = (await limited.rpc("tools/list",{}))["tools"]
@@ -262,7 +267,7 @@ async def scenario(base, root):
             assert ok(await http.get(RUNS, headers=owner))["items"] == [] and node.count == 0
 
             browser = await pw.chromium.launch(executable_path=os.environ["SMOKE_CHROMIUM"], headless=True,
-                args=["--no-sandbox","--no-zygote","--single-process","--disable-gpu","--disable-dev-shm-usage"])
+                args=[] if os.name == "nt" else ["--no-sandbox","--no-zygote","--single-process","--disable-gpu","--disable-dev-shm-usage"])
             try:
                 page = await browser.new_page(viewport={"width":1440,"height":930})
                 problems, sends, committed = [], [], []
@@ -371,7 +376,8 @@ async def scenario(base, root):
 async def main():
     with TemporaryDirectory(prefix="studiolo-control-closure-") as temp, socket.socket() as listener:
         listener.bind(("127.0.0.1",0))
-        server = uvicorn.Server(uvicorn.Config(fixture.app,lifespan="on",log_level="error",access_log=False))
+        server = uvicorn.Server(uvicorn.Config(fixture.app,lifespan="on",log_level="error",access_log=False,
+            timeout_graceful_shutdown=4))  # Edge can close a loopback socket after its Proactor callback.
         runner = asyncio.create_task(server.serve(sockets=[listener]))
         try:
             async with asyncio.timeout(30):
