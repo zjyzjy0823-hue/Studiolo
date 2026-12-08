@@ -354,7 +354,26 @@ class PostgreSQLBackup(unittest.TestCase):
             current = backup.schema()
             self.assertEqual(current, "4242abcd0001")
             initial = backup.schema_fingerprint()
-            archive = backup.verify(current)
+            # Debug proof comparisons only for this generated fixture, never production dumps.
+            from ops.studioloctl import pg
+            captured = []
+            def record_schema(blob):
+                import re
+                captured.append(re.sub(rb"(\\\\(?:un)?restrict )[A-Za-z0-9]+", rb"\\1[fixture]", blob))
+                return canonical_schema(blob)
+            canonical_schema = pg._canonical_schema
+            try:
+                with mock.patch.object(pg, "_canonical_schema", side_effect=record_schema):
+                    archive = backup.verify(current)
+            except pg.PgError:
+                if len(captured) >= 3:
+                    import difflib
+                    for i in range(1, len(captured)):
+                        diff = difflib.unified_diff(
+                            captured[i-1].decode().splitlines(), captured[i].decode().splitlines(),
+                            f"fixture schema {i-1}", f"fixture schema {i}", n=2)
+                        print("\\n".join(list(diff)[:60]), flush=True)
+                raise
             self.assertIsInstance(archive, Path)
             self.assertTrue(archive.is_file() and not archive.is_symlink())
             self.assertEqual(archive.parent.resolve(), self.backups.resolve())
