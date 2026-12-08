@@ -30,10 +30,33 @@ def metadata(directory, *, sid=SESSION):
 PIN = {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}
 
 
-def completed():
-    event = {"type": "session.execution.succeeded", "data": {"sessionID": SESSION}}
+def inbox_id(sid):
+    return f"msg_{sid}"
+
+
+def receipt(sid=SESSION):
+    return httpx.Response(200, json={"data": {"id": inbox_id(sid), "type": "user", "sessionID": sid}})
+
+
+def persisted(sid=SESSION):
+    return httpx.Response(200, json={"data": [
+        {"type": "idle", "outcome": "succeeded", "id": f"msg_idle_{sid}"},
+        {"type": "assistant", "id": f"msg_answer_{sid}", "content": [], "time": {"completed": 1}},
+        {"type": "user", "id": inbox_id(sid)},
+    ]})
+
+
+def completion_events(sid):
+    return [
+        {"type": "session.inbox.delivered", "data": {"sessionID": sid, "inboxID": inbox_id(sid)}},
+        {"type": "session.execution.succeeded", "data": {"sessionID": sid}},
+    ]
+
+
+def completed(*sessions):
+    events = [e for sid in sessions or (SESSION,) for e in completion_events(sid)]
     return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                          text=f"data: {json.dumps(event)}\n\n")
+                          text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
 
 
 async def send(adapter, cwd, emit):
@@ -64,12 +87,14 @@ def test_open_and_send_use_verified_session_and_query_directory(tmp_path):
             return httpx.Response(200, json={"data": metadata(checkout)})
         if path == "/api/event":
             return completed()
+        if (request.method, path) == ("GET", f"{READ}/message"):
+            return persisted()
         if (request.method, path) == ("POST", PROMPT):
             assert request.url.params["location[directory]"] == str(checkout)
-            assert json.loads(request.content)["prompt"]["text"] == "fixture task"
+            assert json.loads(request.content) == {"text": "fixture task"}
             assert not emitted
             prompted = True
-            return httpx.Response(204)
+            return receipt()
         pytest.fail(f"Unexpected HTTP route: {request.method} {path}")
 
     async def emit(frame):
@@ -209,9 +234,11 @@ def test_direct_chat_preserves_unbound_location_compatibility(tmp_path):
             return httpx.Response(200, json={"id": SESSION, "directory": str(tmp_path)})
         if path == "/api/event":
             return completed()
+        if path == f"{READ}/message":
+            return persisted()
         if path == PROMPT:
             assert "location[directory]" not in request.url.params
-            return httpx.Response(204)
+            return receipt()
         pytest.fail(f"Unexpected route: {request.method} {path}")
 
     async def run():
@@ -264,12 +291,11 @@ def test_node_pins_two_real_worktrees_through_opencode_and_replays_receipt(tmp_p
                 {"providerID": PIN["providerID"], "modelID": PIN["id"]},
             ]})
         if path == "/api/event":
-            events = ({"type": "session.execution.succeeded", "data": {"sessionID": sid}}
-                      for sid in sessions)
-            return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                                  text="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+            return completed(*sessions)
         if path.startswith(f"{OPEN}/"):
             sid = path.split("/")[3]
+            if method == "GET" and path.endswith("/message"):
+                return persisted(sid)
             if method == "GET":
                 row = metadata(sessions[sid], sid=sid)
                 if sid in models:
@@ -288,11 +314,11 @@ def test_node_pins_two_real_worktrees_through_opencode_and_replays_receipt(tmp_p
                 cwd = sessions[sid]
                 assert Path(request.url.params["location[directory]"]) == cwd
                 assert (cwd / filename).read_text(encoding="utf-8") == "ORIGINAL"
-                text = json.loads(request.content)["prompt"]["text"]
+                text = json.loads(request.content)["text"]
                 (cwd / filename).write_text(text, encoding="utf-8")
                 assert text not in writes
                 writes[text] = cwd
-                return httpx.Response(204)
+                return receipt(sid)
         pytest.fail(f"Unexpected OpenCode route: {method} {path}")
 
     def core(request):
@@ -398,10 +424,12 @@ def test_isolated_prompt_honors_explicit_model_pin_or_never_submits(tmp_path, re
             return httpx.Response(404 if result == "unavailable" else 204)
         if path == "/api/event":
             return completed()
+        if method == "GET" and path == f"{READ}/message":
+            return persisted()
         if path == PROMPT and method == "POST":
             assert result == "exact", "No prompt can reach a fallback model"
             assert request.url.params["location[directory]"] == str(tmp_path)
-            return httpx.Response(204)
+            return receipt()
         pytest.fail(f"Unexpected OpenCode route: {method} {path}")
 
     async def emit(frame):

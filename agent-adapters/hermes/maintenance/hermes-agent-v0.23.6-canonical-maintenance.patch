@@ -1,0 +1,302 @@
+diff --git a/gateway/run_api.py b/gateway/run_api.py
+--- a/gateway/run_api.py
++++ b/gateway/run_api.py
+@@ -14,6 +14,7 @@
+ """
+ 
+ import asyncio
++from contextlib import suppress
+ from dataclasses import dataclass
+ import errno
+ import logging
+@@ -264,6 +265,7 @@
+ 
+ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, webapp=None) -> GatewayAPIHandle:
+     global _ACTIVE_RUNNER
++    from gateway.studiolo_canonical_maintenance import CanonicalMaintenance
+     from gateway.webapp_listener import dial_origin, loopback_companion
+     from hermes_cli.web_server_boundary import (
+         _dashboard_public_hosts, listener_auth_required, public_hosts_engage_gate, public_url_hosts,
+@@ -314,6 +316,12 @@
+         state.bound_port = listener.getsockname()[1]
+         if state.loopback_companion:
+             companion = _companion_socket(state.loopback_companion, state.bound_port, config.backlog)
++        # Observe a pre-existing private lease before Uvicorn can admit a
++        # canonical socket. Non-Ws and other runtimes are not covered here.
++        maintenance = CanonicalMaintenance.from_environment(runner)
++        runner.studiolo_canonical_maintenance = maintenance
++        if maintenance is not None:
++            await maintenance.refresh()
+         # Loading the ASGI graph may fail too; it owns the same bound socket.
+         if not config.loaded:
+             config.load()
+@@ -339,10 +347,16 @@
+ 
+     async def serve():
+         global _ACTIVE_RUNNER
++        watcher = (asyncio.create_task(maintenance.watch(), name='studiolo-canonical-maintenance')
++                   if maintenance is not None else None)
+         try:
+             await server.main_loop()
+         finally:
+             try:
++                if watcher is not None:
++                    watcher.cancel()
++                    with suppress(asyncio.CancelledError):
++                        await watcher
+                 await server.shutdown(sockets=sockets)
+             finally:
+                 listener.close()
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -365,6 +365,12 @@
+             # unknown keys; every other handler validates ``profile`` itself.
+             if method in _PROFILE_IMPLICIT:
+                 params = {key: value for key, value in params.items() if key != 'profile'}
++        maintenance = getattr(getattr(self.authority, 'runner', None), 'studiolo_canonical_maintenance', None)
++        if maintenance is not None and maintenance.refuses(method, params, self.authority.sessions):
++            # A typed refusal, not -32601: the WS layer must not pass this
++            # request to a legacy/plugin fallback while the canonical gate is held.
++            return {'jsonrpc': '2.0', 'id': rid, 'error': {
++                'code': 4001, 'message': 'runtime_draining', 'data': {'reason': 'runtime_draining'}}}
+         from gateway.session_presence import touch
+         try:
+             touch(self, method, params)  # the user's own input, even when the request is then refused
+@@ -685,7 +691,12 @@
+         reconnect = ref.session_id in self.reconnects
+         self.reconnects.discard(ref.session_id)
+         requested = ref.session_id
+-        if 'latest' in params:
++        maintenance = getattr(getattr(self.authority, 'runner', None), 'studiolo_canonical_maintenance', None)
++        maintenance_resume = maintenance is not None and maintenance.held
++        if maintenance_resume:
++            if maintenance.refuses('session.resume', params, self.authority.sessions):
++                raise AuthorityRefusal('runtime_draining')
++        elif 'latest' in params:
+             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
+             # actor may read (workspace first), resolved by the owner like a title.
+             from gateway.session_local_title import resolve_latest_session
+@@ -735,7 +746,8 @@
+         self.authority.authorize(self.actor, ref, 'session:read')
+         mounted = self.authority.sessions[ref.session_id].source
+         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.
+-        if 'session:control' in self.actor.capabilities and getattr(mounted, 'platform', None) == Platform.LOCAL:
++        if (not maintenance_resume and 'session:control' in self.actor.capabilities
++                and getattr(mounted, 'platform', None) == Platform.LOCAL):
+             # A client attaching (main's `hermes -c` was a new process) re-reads the config-derived settings
+             # (CFG-2); a snapshot poll on this attachment does not. Any open still adopts a frozen Bot Chat
+             # whose earlier open found it busy (Desktop's warm `session.activate` resumes on one connection).
+@@ -748,19 +760,21 @@
+         # A client opening the session (not a poll on its attachment, not a reconnect): the open is queued
+         # before the attach yields, so no turn another viewer submits meanwhile runs ahead of it.
+         opening = None
+-        if ref.session_id not in self.subscriptions and not (reconnect and ref.session_id == requested):
++        if (not maintenance_resume and ref.session_id not in self.subscriptions
++                and not (reconnect and ref.session_id == requested)):
+             from gateway.session_open import open_local
+             opening = open_local(self.authority, ref)
+         try:
+             snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
+             self.subscriptions[ref.session_id] = snapshot.subscription_id
+             self.handed_back.discard(ref.session_id)
+-            self._spawn_notice(ref)
++            if not maintenance_resume:
++                self._spawn_notice(ref)
+             # Only local routes have a frozen local launch policy to project; with it, main's banner and
+             # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
+             info = {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
+             live = self.authority.sessions[snapshot.handle.ref.session_id]
+-            if live.source is not None and live.source.platform == Platform.LOCAL:
++            if not maintenance_resume and live.source is not None and live.source.platform == Platform.LOCAL:
+                 from gateway.session_policy import policy_for_source, refresh_profile_hooks
+                 policy = policy_for_source(self.authority.runner, live.source)
+                 await asyncio.to_thread(refresh_profile_hooks, policy)
+diff --git a/gateway/studiolo_canonical_maintenance.py b/gateway/studiolo_canonical_maintenance.py
+new file mode 100644
+--- /dev/null
++++ b/gateway/studiolo_canonical_maintenance.py
+@@ -0,0 +1,183 @@
++"""Optional POSIX lease for *canonical* Hermes gateway RPC admission.
++
++This module never claims whole-gateway quiescence. No network control route and
++no lifecycle action; the owner publishes a private request and matching release.
++"""
++from __future__ import annotations
++
++import asyncio
++from contextlib import contextmanager, suppress
++import json
++import os
++from pathlib import Path
++import re
++import secrets
++import stat
++import time
++
++_DIR = '.studiolo-maintenance'
++_REQUEST = 'canonical.request.json'
++_RELEASE = 'canonical.release.json'
++_STATUS = 'canonical.status.json'
++_NONCE = re.compile(r'[0-9a-f]{32}')
++_UNKNOWN = ''
++_STALE_AFTER = 3.0
++
++# New effects are refused by default, including unreviewed legacy fallback and
++# plugin RPCs. Existing transports still exchange authenticated control and receipts.
++_CONTINUATIONS = frozenset({
++    'ping', 'gateway.ping', 'runtime.describe', 'client.capabilities',
++    'session.info', 'session.list', 'session.active_list', 'session.events.since',
++    'prompt.receipt', 'prompt.cancel', 'session.interrupt',
++    'approval.pending', 'approval.received', 'approval.respond', 'clarify.respond', 'clarify.lock',
++    'cron.status', 'cron.recover', 'cron.cancel',
++    'worker.adopt', 'worker.persist',
++})
++_RESUME_FIELDS = frozenset({'session_id', 'omit_messages', 'display_projection', 'defer_history', 'cols'})
++_WORKER_RESERVATIONS = frozenset({'child.reserve', 'delegation.dispatch'})
++
++
++def _unique_pairs(pairs):
++    value = dict(pairs)
++    if len(value) != len(pairs):
++        raise ValueError('duplicate fields')
++    return value
++
++
++class CanonicalMaintenance:
++    def __init__(self, home: Path, runner):
++        self.home = home
++        self.runner = runner
++        self._nonce = _UNKNOWN
++        self._observed = float('-inf')
++
++    @classmethod
++    def from_environment(cls, runner) -> CanonicalMaintenance | None:
++        enabled = os.environ.get('HERMES_STUDIOLO_CANONICAL_MAINTENANCE')
++        if enabled is None:
++            return None
++        if os.name != 'posix' or enabled != '1':
++            raise ValueError('HERMES_STUDIOLO_CANONICAL_MAINTENANCE requires POSIX and value 1')
++        from hermes_constants import get_hermes_home
++        return cls(get_hermes_home(), runner)
++
++    @property
++    def held(self) -> bool:
++        # Missing/unsafe/unreadable directory, bad request, stalled observation:
++        # fail closed. A valid held lease never expires.
++        return self._nonce is not None or time.monotonic() - self._observed > _STALE_AFTER
++
++    def refuses(self, method, params, sessions) -> bool:
++        if not self.held:
++            return False
++        if method == 'session.resume':
++            # Re-attach only to an exact already-live session. Do not resolve
++            # titles, migrate cold records, launch hooks, or rebind credentials.
++            sid = params.get('session_id')
++            return not isinstance(sid, str) or sid not in sessions or bool(params.keys() - _RESUME_FIELDS)
++        if method == 'session.detach':
++            return params.get('end_reason') is not None
++        if method == 'worker.persist':
++            operation = params.get('operation')
++            # Upstream still authorizes this against a live, already-adopted
++            # execution. Child reservation and new delegation are not settlement.
++            return not isinstance(operation, str) or operation in _WORKER_RESERVATIONS
++        return not isinstance(method, str) or method not in _CONTINUATIONS
++
++    @contextmanager
++    def _directory(self):
++        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
++        if self.home != self.home.resolve(strict=True):
++            raise PermissionError('uncanonical Hermes home')
++        parent = os.open(self.home, flags)
++        try:
++            info = os.fstat(parent)
++            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
++                raise PermissionError('unsafe Hermes home')
++            fd = os.open(_DIR, flags, dir_fd=parent)
++            try:
++                info = os.fstat(fd)
++                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
++                    raise PermissionError('unsafe canonical maintenance directory')
++                yield fd
++            finally:
++                os.close(fd)
++        finally:
++            os.close(parent)
++
++    @staticmethod
++    def _nonce_file(directory, name):
++        try:
++            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
++            try:
++                info = os.fstat(fd)
++                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
++                        or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 256):
++                    return _UNKNOWN
++                raw = os.read(fd, 257)
++            finally:
++                os.close(fd)
++            if len(raw) != info.st_size:
++                return _UNKNOWN
++            request = json.loads(raw.decode('ascii'), object_pairs_hook=_unique_pairs)
++        except (OSError, ValueError, RuntimeError):
++            return _UNKNOWN
++        if (not isinstance(request, dict) or set(request) != {'nonce'}
++                or not isinstance(request['nonce'], str) or _NONCE.fullmatch(request['nonce']) is None):
++            return _UNKNOWN
++        return request['nonce']
++
++    @classmethod
++    def _held_nonce(cls, fd):
++        nonce = cls._nonce_file(fd, _REQUEST)
++        # Release is explicit and scoped to exactly this lease. Missing files,
++        # boot, controller loss, or a stale release cannot re-open admission.
++        if nonce and nonce == cls._nonce_file(fd, _RELEASE):
++            return None
++        return nonce
++
++    def _snapshot(self):
++        try:
++            with self._directory() as fd:
++                return self._held_nonce(fd)
++        except (OSError, ValueError, RuntimeError):
++            return _UNKNOWN
++
++    def _publish(self, nonce, instance_id):
++        try:
++            with self._directory() as fd:
++                # A slow writer must not describe a changed or released lease.
++                if self._held_nonce(fd) != nonce:
++                    return
++                if not nonce or instance_id is None:
++                    with suppress(FileNotFoundError):
++                        os.unlink(_STATUS, dir_fd=fd)
++                    return
++                temporary = '.canonical-status-' + secrets.token_hex(16)
++                out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
++                try:
++                    with os.fdopen(out, 'w', encoding='ascii') as stream:
++                        json.dump({'nonce': nonce, 'pid': os.getpid(), 'instanceId': instance_id,
++                                   'publishedAt': time.time(), 'canonicalAdmitting': False,
++                                   'scope': 'canonical-ws', 'wholeGatewayProven': False}, stream)
++                    os.replace(temporary, _STATUS, src_dir_fd=fd, dst_dir_fd=fd)
++                finally:
++                    with suppress(FileNotFoundError):
++                        os.unlink(temporary, dir_fd=fd)
++        except (OSError, ValueError, RuntimeError):
++            return
++
++    async def refresh(self):
++        observed = time.monotonic()
++        self._nonce = await asyncio.to_thread(self._snapshot)
++        self._observed = observed
++        desc = getattr(self.runner, 'session_runtime_descriptor', None) or {}
++        instance_id = desc.get('instance_id')
++        if desc.get('state') != 'ready' or not isinstance(instance_id, str) or _NONCE.fullmatch(instance_id) is None:
++            instance_id = None
++        await asyncio.to_thread(self._publish, self._nonce, instance_id)
++
++    async def watch(self):
++        while True:
++            await self.refresh()
++            await asyncio.sleep(.5)

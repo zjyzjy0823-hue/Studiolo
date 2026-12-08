@@ -38,6 +38,8 @@ from .base import (
 )
 
 _QUIET_TURN_SECONDS = 120.0
+_V2_RECEIPT_SECONDS = 12.0
+_V2_RECEIPT_PAGE = 100
 _SERVE_READY_TIMEOUT_SECONDS = 15.0
 _SERVE_READY_POLL_SECONDS = 0.5
 _V2_COMPACTION_ENDED = {
@@ -596,23 +598,25 @@ class OpenCodeAdapter(AgentAdapter):
                 pass
         raise UnsupportedProtocol(f"Expected a JSON response from OpenCode for {res.request.method} {res.request.url.path}")
 
-    async def _detect_generation(self, client: httpx.AsyncClient) -> Literal["1.x", "2.x"] | None:
-        def generation_from_version(version: Any) -> Literal["1.x", "2.x"] | None:
+    async def _observe_release(self, client: httpx.AsyncClient) -> tuple[Literal["1.x", "2.x"] | None, str]:
+        def release(value: Any) -> tuple[Literal["1.x", "2.x"] | None, str]:
+            version = value.strip() if isinstance(value, str) else ""
             match = re.match(r"\s*(\d+)(?:\.|$)", str(version or ""))
             if not match:
-                return None
-            return "1.x" if match.group(1) == "1" else "2.x" if match.group(1) == "2" else None
+                return None, version
+            generation = "1.x" if match.group(1) == "1" else "2.x" if match.group(1) == "2" else None
+            return generation, version
 
         try:
             info = await client.get(f"{self.serve_url}/api/info", timeout=2)
             if info.status_code == 404:
-                return "1.x"
+                return "1.x", ""
             if info.status_code == 200:
                 payload = self._optional_json(info)
                 if isinstance(payload, dict):
-                    generation = generation_from_version(payload.get("version"))
-                    if generation:
-                        return generation
+                    observed = release(payload.get("version"))
+                    if observed[0]:
+                        return observed
         except httpx.HTTPError:
             pass
 
@@ -622,10 +626,29 @@ class OpenCodeAdapter(AgentAdapter):
                 if response.status_code == 200:
                     payload = self._optional_json(response)
                     if isinstance(payload, dict):
-                        return generation_from_version(payload.get("version")) or "1.x"
+                        observed = release(payload.get("version"))
+                        if observed[0]:
+                            return observed
+                        if not observed[1]:
+                            return "1.x", ""
             except httpx.HTTPError:
                 continue
-        return None
+        return None, ""
+
+    async def _detect_generation(self, client: httpx.AsyncClient) -> Literal["1.x", "2.x"] | None:
+        return (await self._observe_release(client))[0]
+
+    @staticmethod
+    def _v2_receipt_protocol(version: str) -> bool:
+        """Select before any prompt POST; never probe a schema by submitting a turn."""
+        if version == "2.4.4":
+            return True
+        # The integration previously used the nested pre-2.4.4 shape. Don't
+        # assume later/unidentified builds are safe to send to by trial/error.
+        parts = re.fullmatch(r"2\.([0-9]{1,4})\.([0-9]{1,4})(?:[-+][A-Za-z0-9.\-]+)?", version)
+        if parts and (int(parts[1]), int(parts[2])) < (4, 4):
+            return False
+        raise UnsupportedProtocol("OpenCode v2 的提示协议版本未验证；本次未提交提示")
 
     async def _probe_api_prefix(self, client: httpx.AsyncClient) -> str | None:
         generation = await self._detect_generation(client)
@@ -1263,17 +1286,22 @@ class OpenCodeAdapter(AgentAdapter):
         checkout = self._orch_checkout(raw_checkout) if raw_checkout is not None else None
         client = self._isolated_client if checkout is not None else self._client
         async with client() as c:
+            # Refresh the release for each write. A separately managed server
+            # can be replaced between probe/open and its first prompt.
+            generation, release = await self._observe_release(c)
+            if generation is None:
+                raise UnsupportedProtocol("无法验证 OpenCode 服务器协议；本次未提交提示")
+            self._generation = generation
+            receipt_protocol = generation == "2.x" and self._v2_receipt_protocol(release)
             if checkout is not None:
-                await self._require_orch_v2(c)
+                if generation != "2.x":
+                    raise UnsupportedProtocol("Isolated OpenCode requires its native 2.x protocol")
                 await self._read_orch_session(c, session_id, checkout)
                 prefix, directory = "/api", checkout
             else:
-                prefix = await self._detect_api_prefix(c)
+                prefix = "/api" if generation == "2.x" else ""
                 directory = await self._session_directory(c, prefix, session_id)
             if prefix == "/api":
-                if checkout is None:
-                    await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id,
-                                "requestId": request_id, "provider": self.provider})
                 try:
                     await self._send_prompt_v2(
                         c,
@@ -1286,6 +1314,7 @@ class OpenCodeAdapter(AgentAdapter):
                         attachments=attachments,
                         options=options,
                         worktree_cwd=checkout,
+                        receipt_protocol=receipt_protocol,
                     )
                 finally:
                     self._global_forms.pop(session_id, None)
@@ -1692,6 +1721,82 @@ class OpenCodeAdapter(AgentAdapter):
                 return {"status": "interrupted"}
         return None
 
+    @staticmethod
+    def _inbox_receipt(raw: Any, session_id: str) -> str | None:
+        item = raw.get("data") if isinstance(raw, dict) else None
+        if (not isinstance(item, dict) or item.get("sessionID") != session_id
+                or item.get("type") != "user"):
+            return None
+        ident = item.get("id")
+        return ident if isinstance(ident, str) and re.fullmatch(r"msg_[A-Za-z0-9_-]{1,251}", ident) else None
+
+    @staticmethod
+    def _receipt_projection(rows: list, inbox_id: str) -> dict[str, Any] | None:
+        # OpenCode 2.4.4 projects the delivered user row using exactly the
+        # ID returned by POST. Match it, not text, latest idle, or clock time.
+        if not all(isinstance(row, dict) for row in rows):
+            return None
+        at = [i for i, row in enumerate(rows) if row.get("id") == inbox_id and row.get("type") == "user"]
+        if len(at) != 1:
+            return None
+        text = {}
+        assistant_completed = False
+        for row in reversed(rows[:at[0]]):  # Read chronologically from that exact user row.
+            kind = row.get("type")
+            if kind == "idle":
+                status = row.get("outcome")
+                if status in ("failed", "interrupted") or (status == "succeeded" and assistant_completed):
+                    return {"status": status, "error": row.get("error"), "text": text}
+                return None
+            if kind != "assistant":
+                # Another user/synthetic input, or an unknown boundary, came
+                # first. Never assign a session-level terminal to this receipt.
+                return None
+            rid, content = row.get("id"), row.get("content")
+            if not isinstance(rid, str) or not isinstance(content, list) or rid in text:
+                return None
+            stamp = row.get("time")
+            assistant_completed = (isinstance(stamp, dict) and type(stamp.get("completed")) is int
+                                   and stamp["completed"] > 0 and not row.get("error"))
+            text[rid] = "".join(part["text"] for part in content if isinstance(part, dict)
+                                and part.get("type") == "text" and isinstance(part.get("text"), str))
+        return None
+
+    async def _reconcile_v2_receipt(
+        self, client: httpx.AsyncClient, *, session_id: str, inbox_id: str, location: dict | None,
+    ) -> dict[str, Any] | None:
+        self.metrics.inc("stream_reconciles")
+        params = {**(location or {}), "order": "desc", "limit": str(_V2_RECEIPT_PAGE)}
+        deadline = time.monotonic() + _V2_RECEIPT_SECONDS
+        # One admitted prompt, bounded read-only recovery. This never retries
+        # POST, changes delivery, or infers success from session idle alone.
+        while True:
+            try:
+                response = await client.get(f"{self.serve_url}/api/session/{session_id}/message",
+                                            params=params, timeout=min(3, max(0.1, deadline - time.monotonic())))
+                payload = self._optional_json(response)
+            except (httpx.HTTPError, ValueError):
+                return None
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or len(rows) > _V2_RECEIPT_PAGE:
+                return None
+            if result := self._receipt_projection(rows, inbox_id):
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.35, remaining))
+
+    @staticmethod
+    async def _v2_event_lines(stream: httpx.Response):
+        try:
+            async for line in stream.aiter_lines():
+                yield line
+        except httpx.TransportError:
+            # Lost SSE transport is a read failure, not permission to resend
+            # the already admitted prompt. Reconcile via read-only endpoints.
+            return
+
     async def _send_prompt_v2(
         self,
         c: httpx.AsyncClient,
@@ -1705,6 +1810,7 @@ class OpenCodeAdapter(AgentAdapter):
         attachments: list[dict[str, Any]] | None = None,
         options: dict[str, str] | None = None,
         worktree_cwd: Path | None = None,
+        receipt_protocol: bool = False,
     ) -> None:
         if options and options.get("agent"):
             a_res = await c.post(
@@ -1751,6 +1857,10 @@ class OpenCodeAdapter(AgentAdapter):
         global_forms = self._global_forms.setdefault(session_id, set())
         has_text_emitted = False
         last_seq: int | None = None
+        receipt = None
+        delivered = False
+        seen_text: dict[str, str] = {}
+        scoped = {"sessionId": session_id, "runId": run_id, "requestId": request_id}
 
         # This is a turn event stream, so a silent tool must not hit the request read timeout.
         stream_timeout = httpx.Timeout(180.0, connect=4.0, read=None)
@@ -1775,12 +1885,17 @@ class OpenCodeAdapter(AgentAdapter):
                     raise OpenCodeOrchModelUnavailable("OpenCode did not retain the requested model")
                 location = {"location[directory]": str(worktree_cwd)}
             p_res = await c.post(f"{self.serve_url}/api/session/{session_id}/prompt", params=location,
-                                 json={"prompt": prompt})
-            self._require_json_or_no_content(p_res)
-            if worktree_cwd is not None:
-                await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id,
-                            "requestId": request_id, "provider": self.provider})
-            async for line in stream.aiter_lines():
+                                 json=prompt if receipt_protocol else {"prompt": prompt})
+            response = self._require_json_or_no_content(p_res)
+            if receipt_protocol:
+                receipt = self._inbox_receipt(response, session_id)
+                if receipt is None:
+                    await emit({"type": "Failed", "provider": self.provider, **scoped,
+                                "code": "opencode_receipt_unverified",
+                                "message": "OpenCode 未返回可核对的接单回执；本次没有重发"})
+                    return
+            await emit({"type": "Accepted", "provider": self.provider, **scoped})
+            async for line in self._v2_event_lines(stream):
                 if not line.startswith("data:"):
                     continue
                 try:
@@ -1803,6 +1918,24 @@ class OpenCodeAdapter(AgentAdapter):
                 )
                 if evt_sid and evt_sid != session_id and not global_form:
                     continue
+                if receipt_protocol:
+                    if evt_sid != session_id and not global_form:
+                        continue
+                    if etype == "session.inbox.delivered":
+                        if data.get("inboxID") == receipt:
+                            delivered = True
+                        elif delivered:
+                            # A second input now shares this execution.
+                            # Only an unambiguous persisted receipt may settle it.
+                            break
+                        continue
+                    if not delivered:
+                        continue
+                    if etype in ("session.execution.succeeded", "session.execution.failed",
+                                 "session.execution.interrupted"):
+                        # A session-wide terminal has no inbox ID. Use it to
+                        # start reading, never to settle an individual prompt.
+                        break
 
                 # History sequences belong to the session, even on the global stream.
                 if not global_form:
@@ -1821,6 +1954,11 @@ class OpenCodeAdapter(AgentAdapter):
                 elif etype == "session.text.delta":
                     delta = data.get("delta")
                     if isinstance(delta, str) and delta:
+                        if receipt_protocol:
+                            assistant_id = data.get("assistantMessageID")
+                            if not isinstance(assistant_id, str) or not assistant_id:
+                                continue
+                            seen_text[assistant_id] = seen_text.get(assistant_id, "") + delta
                         has_text_emitted = True
                         await emit({"type": "TextDelta", "sessionId": session_id, "runId": run_id, "text": delta})
                 elif etype == "session.reasoning.delta":
@@ -2011,9 +2149,18 @@ class OpenCodeAdapter(AgentAdapter):
                     await emit({"type": "Completed", "sessionId": session_id, "runId": run_id, "requestId": request_id})
                     return
 
-        terminal = await self._reconcile_v2_terminal(c, session_id=session_id, after=last_seq)
+        if receipt is not None:
+            terminal = await self._reconcile_v2_receipt(c, session_id=session_id, inbox_id=receipt, location=location)
+            if terminal is not None:
+                for rid, body in terminal["text"].items():
+                    prior = seen_text.get(rid, "")
+                    if body.startswith(prior) and (delta := body[len(prior):]):
+                        await emit({"type": "TextDelta", "sessionId": session_id, "runId": run_id, "text": delta})
+        else:
+            terminal = await self._reconcile_v2_terminal(c, session_id=session_id, after=last_seq)
         if terminal is None:
-            code, message = "stream_closed", "opencode v2 事件流已关闭但未收到完成信号"
+            code, message = (("opencode_receipt_unverified", "无法核对本次 OpenCode 回合的结束回执；没有重发提示")
+                             if receipt_protocol else ("stream_closed", "opencode v2 事件流已关闭但未收到完成信号"))
         elif terminal["status"] == "succeeded":
             await emit({"type": "Completed", "sessionId": session_id, "runId": run_id, "requestId": request_id})
             return
