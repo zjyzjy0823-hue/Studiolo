@@ -1,10 +1,13 @@
 """同仓库多 Agent 并发执行的 Git Worktree 沙箱管理器。"""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from urllib.parse import urlsplit
 
 from .config import PathOutsideAllowedRootsError, ensure_allowed_path
@@ -95,6 +98,81 @@ def create_session_worktree(
     else:
         _run_git(repo_root, "worktree", "add", "--detach", str(worktree_dir))
     return ensure_allowed_path(worktree_dir, allowed_roots)
+
+
+@dataclass(frozen=True)
+class OrchCheckout:
+    worktree_id: str
+    path: Path
+    cwd: Path
+    base_sha: str
+
+    def receipt(self) -> dict[str, str]:
+        return {
+            "worktreeId": self.worktree_id, "worktreePath": str(self.path),
+            "cwd": str(self.cwd), "baseSha": self.base_sha,
+        }
+
+
+ORCH_SHA = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+
+
+def _orch_git(cwd: Path, *args: str) -> str:
+    # Never inherit a launcher's repo/index redirect (e.g. Node launched from
+    # within a Git hook). Git config and tool permissions are not OS isolation.
+    blocked = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH",
+               "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_PREFIX", "GIT_NAMESPACE"}
+    env = {key: value for key, value in os.environ.items() if key.upper() not in blocked}
+    result = subprocess.run(
+        ["git", "-C", str(cwd), "-c", "core.fsmonitor=false",
+         "-c", "submodule.recurse=false", "--no-replace-objects", *args],
+        capture_output=True, text=True, timeout=24, env=env,
+    )
+    if result.returncode:
+        raise RuntimeError("Git could not prepare the requested isolated worktree")
+    return result.stdout.strip()
+
+
+def create_orch_worktree(
+    cwd: str, dispatch_id: str, scope: str, base_sha: str | None, allowed_roots: tuple[Path, ...],
+    *, on_plan: Callable[[OrchCheckout], None],
+) -> OrchCheckout:
+    """Create a pinned linked worktree without changing the source checkout or Git hooks."""
+    safe_cwd = ensure_allowed_path(cwd, allowed_roots)
+    if not Path(cwd).is_absolute() or not safe_cwd.is_dir():
+        raise ValueError("An existing absolute repository directory is required")
+    repo = ensure_allowed_path(_orch_git(safe_cwd, "rev-parse", "--show-toplevel"), allowed_roots)
+    common = ensure_allowed_path(
+        _orch_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), allowed_roots,
+    )
+    if base_sha is not None and not ORCH_SHA.fullmatch(base_sha):
+        raise ValueError("A complete Git object ID is required")
+    commit = _orch_git(repo, "rev-parse", "--verify", f"{base_sha or 'HEAD'}^{{commit}}")
+    if (not ORCH_SHA.fullmatch(commit) or (base_sha is not None and commit != base_sha.lower())):
+        raise ValueError("Base SHA must identify a commit")
+    # Git administration data is already ignored. No edit to .gitignore,
+    # original index, or source working files is needed, even with a root
+    # allowlist containing only this repository.
+    container = common / "studiolo-orch"
+    if ensure_allowed_path(container, allowed_roots) != container:
+        raise ValueError("Worktree container cannot be a redirect")
+    container.mkdir(exist_ok=True)
+    workspace = container / sha256(f"{scope}:{dispatch_id}".encode()).hexdigest()[:32]
+    if ensure_allowed_path(workspace, allowed_roots) != workspace or workspace.exists() or workspace.is_symlink():
+        raise ValueError("Worktree already present; preserving it for recovery")
+    # Use a real empty hooks directory on both Windows and POSIX.
+    on_plan(OrchCheckout(dispatch_id, workspace, workspace / safe_cwd.relative_to(repo), commit))
+    with tempfile.TemporaryDirectory(prefix="hooks-", dir=container) as no_hooks:
+        _orch_git(repo, "-c", f"core.hooksPath={no_hooks}",
+                  "worktree", "add", "--detach", "--", str(workspace), commit)
+    actual = ensure_allowed_path(workspace / safe_cwd.relative_to(repo), allowed_roots)
+    if (not actual.is_dir() or not actual.is_relative_to(workspace)
+            or not (workspace / ".git").is_file()
+            or ensure_allowed_path(_orch_git(actual, "rev-parse", "--show-toplevel"), allowed_roots) != workspace
+            or _orch_git(actual, "rev-parse", "--verify", "HEAD") != commit):
+        raise ValueError("Git did not return the requested working directory and base")
+    return OrchCheckout(dispatch_id, workspace, actual, commit)
 
 
 def remove_session_worktree(repo_path: str | Path, worktree_path: str | Path, allowed_roots: tuple[Path, ...]) -> None:

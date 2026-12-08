@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session
 
 from .. import runtime_mode
 from ..database import get_db
+from ..dev_workspaces.control_lease import Actor as ControlActor
+from ..dev_workspaces.control_plane import COMMANDS as WORKSPACE_CONTROL_COMMANDS, workspace_control
 from ..models import AgentNode, User, utcnow
 from ..security import authenticate_node_token, authenticate_user_jwt, bearer, current_user, node_from_token
 from ..tenancy import workspace_scope
@@ -32,7 +34,10 @@ from ..utils.time import iso_utc
 from ..workspaces import get_personal_workspace
 from . import blobs, chat_history, media, usage
 from .chat_ingest import ChatBatchInput, ChatBatchOut, ingest_batch
-from .hub import ALLOWED_NODE_EVENTS, SESSION_EVENTS_V1, ConnectedNode, fleet_hub, supports_session_events
+from .execution_hosts import explicit_ready_providers, ready_adapter_capabilities
+from .hub import (
+    ALLOWED_NODE_EVENTS, SESSION_EVENTS_V1, WORKSPACE_PRIVATE_OUTPUT_V1, ConnectedNode, fleet_hub, supports_session_events,
+)
 from .media_policy import (
     EXPLICIT_MEDIA_TYPES, FORCE_ATTACHMENT_MIMES, MAX_PREVIEW_BYTES, SANDBOX_CSP, SANDBOX_CSP_MIMES,
     is_sensitive_path,
@@ -767,12 +772,16 @@ async def fleet_node_ws(websocket: WebSocket):
         adapters=adapters,
         allowed_roots=roots,
         transfer_endpoints=endpoints,
+        live_adapter_capabilities=ready_adapter_capabilities(hello.adapters),
+        live_route_providers=explicit_ready_providers(hello.adapters),
     )
-    await fleet_hub.register_node(conn)
     await websocket.send_json({
-        "type": "NodeReady", "nodeId": node_id, "workspaceId": workspace_id,
-        "serverCapabilities": [SESSION_EVENTS_V1],
+        "type": "NodeReady", "nodeId": node_id, "workspaceId": workspace_id, "controlConnectionId": conn.connection_id,
+        "serverCapabilities": [SESSION_EVENTS_V1, *(
+            [WORKSPACE_PRIVATE_OUTPUT_V1] if runtime_mode.runtime_config.workspace_control_enabled else []
+        )],
     })
+    await fleet_hub.register_node(conn)
 
     try:
         while True:
@@ -790,9 +799,12 @@ async def fleet_node_ws(websocket: WebSocket):
                         break
                     item.last_seen_at = utcnow()
                     if isinstance(frame.get("adapters"), list):
-                        validated = [AdapterInfo.model_validate(a).model_dump(mode="json") for a in frame["adapters"]]
+                        reports = [AdapterInfo.model_validate(a) for a in frame["adapters"]]
+                        validated = [a.model_dump(mode="json") for a in reports]
                         item.adapters_json = validated
                         conn.adapters = validated
+                        conn.live_adapter_capabilities = ready_adapter_capabilities(reports)
+                        conn.live_route_providers = explicit_ready_providers(reports)
                     if isinstance(frame.get("transferEndpoints"), list):
                         validated_ep = [TransferEndpoint.model_validate(e).model_dump(mode="json") for e in frame["transferEndpoints"]]
                         item.transfer_endpoints_json = validated_ep
@@ -803,18 +815,28 @@ async def fleet_node_ws(websocket: WebSocket):
             if evt_type == "OrchDispatchResult":
                 rpc_id = str(frame.get("_rpcId") or "").strip()
                 if rpc_id:
-                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, frame)
+                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, frame, websocket=websocket)
                 continue
 
-            if evt_type in ("CronRpcResult", "SubscriptionQuotaResult", "HermesMediaResult", "SessionReplayResult"):
+            if evt_type in ("CronRpcResult", "SubscriptionQuotaResult", "HermesMediaResult", "SessionReplayResult",
+                            "WorkspaceControlResult"):
                 rpc_id = str(frame.get("_rpcId") or "").strip()
-                payload = frame.get("result") if evt_type == "SessionReplayResult" else frame
+                payload = frame.get("result") if evt_type in ("SessionReplayResult", "WorkspaceControlResult") else frame
                 if rpc_id and isinstance(payload, dict):
-                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, payload)
+                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, payload, websocket=websocket)
                 continue
 
             if evt_type == "TokenUsage" or (evt_type == "Completed" and isinstance(frame.get("usage"), dict)):
                 await run_in_threadpool(_persist_node_usage, websocket, workspace_id, node_id, frame)
+
+            if evt_type in ("TerminalOutput", "TerminalClosed"):
+                tid = frame.get("terminalId")
+                # Legacy unregistered terminals have 8 hex digits. A managed ID
+                # (32) or any partial binding must never fall into legacy broadcast.
+                if (any(k in frame for k in ("devWorkspaceId", "workspaceGeneration", "dispatchId", "checkoutId", "nodeEpoch"))
+                        or isinstance(tid, str) and tid.startswith("term-") and len(tid) == 37):
+                    await workspace_control.relay_terminal_output(lambda: _open_ws_db(websocket), conn, frame)
+                    continue
 
             target_client_id = frame.pop("_clientConnId", None)
             outbound = {**frame, "nodeId": node_id}
@@ -888,16 +910,36 @@ async def fleet_client_ws(websocket: WebSocket):
             logger.warning("Could not read Fleet history for node %s", node_id)
             return {"type": "Error", "code": "history_unavailable", "nodeId": node_id, "requestId": frame.get("requestId")}
 
-    conn_id = await fleet_hub.register_client(workspace_id, websocket, session_events_v1=session_events_v1)
+    conn_id = await fleet_hub.register_client(
+        workspace_id, websocket, session_events_v1=session_events_v1,
+        workspace_control=runtime_mode.runtime_config.workspace_control_enabled,
+    )
+    actor = ControlActor(workspace_id, user.id, conn_id)
+    used_control = False
     try:
         while True:
             frame = await websocket.receive_json()
             if not isinstance(frame, dict):
                 continue
-            reply = await fleet_hub.forward_client_command(workspace_id, conn_id, frame, read_history=read_history)
+            if str(frame.get("type")) in WORKSPACE_CONTROL_COMMANDS:
+                used_control = runtime_mode.runtime_config.workspace_control_enabled
+                try:
+                    reply = await workspace_control.handle(lambda: _open_ws_db(websocket), actor, token, frame)
+                except SQLAlchemyError:
+                    logger.warning("Workspace control database unavailable")
+                    reply = {"type": "WorkspaceControlResult", "ok": False, "code": "workspace_control_unavailable",
+                             "requestId": frame.get("requestId")}
+            else:
+                reply = await fleet_hub.forward_client_command(workspace_id, conn_id, frame, read_history=read_history)
             if reply is not None:
                 await fleet_hub.broadcast_workspace(workspace_id, reply, target_client_id=conn_id)
     except WebSocketDisconnect:
         pass
     finally:
         await fleet_hub.unregister_client(workspace_id, conn_id)
+        if used_control:
+            try:
+                await workspace_control.client_disconnected(lambda: _open_ws_db(websocket), actor)
+            except SQLAlchemyError:
+                # The stale socket cannot claim input even if its row is not expired early.
+                logger.warning("Could not expire a disconnected workspace control lease")

@@ -8,6 +8,7 @@ import { useSchedulerStore } from '../stores/scheduler'
 import { useAuthStore } from '../stores/auth'
 import { confirmAction } from '../composables/useConfirm'
 import { automationService } from '../services/automation'
+import { agentTaskLabels, agentTaskPhase } from '../services/automationReceipts'
 import { jobRefKey, sanitizeNotificationText, type RemoteOwnerType, type UnifiedJob } from '../services/scheduler'
 import type { AutomationAction, Execution, Workflow, WorkflowInput } from '../types/automation'
 
@@ -77,13 +78,27 @@ const jobFilter = ref('')
 const ownerFilter = ref('all')
 const showMobileDetail = ref(false)
 const ownerPicker = ref<HTMLDialogElement>()
-const jobState = (item: Workflow) => {
-  const last = store.runtimeExecutions.find(run => run.workflowId === item.id)?.status
-  if (!item.enabled) return 'paused'
-  if (last === 'running' || last === 'claimed') return 'running'
-  if (last === 'failed') return 'fail'
-  if (last === 'succeeded' || last === 'success') return 'ok'
+function executionState(run?: Execution) {
+  const phase = run && agentTaskPhase(run)
+  if (phase) return phase === 'completed' ? 'ok' : phase === 'failed' ? 'fail' : phase === 'claimed' ? 'running' : 'unknown'
+  if (run?.status === 'running' || run?.status === 'claimed') return 'running'
+  if (run?.status === 'failed') return 'fail'
+  if (run?.status === 'succeeded' || run?.status === 'success') return 'ok'
   return 'unknown'
+}
+function executionLabel(run: Execution) {
+  const phase = agentTaskPhase(run)
+  if (phase) return agentTaskLabels[phase]
+  if (run.action?.type === 'agent.run') {
+    if (run.status === 'queued') return '等待创建 Agent 任务'
+    if (run.status === 'claimed' || run.status === 'running') return '调度正处理'
+    if (run.status === 'failed') return '创建 Agent 任务失败'
+  }
+  return statuses[run.status]
+}
+const jobState = (item: Workflow) => {
+  if (!item.enabled) return 'paused'
+  return executionState(store.runtimeExecutions.find(run => run.workflowId === item.id))
 }
 const remoteJobState = (item: UnifiedJob) => {
   if (!item.enabled) return 'paused'
@@ -408,7 +423,7 @@ onUnmounted(() => { clearInterval(poll) })
             </div>
             <div class="sec-t">运行历史<span class="spacer"></span><span style="font-weight:500">来自 Studiolo Core</span></div>
             <div class="mtimeline mat-solid">
-              <button v-for="item in history" :key="item.id" class="t" type="button" style="width:100%;text-align:left" @click="showDetail(item)"><span class="run" :class="item.status === 'failed' ? 'fail' : item.status === 'succeeded' || item.status === 'success' ? 'ok' : 'unknown'">{{ statuses[item.status] }}</span><span class="faint">{{ duration(item) }}</span><span class="when">{{ date(item.startedAt) }}</span></button>
+              <button v-for="item in history" :key="item.id" class="t" type="button" style="width:100%;text-align:left" @click="showDetail(item)"><span class="run" :class="executionState(item)">{{ executionLabel(item) }}</span><span class="faint">{{ duration(item) }}</span><span class="when">{{ date(item.startedAt) }}</span></button>
               <div v-if="!history.length" class="t faint">暂无执行记录</div>
             </div>
           </template>
@@ -421,7 +436,7 @@ onUnmounted(() => { clearInterval(poll) })
               <button class="btn btn-ghost" type="button" :disabled="store.loading" @click="selected && simulate(selected)">模拟测试</button><button class="btn btn-ghost" type="button" @click="selected && edit(selected)"><OpusIcon name="pencil" />编辑</button><button class="btn btn-danger" type="button" @click="selected && remove(selected)">删除</button>
             </div>
             <div><div class="card-h" style="margin-bottom:6px"><OpusIcon name="history" /> 运行历史<span class="spacer"></span><span class="chip">来源：Studiolo Core</span></div>
-              <div class="timeline" style="margin-top:10px"><button v-for="item in history" :key="item.id" class="t" type="button" style="text-align:left" @click="showDetail(item)"><span class="dot" :class="item.status === 'failed' ? 'danger' : item.status === 'succeeded' ? 'ok' : 'unknown'"></span><span>{{ statuses[item.status] }}<small v-if="item.triggerType === 'simulation'"> · 模拟</small><span class="faint"> · {{ duration(item) }}</span><div class="faint" style="font-size:calc(12px * var(--fs))">{{ item.resultJson?.simulated ? '未执行任何真实动作' : item.errorCode || item.message }}</div></span><span class="when">{{ date(item.startedAt) }}</span></button><div v-if="!history.length" class="faint">暂无执行记录</div></div>
+              <div class="timeline" style="margin-top:10px"><button v-for="item in history" :key="item.id" class="t" type="button" style="text-align:left" @click="showDetail(item)"><span class="dot" :class="executionState(item) === 'fail' ? 'danger' : executionState(item)"></span><span>{{ executionLabel(item) }}<small v-if="item.triggerType === 'simulation'"> · 模拟</small><span class="faint"> · {{ duration(item) }}</span><div class="faint" style="font-size:calc(12px * var(--fs))">{{ item.resultJson?.simulated ? '未执行任何真实动作' : item.errorCode || item.message }}</div></span><span class="when">{{ date(item.startedAt) }}</span></button><div v-if="!history.length" class="faint">暂无执行记录</div></div>
             </div>
           </template>
         </template>
@@ -514,7 +529,7 @@ onUnmounted(() => { clearInterval(poll) })
             </div>
             <div class="field"><label>JSON 数据</label><textarea v-model="form.payload" class="input mono" rows="4" /></div>
           </template>
-          <p v-else class="faint" style="margin:0;font-size:calc(12px * var(--fs))">成功创建 Core Agent 任务即视为动作成功。</p>
+          <p v-else class="faint" style="margin:0;font-size:calc(12px * var(--fs))">此动作只创建 Core Agent 任务。领取不代表已经开始执行；完成和失败需要 Agent 单独回报。</p>
         </template>
         <p v-if="formError" class="dlg-error" role="alert">{{ formError }}</p>
       </form>
@@ -530,11 +545,16 @@ onUnmounted(() => { clearInterval(poll) })
         <dt>Execution ID</dt><dd class="mono">{{ detail.id }}</dd>
         <dt>触发器</dt><dd>{{ detail.triggerType }} · {{ detail.triggerInstanceId }}</dd>
         <dt>定义版本</dt><dd>{{ detail.automationRevision }}</dd>
-        <dt>状态 / 尝试</dt><dd>{{ statuses[detail.status] }} / {{ detail.attempt }}</dd>
+        <dt>调度动作 / 尝试</dt><dd>{{ detail.action?.type === 'agent.run' && detail.status === 'succeeded' ? '已提交创建任务' : statuses[detail.status] }} / {{ detail.attempt }}</dd>
         <dt>开始 / 结束</dt><dd>{{ date(detail.startedAt) }} / {{ date(detail.finishedAt) }}</dd>
         <dt>下次重试</dt><dd>{{ date(detail.nextAttemptAt) }}</dd>
         <dt>动作</dt><dd>{{ detail.action?.type ?? '模拟' }}</dd>
-        <dt>结果</dt><dd class="mono">{{ JSON.stringify(detail.resultSummary) }}</dd>
+        <template v-if="detail.action?.type === 'agent.run'">
+          <dt>Agent 任务回执</dt><dd>{{ executionLabel(detail) }}</dd>
+          <dt>任务 ID</dt><dd class="mono">{{ detail.agentTaskReceipt?.taskId ?? '—' }}</dd>
+          <dt>创建 / 领取 / 完成或失败</dt><dd>{{ date(detail.agentTaskReceipt?.createdAt) }} / {{ date(detail.agentTaskReceipt?.claimedAt) }} / {{ date(detail.agentTaskReceipt?.finishedAt) }}</dd>
+        </template>
+        <template v-else><dt>结果</dt><dd class="mono">{{ JSON.stringify(detail.resultSummary) }}</dd></template>
         <dt>失败原因</dt><dd>{{ detail.errorCode ?? '—' }}</dd>
       </dl>
     </Modal>

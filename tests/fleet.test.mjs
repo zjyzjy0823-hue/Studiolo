@@ -4953,3 +4953,39 @@ test('Universe 回复光弹防误触：同一回合重复触发只发 1 条（�
 
 
 
+
+test('orchestration receipt shows the latest attempt without inheriting an older checkout', () => {
+  const run = { id: 'run', title: 'Isolated run', status: 'running', updatedAt: '2026-12-07T10:00:00Z' }
+  const old = {
+    id: 'old', taskId: 'task', attempt: 1, status: 'failed', sessionId: 'old-session',
+    createdAt: run.updatedAt, cwd: 'D:\\worktrees\\old', worktreePath: 'D:\\worktrees\\old',
+    baseSha: 'a'.repeat(40), errorCode: null,
+  }
+  const latest = {
+    id: 'new', taskId: 'task', attempt: 2, status: 'failed', sessionId: null,
+    createdAt: run.updatedAt, errorCode: 'unsupported_provider',
+  }
+  const task = { id: 'task', key: 'build', sessionId: 'old-session', dispatches: [latest, old] }
+  const project = () => projectOrchRun(run, { run, gates: [], tasks: [task] }).tasks[0]
+  assert.equal(project().sessionId, 'old-session')
+  assert.deepEqual(project().execution, {
+    attempt: 2, status: 'failed', cwd: null, worktreePath: null, baseSha: null, errorCode: 'unsupported_provider',
+  })
+  task.dispatches = [old]
+  assert.equal(project().execution.cwd, old.cwd)
+  assert.equal(project().execution.baseSha, old.baseSha)
+})
+
+test('Worker questions stay distinct from approvals, including malformed or closed questions', () => {
+  const run = {id:'r',title:'r',status:'running',createdAt:'2026-01-01',updatedAt:'2026-01-01'}
+  const gates = [
+    {id:'q',kind:'worker_question',status:'pending',summary:'Choice?',payload:{dispatchId:'d',requestKey:'q:1'}},
+    {id:'bad',kind:'worker_question',status:'pending',summary:'Missing binding',payload:{}},
+    {id:'legacy',kind:'approval',status:'pending',summary:'Approve?',payload:null},
+    {id:'closed',kind:'worker_question',status:'answered',summary:'Done',payload:{}},
+  ]
+  const projected = projectOrchRun(run, {run,tasks:[],gates})
+  assert.deepEqual(projected.pendingGates.map(g => [g.id,g.workerQuestion]), [
+    ['q',{dispatchId:'d',requestKey:'q:1'}], ['bad',null],['legacy',undefined],
+  ])
+})

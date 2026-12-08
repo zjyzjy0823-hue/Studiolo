@@ -30,6 +30,7 @@ from .adapters.codex import CodexAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.hermes_ws import HermesWsAdapter, ProviderError, ResumeTimeoutError
 from .adapters.jsonrpc import JsonRpcError
+from .adapters.opencode import OpenCodeOrchModelUnavailable
 from .adapters.registry import build_adapter_registry
 from .alist_publish import LinkPublisher, PublishResult
 from .audit import audit_event
@@ -38,8 +39,9 @@ from .core_ingest import CoreIngestUploader
 from .crypto_chunks import generate_file_key
 from .hermes_process import completion_exit_code, completion_process, started_background_process
 from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, relay_hermes_attachment
-from .orch import OrchDispatcher, StartPrompt
+from .orch import DISPATCH_V2, WORKTREE_V1, OrchDispatcher, StartPrompt
 from .terminal_session import TerminalManager
+from .workspace_control import ATTACH_V1, CONTROL_V1, PRIVATE_OUTPUT_V1, WorkspaceTerminalControl
 from .port_preview import PortPreviewManager
 from .session_events import (
     DEFAULT_WINDOW_MESSAGES,
@@ -76,7 +78,7 @@ from .workspace_tools import (
     revert_workspace_files,
     write_workspace_file,
 )
-from .worktree import current_session_ref, project_identity, recover_session_worktree, remove_session_worktree
+from .worktree import OrchCheckout, current_session_ref, project_identity, recover_session_worktree, remove_session_worktree
 
 
 _LOG = logging.getLogger(__name__)
@@ -435,6 +437,12 @@ class AgentNodeDaemon:
         self._orch_dispatcher = OrchDispatcher(
             config=config, send_prompt=self.send_orch_prompt, session_busy=self._session_busy,
             core_url=config.core_url, node_token=config.node_token,
+            journal_path=self._command_db.with_name("orch-dispatches.sqlite3"),
+            supports_worktree=self._supports_orch_worktree,
+        )
+        self.workspace_terminal_control = WorkspaceTerminalControl(
+            config, self.terminal_manager, self._orch_dispatcher,
+            lambda: self._session_event_log, self._emit_workspace_terminal,
         )
         self._core_ingest_store: EventStore | None = None
         self._core_ingest: CoreIngestUploader | None = None
@@ -451,8 +459,12 @@ class AgentNodeDaemon:
     def _session_busy(self, key: tuple[str, str]) -> bool:
         return key in self._active_runs or key in self._compacting_sessions
 
+    def _supports_orch_worktree(self, provider: str) -> bool:
+        return getattr(self.adapters.get(provider), "supports_orch_worktree", False) is True
+
     async def send_orch_prompt(
         self, provider: str, session_id: str | None, prompt: str, cwd: str | None, session_fields: dict[str, str],
+        *, checkout: OrchCheckout | None = None, model: str | None = None,
     ) -> tuple[str, StartPrompt]:
         """Prepare a session and defer prompt.send until Core has its reply."""
         if cwd is not None:
@@ -460,26 +472,44 @@ class AgentNodeDaemon:
         meta = None
         if not session_id:
             adapter = self.adapters[provider]
-            meta = await adapter.open_session(cwd=cwd or str(self.config.allowed_roots[0]))
+            if checkout is None:
+                meta = await adapter.open_session(cwd=cwd or str(self.config.allowed_roots[0]))
+            else:
+                meta = await adapter.open_orch_session(cwd=str(checkout.cwd))
+                actual = meta.get("cwd")
+                if not isinstance(actual, str) or ensure_allowed_path(actual, self.config.allowed_roots) != checkout.cwd:
+                    raise ValueError("Provider did not bind to the isolated working directory")
+                meta = {**meta, "worktreePath": str(checkout.path)}
             session_id = meta["sessionId"]
             if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 255:
                 raise ValueError("Invalid session ID returned by provider")
             meta = await asyncio.to_thread(self._remember_session_checkout, provider, meta, new=True)
+            if checkout is not None:
+                self._session_cwds[(provider, session_id)] = checkout.cwd
         elif provider not in self.adapters:
             raise ValueError("Provider not enabled")
 
         async def start(ws: Any, dispatch_id: str) -> None:
             scope = {"provider": provider, "sessionId": session_id, "requestId": dispatch_id}
             try:
+                if checkout is not None and (
+                    not checkout.cwd.is_dir() or ensure_allowed_path(checkout.cwd, self.config.allowed_roots) != checkout.cwd
+                ):
+                    raise ValueError("Isolated worktree is no longer present")
                 if meta is not None:
                     await self._send_ws(ws, {"type": "SessionOpened", **meta, **session_fields, **scope})
-                    try:
-                        await adapter.rename_session(session_id=session_id, title=session_fields["title"])
-                    except Exception:
-                        _LOG.debug("Could not rename orchestration session")
+                    # Do not use OpenCode's ordinary, proxy-aware session
+                    # methods for this strictly local execution path.
+                    if checkout is None or provider != "opencode":
+                        try:
+                            await adapter.rename_session(session_id=session_id, title=session_fields["title"])
+                        except Exception:
+                            _LOG.debug("Could not rename orchestration session")
                 await self.handle_command(ws, {
                     "type": "prompt.send", **scope, "text": prompt,
                     **({"cwd": cwd} if cwd is not None else {}),
+                    **({"_orchWorktreeCwd": str(checkout.cwd)} if checkout is not None else {}),
+                    **({"options": {"model": model}} if model is not None else {}),
                 }, _orch_prompt=True)
             except Exception:
                 with suppress(OSError, websockets.ConnectionClosed):
@@ -859,6 +889,9 @@ class AgentNodeDaemon:
                     "capabilities": [
                         *p.capabilities,
                         "project-permissions",
+                        *([WORKTREE_V1, DISPATCH_V2] if self.config.orch_dispatch_enabled and self._supports_orch_worktree(name) else []),
+                        *([CONTROL_V1, ATTACH_V1, PRIVATE_OUTPUT_V1] if self.config.orch_dispatch_enabled and self._supports_orch_worktree(name)
+                           and self._session_event_log is not None else []),
                         *(["deny-requests", "auto-approve"] if "approval" in p.capabilities else []),
                         *([HERMES_MEDIA_CAPABILITY] if isinstance(adapter, HermesAdapter)
                            and self.config.hermes_media and os.open in os.supports_dir_fd else []),
@@ -1382,12 +1415,22 @@ class AgentNodeDaemon:
             return {"ok": False, "code": exc.code, "error": str(exc)}
         return {**result, "provider": "hermes"}
 
+    async def _emit_workspace_terminal(self, event: dict[str, Any]) -> None:
+        connection = self.workspace_terminal_control.connection
+        if connection is not None:
+            # This is an ephemeral, owner-only stream, never a session event,
+            # chat-ingest record, tool log, or resumable replay.
+            async with self._send_lock:
+                if self.workspace_terminal_control.connection is connection:
+                    with suppress(OSError, websockets.ConnectionClosed):
+                        await connection[0].send(json.dumps(event, ensure_ascii=False))
+
     async def handle_command(
         self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None, _orch_prompt: bool = False,
     ) -> None:
-        if ws is not None:
-            self._ws = ws
         cmd = str(frame.get("type") or "")
+        if ws is not None and cmd not in ("orch.session.read", "workspace.control.probe", "workspace.control.action"):
+            self._ws = ws
         req_id = frame.get("requestId")
         client_conn_id = frame.get("_clientConnId")
         provider = str(frame.get("provider") or "mock")
@@ -1399,6 +1442,28 @@ class AgentNodeDaemon:
             if req_id and "requestId" not in payload:
                 payload["requestId"] = req_id
             await self._send_ws(ws, payload, context_read_started_at=context_read_started_at)
+
+        if cmd in ("workspace.control.probe", "workspace.control.action"):
+            rpc_id = frame.get("_rpcId")
+            if isinstance(rpc_id, str) and rpc_id:
+                result = await self.workspace_terminal_control.handle(ws, frame, node_id)
+                await send_back({"type": "WorkspaceControlResult", "_rpcId": rpc_id, "result": result})
+            return
+
+        if cmd == "orch.session.read":
+            rpc_id, log = frame.get("_rpcId"), self._session_event_log
+            if not isinstance(rpc_id, str) or not rpc_id:
+                return
+            result = {"ok": False, "code": "unsupported"}
+            if node_id and log is not None:
+                try:
+                    result = await asyncio.to_thread(self._orch_dispatcher.read_workspace_session, frame, node_id,
+                                                     log.store.path)
+                except (OSError, sqlite3.Error, ValueError):
+                    _LOG.warning("Could not read the registered workspace session")
+                    result = {"ok": False, "code": "workspace_session_unavailable"}
+            await send_back({"type": "SessionReplayResult", "_rpcId": rpc_id, "result": result})
+            return
 
         if cmd in ("session.snapshot", "session.events.since", "session.older"):
             rpc_id = frame.get("_rpcId")
@@ -1413,12 +1478,19 @@ class AgentNodeDaemon:
             return
 
         elif cmd == "orch.dispatch":
-            result = await self._orch_dispatcher.handle(frame)
+            # Keep the original call signature for old-Core dispatches.
+            result = await (self._orch_dispatcher.handle(frame, node_id=node_id)
+                            if frame.get("isolation") == "worktree" else self._orch_dispatcher.handle(frame))
             await send_back({
                 "type": "OrchDispatchResult", "requestId": req_id, "_rpcId": frame.get("_rpcId"), **result,
             })
-            if result["ok"] and (start := self._orch_dispatcher.take_prompt(frame["dispatchId"])) is not None:
-                await start(ws, frame["dispatchId"])
+            if result["ok"] and "operationId" in result:
+                start = await self._orch_dispatcher.authorize_fenced_start(frame["dispatchId"], result["deliveryFence"])
+                if start is not None:
+                    await start(ws, frame["dispatchId"])
+            elif result["ok"] and (start := self._orch_dispatcher.take_prompt(frame["dispatchId"])) is not None:
+                if await self._orch_dispatcher.authorize_start(frame["dispatchId"]):
+                    await start(ws, frame["dispatchId"])
             return
 
         elif cmd in ("session.processes", "session.subagents"):
@@ -2252,6 +2324,8 @@ class AgentNodeDaemon:
                         raise ValueError("请选择有效的工作区预览端口（1024–65535）")
                     if not self.config.direct.enabled:
                         raise ValueError("节点未启用局域网直连")
+                    if self.terminal_manager.is_controlled(str(frame.get("terminalId") or "")):
+                        raise ValueError("受控终端暂不支持从旧会话创建预览")
                     if not self.terminal_manager.is_open_for(str(frame.get("terminalId") or ""), sid):
                         raise ValueError("请先打开当前会话的节点终端")
                     self._resolve_session_dir(provider, sid)
@@ -2266,6 +2340,9 @@ class AgentNodeDaemon:
             elif cmd == "terminal.open":
                 sid = str(frame.get("sessionId") or "")
                 target_dir = self._resolve_session_dir(provider, sid or None, frame.get("cwd"))
+                if (any(parent.name.casefold() == "studiolo-orch" for parent in (target_dir, *target_dir.parents))
+                        or node_id and await asyncio.to_thread(self._orch_dispatcher.is_registered_session, node_id, sid)):
+                    raise ValueError("已登记工作区终端需要控制租约")
 
                 async def _term_emit(evt: dict[str, Any]) -> None:
                     await self._send_ws(ws, {"provider": provider, **evt})
@@ -2280,19 +2357,27 @@ class AgentNodeDaemon:
                 await send_back({"type": "TerminalOpened", "provider": provider, **opened})
             elif cmd == "terminal.input":
                 tid = str(frame.get("terminalId") or "")
+                if self.terminal_manager.is_controlled(tid):
+                    raise ValueError("已登记工作区终端需要控制租约")
                 data = str(frame.get("data") or "")
                 await self.terminal_manager.send_input(tid, data)
             elif cmd == "terminal.signal":
                 tid = str(frame.get("terminalId") or "")
+                if self.terminal_manager.is_controlled(tid):
+                    raise ValueError("已登记工作区终端需要控制租约")
                 sig_name = str(frame.get("signal") or "SIGINT")
                 await self.terminal_manager.send_signal(tid, sig_name)
             elif cmd == "terminal.resize":
                 tid = str(frame.get("terminalId") or "")
+                if self.terminal_manager.is_controlled(tid):
+                    raise ValueError("已登记工作区终端需要控制租约")
                 self.terminal_manager.resize_terminal(
                     tid, int(frame.get("cols") or 100), int(frame.get("rows") or 28)
                 )
             elif cmd == "terminal.close":
                 tid = str(frame.get("terminalId") or "")
+                if self.terminal_manager.is_controlled(tid):
+                    raise ValueError("已登记工作区终端需要控制租约")
                 sid = str(frame.get("sessionId") or "")
                 if await self.terminal_manager.close_terminal(tid):
                     await self._send_ws(
@@ -2576,6 +2661,8 @@ class AgentNodeDaemon:
                     if provider == "codex" and evt.get("type") in ("Completed", "Failed"):
                         codex_settled = True
 
+                if _orch_prompt and frame.get("_orchWorktreeCwd") is not None:
+                    runtime["_orchWorktreeCwd"] = frame["_orchWorktreeCwd"]
                 extra_kwargs = {"options": runtime} if runtime else {}
                 try:
                     await adapter.send_prompt(
@@ -2618,7 +2705,7 @@ class AgentNodeDaemon:
                         "type": "Failed", "sessionId": sid, "requestId": eff_req_id,
                         "runId": turn_state["runId"] or eff_req_id,
                         "code": (
-                            err.code if isinstance(err, ResumeTimeoutError)
+                            err.code if isinstance(err, (ResumeTimeoutError, OpenCodeOrchModelUnavailable))
                             else "path_forbidden" if isinstance(err, PathOutsideAllowedRootsError)
                             else "node_execution_error"
                         ),
@@ -2736,6 +2823,9 @@ class AgentNodeDaemon:
             ready = json.loads(await ws.recv())
             if ready.get("type") != "NodeReady":
                 raise RuntimeError(f"Unexpected handshake frame: {ready}")
+            self.workspace_terminal_control.connect(
+                ws, ready.get("nodeId"), ready.get("controlConnectionId"), ready.get("serverCapabilities"),
+            )
             if ready.get("nodeId"):
                 self._command_scope = sha256(f"{self.config.core_url}\n{ready['nodeId']}".encode()).hexdigest()
 
@@ -2756,6 +2846,14 @@ class AgentNodeDaemon:
 
             hb_task = asyncio.create_task(heartbeat_loop())
             bg_tasks: set[asyncio.Task[None]] = set()
+            if self.config.orch_dispatch_enabled:
+                async def reconcile_loop() -> None:
+                    while True:
+                        await self._orch_dispatcher.reconcile_reports(ready.get("nodeId"))
+                        await asyncio.sleep(15.0)
+                reconcile = asyncio.create_task(reconcile_loop())
+                bg_tasks.add(reconcile)
+                reconcile.add_done_callback(bg_tasks.discard)
             try:
                 async for raw in ws:
                     frame = json.loads(raw)
@@ -2765,6 +2863,7 @@ class AgentNodeDaemon:
                     bg_tasks.add(task)
                     task.add_done_callback(bg_tasks.discard)
             finally:
+                self.workspace_terminal_control.disconnect(ws)
                 if self._ws is ws:
                     self._ws = None
                 if isinstance(hermes, HermesAdapter):

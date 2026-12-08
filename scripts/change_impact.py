@@ -80,7 +80,7 @@ def classify(path, metadata=False):
             return "HIGH", boundary
     if path.startswith(".github/workflows/"):
         return "HIGH", "packaging"
-    if path in {".gitignore", ".validation-baseline.json", "scripts/change_impact.py", "scripts/detect-change-impact.py", "scripts/validate-release.py"}:
+    if path in {".gitignore", ".validation-baseline.json", "scripts/change_impact.py", "scripts/detect-change-impact.py", "scripts/validate-release.py", "scripts/verify_release_candidate.py"}:
         return "MEDIUM", "validation-tooling"
     if path.startswith("backend/app/"):
         return "MEDIUM", "diagnostics" if "diagnostics" in path else "backend-service"

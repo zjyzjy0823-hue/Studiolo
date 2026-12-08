@@ -150,3 +150,33 @@ test('simulation survives an in-flight refresh, is deduplicated, and clears on r
   assert.match(automation.runtimeError, /Core/); assert.deepEqual(automation.runtimes, {})
   automation.reset(); assert.deepEqual(automation.executions, [])
 })
+
+test('Agent task creation and claim never show terminal success; only a projected completion does', async t => {
+  const action = { type: 'agent.run', config: { agent_id: 'fixture-agent' } }
+  const workflow = { ...definition, workflowJson: [{ kind: 'DO', action }] }
+  const terminalReceipt = { taskId: 'bound-task', createdAt: execution.createdAt, claimedAt: execution.createdAt, finishedAt: null }
+  let row = { ...execution, action, status: 'succeeded', resultSummary: { taskId: 'legacy-only' } }
+  const ctx = await mountPage(t, async path => {
+    if (path.endsWith('/automations')) return response([workflow])
+    if (path.endsWith('/runtime')) return response(runtime)
+    if (path.endsWith('/' + row.id)) return response(row)
+    return response([row])
+  })
+  function expect(label, isSuccess) {
+    const run = nodes(ctx.root).find(node => node.type === 'button' && text(node).includes(label))
+    assert.ok(run, `Expected visible history: ${label}`)
+    const indicator = nodes(run).find(node => /^(run|dot)( |$)/.test(node.props?.class ?? ''))
+    assert.ok(indicator, `No status indicator for ${label}`)
+    assert.equal(indicator.props.class.split(' ').includes('ok'), isSuccess)
+  }
+  async function simulate(phase) {
+    row = { ...row, agentTaskReceipt: { ...terminalReceipt, phase,
+      finishedAt: ['completed', 'failed'].includes(phase) ? execution.createdAt : null } }
+    ctx.polls.values().next().value(); await settle()
+  }
+  expect('Agent 结果未核实', false)
+  await simulate('queued'); expect('Agent 任务待领取', false)
+  await simulate('claimed'); expect('Agent 已领任务', false)
+  await simulate('failed'); expect('Agent 已报失败', false)
+  await simulate('completed'); expect('Agent 已报完成', true)
+})

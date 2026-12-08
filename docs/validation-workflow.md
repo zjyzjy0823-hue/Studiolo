@@ -71,3 +71,13 @@ snapshot itself from being returned, so use `/api/health` to distinguish backend
 availability. No queue seeding, mutation, migration or sync cycle is triggered.
 Core probing uses existing credentials/transport and only projects safe fields;
 tokens, login data, response bodies and exception messages are excluded.
+
+## Staged Windows + Android release candidates
+
+The default report is a **source-validation-only** gate. To additionally require a
+pinned Windows x64 + Android arm64 candidate, pass `--staged-release` and
+`--asset-base-url`. The report recalculates both packages' hashes and checks
+captured feed/actual download bytes; it never reuses cached source checks in
+place of package evidence. A failed selected preflight makes `RELEASE_READY=NO`
+and returns nonzero even when source CI is green. See
+[offline snapshot layout, command, and verification limits](release-candidate-preflight.md).

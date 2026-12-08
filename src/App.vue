@@ -19,6 +19,8 @@ import DashboardPage from './pages/DashboardPage.vue'
 import TodayPage from './pages/TodayPage.vue'
 import WebsitesPage from './pages/WebsitesPage.vue'
 import DevicesPage from './pages/DevicesPage.vue'
+import DevInboxPage from './pages/DevInboxPage.vue'
+import DevWorkspacesPage from './pages/DevWorkspacesPage.vue'
 import AgentsPage from './pages/AgentsPage.vue'
 import DataPage from './pages/DataPage.vue'
 import LedgerPage from './pages/LedgerPage.vue'
@@ -42,12 +44,12 @@ import { nextWorkbenchTheme, useWorkbenchTheme, workbenchThemeLabel } from './co
 import type { WorkbenchTheme } from './composables/useWorkbenchTheme'
 import { applyThemeToRoot, resolveThemeState } from './theme/registry'
 
-type Page = 'Home' | 'Universe' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads'
+type Page = 'Home' | 'Universe' | 'Dashboard' | 'Websites' | 'Devices' | 'Agents' | 'Data' | 'Ledger' | 'Automation' | 'API' | 'Settings' | 'Space' | 'Chat' | 'Downloads' | 'DevWorkspaces' | 'DevInbox'
 type SettingsDestination = 'sync' | 'downloads'
 const pagePaths: Record<Page, string> = {
   Home: '/', Universe: '/universe', Dashboard: '/dashboard', Websites: '/websites', Devices: '/devices', Agents: '/agents',
   Data: '/data', Ledger: '/ledger', Automation: '/automation', API: '/api', Settings: '/settings', Space: '/space', Chat: '/chat',
-  Downloads: '/downloads',
+  Downloads: '/downloads', DevWorkspaces: '/dev-workspaces', DevInbox: '/dev-inbox',
 }
 const pageByPath = Object.fromEntries(Object.entries(pagePaths).map(([key, value]) => [value, key])) as Record<string, Page>
 function pageFromLocation(): Page {
@@ -112,7 +114,7 @@ const currentComponent = computed(() => ({
   Websites: WebsitesPage, Devices: DevicesPage, Agents: AgentsPage,
   Data: DataPage, Ledger: LedgerPage, Automation: AutomationPage,
   API: ApiPage, Settings: SettingsPage, Space: OpusModulePage, Chat: OpusModulePage,
-  Downloads: DownloadsPage,
+  Downloads: DownloadsPage, DevWorkspaces: DevWorkspacesPage, DevInbox: DevInboxPage,
 })[currentPage.value])
 const pageRef = ref<{
   openCreate?: (value?: string) => void

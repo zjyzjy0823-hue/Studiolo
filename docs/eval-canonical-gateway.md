@@ -81,3 +81,7 @@
   1. **会话正被另一个运行时占用**（桌面面板里有回合在跑）时返回 `runtime_coordination_required`，节点提示「会话正在另一处运行，等当前回合结束后再打开」，只记 INFO，不刷堆栈。
   2. 重开旧会话时若其 cwd 超出 `allowedRoots`，节点用默认根打开（文件工具仍受 roots 约束）；新建会话的越界 cwd 仍拒绝。
 - 回滚：删掉 `providers.hermes.wsControlSocket` / `wsTokenFile` 两个键 + `launchctl kickstart -k ai.riri.studiolo-agent-node`。
+
+### 节点端连接约束（D14）
+
+`wsControlSocket` 只给已配置的本机 Hermes 网关提供临时端口，不能改变配置的协议、主机名或路径前缀；`localhost` 和 `127.0.0.1` 不混用。响应没有合法端口、带用户信息、查询或片段，或者 socket 不可读时，节点保留静态配置或最近一次接受的端口。远程 `wss://` 按静态配置连接，不查询本机控制 socket。这一约束不验证本机网关进程或提供方账号，也不替代真机联调。

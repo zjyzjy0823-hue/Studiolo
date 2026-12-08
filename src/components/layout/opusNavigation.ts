@@ -12,6 +12,8 @@ export const navigation = [
   { section: '协同', items: [
     { page: 'Space', label: '共享空间', icon: 'shield' },
     { page: 'Chat', label: 'Agent', icon: 'chat' },
+    { page: 'DevInbox', label: '开发工单', icon: 'tasks' },
+    { page: 'DevWorkspaces', label: '开发工作区', icon: 'layers' },
     { page: 'Automation', label: '任务', icon: 'tasks' },
   ] },
 ] as const

@@ -17,7 +17,7 @@ import socket
 from shlex import quote as quote_arg
 from time import monotonic, time
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -53,7 +53,10 @@ _STEER_REFUSALS = ("session_idle", "stale_generation", "steer_unavailable")
 
 def _control_identify(path: Path, timeout: float = 1.5) -> str | None:
     """向 gateway.sock 发 identify，返回 api_origin（canonical 网关端口是临时的）。"""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    unix = getattr(socket, "AF_UNIX", None)
+    if unix is None:
+        return None
+    with socket.socket(unix, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(str(path))
         sock.sendall(json.dumps({"protocol": 1, "verb": "identify", "id": 1}).encode() + b"\n")
@@ -67,8 +70,33 @@ def _control_identify(path: Path, timeout: float = 1.5) -> str | None:
     if not line:
         return None
     payload = json.loads(line)
-    origin = (payload.get("result") or {}).get("api_origin")
+    result = payload.get("result") if isinstance(payload, dict) else None
+    origin = result.get("api_origin") if isinstance(result, dict) else None
     return origin if isinstance(origin, str) and origin else None
+
+
+def _authority_host(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def _discovered_control_port(origin: str | None, configured: SplitResult) -> int | None:
+    # A control response is only a port hint for the locally configured gateway.
+    # Check the raw URL, too: urlsplit drops some control chars and empty ?/#.
+    if not isinstance(origin, str) or not origin or re.search(r"[\s\x00-\x1f\x7f?#\\]", origin):
+        return None
+    try:
+        base = urlsplit(origin)
+        port = base.port
+    except ValueError:
+        return None
+    host = base.hostname
+    if (
+        not port or not host or host != configured.hostname or base.scheme != configured.scheme
+        or base.path not in (configured.path, configured.path + "/") or base.username is not None
+        or base.netloc.rpartition(":")[0].lower() != _authority_host(host).lower()
+    ):
+        return None
+    return port
 
 
 def _loopback(host: str) -> bool:
@@ -277,6 +305,7 @@ class HermesWsAdapter(HermesAdapter):
             prefix = url.path.rstrip("/")
         self._ws_url = urlunsplit((url.scheme, url.netloc, prefix + "/api/ws", "", ""))
         self._http_base = urlunsplit(("https" if url.scheme == "wss" else "http", url.netloc, prefix, "", ""))
+        self._configured_control_base = urlsplit(self._http_base) if self._local else None
         self._token_file = Path(token_file).expanduser() if token_file else (
             media.token_file if media and media.base_url.rstrip("/") == self._http_base else None
         )
@@ -349,19 +378,21 @@ class HermesWsAdapter(HermesAdapter):
             yield socket
 
     async def _refresh_control_origin(self) -> None:
-        if self._control_socket is None:
+        configured = self._configured_control_base
+        if self._control_socket is None or configured is None or not configured.hostname:
             return
         try:
             origin = await asyncio.to_thread(_control_identify, self._control_socket)
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             return
-        base = urlsplit(origin or "")
-        if base.scheme not in ("http", "https") or not base.hostname:
+        port = _discovered_control_port(origin, configured)
+        if port is None:
             return
-        prefix = base.path.rstrip("/")
-        scheme = "wss" if base.scheme == "https" else "ws"
-        self._ws_url = urlunsplit((scheme, base.netloc, prefix + "/api/ws", "", ""))
-        self._http_base = urlunsplit((base.scheme, base.netloc, prefix, "", ""))
+        # Rebuild both URLs from the pinned identity, never from the discovered authority/path.
+        netloc = f"{_authority_host(configured.hostname)}:{port}"
+        ws_scheme = "wss" if configured.scheme == "https" else "ws"
+        self._ws_url = urlunsplit((ws_scheme, netloc, configured.path + "/api/ws", "", ""))
+        self._http_base = urlunsplit((configured.scheme, netloc, configured.path, "", ""))
 
     async def _serve(self) -> None:
         delay = 1

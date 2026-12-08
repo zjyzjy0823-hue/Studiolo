@@ -12,29 +12,41 @@ from sqlalchemy.orm import sessionmaker
 from app import runtime_mode
 from app.config import load_runtime_config
 from app.models import utcnow
-from app.orch import leases, routes
+from app.orch import leases, routes, service
 from app.orch.dispatcher import dispatch_ready_tasks
 from app.orch.service import get_run
 from app.tenancy import current_workspace, workspace_scope
 from test_chat_ingest import _register_node
 from test_chat_rls import postgres_client, postgres_sessions  # noqa: F401
-from test_orch import create, orch_client, owner, register, sessions, statuses, tree  # noqa: F401
+from test_orch import create, orch_client, owner, register, sessions, statuses, tasks_by_key, tree  # noqa: F401
+
+
+WORKTREE_CAPABILITY = "orch.worktree.v1"
+BASE_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def worktree_receipt(dispatch_id, *, worktree_path=None, cwd=None, base_sha=BASE_SHA):
+    path = worktree_path or f"/work/.git/studiolo-orch/{dispatch_id}"
+    return {"ok": True, "provider": "hermes", "sessionId": "local-session",
+            "cwd": cwd or path, "worktreePath": path, "worktreeId": dispatch_id, "baseSha": base_sha}
 
 
 class FakeHub:
     def __init__(self):
         self.online = set()
         self.calls = []
+        self.required_capabilities = []
         self.reply = {"ok": True, "sessionId": "local-session", "provider": "hermes"}
 
     async def get_online_node(self, workspace_id, node_id):
         assert current_workspace.get() == workspace_id
         return object() if (workspace_id, node_id) in self.online else None
 
-    async def call_node_rpc(self, workspace_id, node_id, frame, *, timeout):
+    async def call_node_rpc(self, workspace_id, node_id, frame, *, timeout, required_capability=None):
         assert current_workspace.get() == workspace_id
         self.calls.append((workspace_id, node_id, frame, timeout))
-        return self.reply
+        self.required_capabilities.append(required_capability)
+        return self.reply(frame) if callable(self.reply) else self.reply
 
 
 def set_dispatch_enabled(monkeypatch, enabled):
@@ -55,8 +67,9 @@ def node(orch_client, owner, hub):
     return info["id"], headers
 
 
-def task_for(node_id, *, key="first", depends_on=(), provider="hermes"):
+def task_for(node_id, *, key="first", depends_on=(), provider="hermes", isolation="shared"):
     return {"key": key, "title": key.title(), "dependsOn": list(depends_on), "provider": provider,
+            "isolation": isolation,
             "payload": {"nodeId": node_id, "prompt": "Check the build", "cwd": "/work/repo"}}
 
 
@@ -107,7 +120,11 @@ def test_create_run_dispatches_with_expected_frame(orch_client, owner, node, hub
                 "dispatchId": dispatch["id"], "attempt": 1, "provider": "hermes", "prompt": "Check the build",
                 "cwd": "/work/repo", "leaseSeconds": 600,
                 "taskKey": task["key"], "taskTitle": task["title"]}
-    assert hub.calls == [(run["workspaceId"], node[0], expected, 30)]
+    outbound = hub.calls[0][2]
+    assert outbound.get("isolation", "shared") == "shared"
+    assert hub.calls == [(run["workspaceId"], node[0],
+                          {**expected, **({"isolation": "shared"} if "isolation" in outbound else {})}, 30)]
+    assert hub.required_capabilities == [None]
     assert create(orch_client, owner, [task_for(node[0])], clientRunKey="valid").status_code == 200
     assert len(hub.calls) == 1
 
@@ -127,6 +144,192 @@ def test_fake_node_replies_over_the_fleet_websocket(orch_client, owner, monkeypa
         task, = tree(orch_client, owner, run)["tasks"]
         dispatch, = task["dispatches"]
         assert dispatch["id"] == frame["dispatchId"] and dispatch["status"] == "leased"
+
+
+@pytest.mark.parametrize(("repo", "worktree", "subdirectory"), [
+    ("/work/repo", "/work/repo/.git/studiolo-orch/managed", "/work/repo/.git/studiolo-orch/managed/packages/sub"),
+    (r"C:\fixtures\repo", r"C:\fixtures\repo\.git\studiolo-orch\managed",
+     r"C:\fixtures\repo\.git\studiolo-orch\managed\packages\sub"),
+])
+def test_default_worktree_sends_pinned_base_and_persists_receipt(
+    orch_client, owner, node, hub, monkeypatch, repo, worktree, subdirectory,
+):
+    set_dispatch_enabled(monkeypatch, True)
+    task = task_for(node[0])
+    task.pop("isolation")
+    task["payload"]["cwd"] = repo
+    task["baseSha"] = BASE_SHA
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"], worktree_path=worktree, cwd=subdirectory)
+
+    run = create_run(orch_client, owner, [task])
+    stored_task, = tree(orch_client, owner, run)["tasks"]
+    dispatch, = stored_task["dispatches"]
+    assert stored_task["isolation"] == "worktree"
+    assert stored_task["status"] == "dispatched"
+    assert dispatch["status"] == "leased"
+    assert hub.required_capabilities == [WORKTREE_CAPABILITY]
+    frame = hub.calls[0][2]
+    assert (frame["isolation"], frame["baseSha"], frame["cwd"]) == ("worktree", BASE_SHA, repo)
+    assert dispatch["id"] == dispatch["worktreeId"] == frame["dispatchId"]
+    assert dispatch["sessionId"] == "local-session"
+    assert (dispatch["cwd"], dispatch["worktreePath"], dispatch["baseSha"]) == (subdirectory, worktree, BASE_SHA)
+
+
+@pytest.mark.parametrize("defect", ["missing", "base_mismatch", "wrong_id", "cwd_outside", "relative_paths"])
+def test_isolated_task_never_leases_without_matching_receipt(orch_client, owner, node, hub, monkeypatch, defect):
+    set_dispatch_enabled(monkeypatch, True)
+
+    def malformed(frame):
+        receipt = worktree_receipt(frame["dispatchId"])
+        if defect == "missing":
+            return {"ok": True, "sessionId": "local-session"}
+        if defect == "base_mismatch":
+            return {**receipt, "baseSha": "f" * 40}
+        if defect == "wrong_id":
+            return {**receipt, "worktreeId": "some-other-dispatch"}
+        if defect == "cwd_outside":
+            # A same-prefix sibling is not inside the worktree.
+            return {**receipt, "cwd": f'{receipt["worktreePath"]}-sibling'}
+        return {**receipt, "cwd": "relative/path", "worktreePath": "relative/path"}
+
+    hub.reply = malformed
+    task = {**task_for(node[0], isolation="worktree"), "baseSha": BASE_SHA}
+    run = create_run(orch_client, owner, [task])
+    stored_task, = tree(orch_client, owner, run)["tasks"]
+    dispatch, = stored_task["dispatches"]
+    assert dispatch["status"] == "failed" and dispatch["errorCode"]
+    assert dispatch["sessionId"] is None and dispatch["worktreeId"] is None
+    assert stored_task["sessionId"] is None
+    assert hub.required_capabilities == [WORKTREE_CAPABILITY]
+
+
+def test_advertised_worktree_capability_allows_real_fleet_dispatch(orch_client, owner, monkeypatch):
+    set_dispatch_enabled(monkeypatch, True)
+    info, headers = _register_node(orch_client, owner)
+    with orch_client.websocket_connect("/ws/fleet/node") as ws, ThreadPoolExecutor() as pool:
+        ws.send_json({
+            "type": "auth", "token": headers["Authorization"].split(" ", 1)[1],
+            "hello": {"adapters": [{"provider": "hermes", "capabilities": [WORKTREE_CAPABILITY]}]},
+        })
+        assert ws.receive_json()["type"] == "NodeReady"
+        pending = pool.submit(create_run, orch_client, owner, [task_for(info["id"], isolation="worktree")])
+        frame = ws.receive_json()
+        assert frame["type"] == "orch.dispatch" and frame["isolation"] == "worktree"
+        receipt = worktree_receipt(frame["dispatchId"])
+        ws.send_json({"type": "OrchDispatchResult", "_rpcId": frame["_rpcId"], **receipt})
+        run = pending.result(timeout=5)
+        task, = tree(orch_client, owner, run)["tasks"]
+        dispatch, = task["dispatches"]
+        assert dispatch["status"] == "leased" and dispatch["worktreePath"] == receipt["worktreePath"]
+
+
+def test_older_node_is_not_sent_an_isolated_prompt(orch_client, owner, monkeypatch):
+    set_dispatch_enabled(monkeypatch, True)
+    info, headers = _register_node(orch_client, owner)
+    with orch_client.websocket_connect("/ws/fleet/node", headers=headers) as ws:
+        assert ws.receive_json()["type"] == "NodeReady"
+        run = create_run(orch_client, owner, [task_for(info["id"], isolation="worktree")])
+
+    task, = tree(orch_client, owner, run)["tasks"]
+    dispatch, = task["dispatches"]
+    assert (dispatch["status"], dispatch["errorCode"]) == ("failed", "isolation_unsupported")
+    assert dispatch["sessionId"] is None and task["sessionId"] is None
+
+
+def start(client, headers, dispatch_id, session_id="local-session"):
+    return client.post(f"/api/v1/orch/dispatches/{dispatch_id}/start", headers=headers,
+                       json={"sessionId": session_id})
+
+
+def test_isolated_rpc_timeout_reuses_queued_id_on_sweep(orch_client, owner, node, hub, monkeypatch, sessions):
+    set_dispatch_enabled(monkeypatch, True)
+    hub.reply = {"ok": False, "code": "rpc_timeout"}
+    run = create_run(orch_client, owner, [task_for(node[0], isolation="worktree")])
+    task, = tree(orch_client, owner, run)["tasks"]
+    queued, = task["dispatches"]
+    first_frame = hub.calls[0][2]
+    assert task["status"] == "ready" and task["sessionId"] is None
+    assert queued["status"] == "queued" and queued["id"] == first_frame["dispatchId"]
+    assert queued["result"] == {"reason": "dispatch_ack_unknown", "rpcCode": "rpc_timeout"}
+
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"])
+
+    async def sweep_twice():
+        await leases.sweep_leases(sessions, hub=hub)
+        await leases.sweep_leases(sessions, hub=hub)
+
+    asyncio.run(sweep_twice())
+    task, = tree(orch_client, owner, run)["tasks"]
+    leased, = task["dispatches"]
+    assert [call[2] for call in hub.calls] == [first_frame, first_frame]
+    assert (task["status"], task["attempts"]) == ("dispatched", 0)
+    assert (leased["id"], leased["attempt"], leased["status"]) == (queued["id"], queued["attempt"], "leased")
+
+
+def test_isolated_start_enforces_node_session_and_one_claim(orch_client, owner, node, hub, monkeypatch):
+    set_dispatch_enabled(monkeypatch, True)
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"])
+    run = create_run(orch_client, owner, [task_for(node[0], isolation="worktree")])
+    dispatch_id = hub.calls[0][2]["dispatchId"]
+
+    _, other_node = _register_node(orch_client, owner)
+    _, other_workspace = _register_node(orch_client, register(orch_client, "other_start_owner"))
+    assert start(orch_client, {}, dispatch_id).status_code == 401
+    assert start(orch_client, owner, dispatch_id).status_code == 401
+    assert start(orch_client, other_node, dispatch_id).status_code == 404
+    assert start(orch_client, other_workspace, dispatch_id).status_code == 404
+    assert start(orch_client, node[1], dispatch_id, "other-session").json() == {"started": False}
+
+    # A terminal report can't execute the start transition on behalf of an isolated prompt.
+    assert report(orch_client, node[1], dispatch_id).json() == {"changed": False}
+    response = start(orch_client, node[1], dispatch_id)
+    assert response.status_code == 200 and response.json() == {"started": True}
+    assert start(orch_client, node[1], dispatch_id).json() == {"started": False}
+    task, = tree(orch_client, owner, run)["tasks"]
+    dispatch, = task["dispatches"]
+    assert task["status"] == dispatch["status"] == "running"
+    assert dispatch["startedAt"] is not None
+    assert report(orch_client, node[1], dispatch_id, sessionId="other-session").json() == {"changed": False}
+    assert report(orch_client, node[1], dispatch_id).json() == {"changed": True}
+    assert tree(orch_client, owner, run)["run"]["status"] == "succeeded"
+
+
+def test_isolated_start_rejects_elapsed_lease_before_sweeper(orch_client, owner, node, hub, monkeypatch):
+    set_dispatch_enabled(monkeypatch, True)
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"])
+    run = create_run(orch_client, owner, [task_for(node[0], isolation="worktree")])
+    task, = tree(orch_client, owner, run)["tasks"]
+    dispatch, = task["dispatches"]
+    # Expiry is enforced by the start endpoint even if the sweeper has not run.
+    expiry = datetime.fromisoformat(dispatch["leaseExpiresAt"])
+    monkeypatch.setattr(service, "utcnow", lambda: expiry)
+    response = start(orch_client, node[1], dispatch["id"])
+    assert response.status_code == 200 and response.json() == {"started": False}
+    task, = tree(orch_client, owner, run)["tasks"]
+    old, = task["dispatches"]
+    assert old["status"] == "leased" and old["startedAt"] is None
+
+
+def test_isolated_claimed_expired_lease_does_not_redispatch(orch_client, owner, node, hub, monkeypatch, sessions):
+    set_dispatch_enabled(monkeypatch, True)
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"])
+    run = create_run(orch_client, owner, [task_for(node[0], isolation="worktree")])
+    dispatch_id = hub.calls[0][2]["dispatchId"]
+    assert start(orch_client, node[1], dispatch_id).json() == {"started": True}
+    now = utcnow() + timedelta(seconds=601)
+
+    async def sweep_twice():
+        await leases.sweep_leases(sessions, hub=hub, now=now)
+        await leases.sweep_leases(sessions, hub=hub, now=now)
+
+    asyncio.run(sweep_twice())
+    assert report(orch_client, node[1], dispatch_id).json() == {"changed": False}
+    result = tree(orch_client, owner, run)
+    task, = result["tasks"]
+    expired, = task["dispatches"]
+    assert (result["run"]["status"], task["status"], expired["status"]) == ("failed", "failed", "expired")
+    assert task["errorCode"] == expired["errorCode"] == "dispatch_outcome_unknown"
+    assert len(hub.calls) == 1
 
 
 def test_rejected_dispatch_can_be_retried(orch_client, owner, node, hub, monkeypatch, sessions):
@@ -174,7 +377,8 @@ def test_success_report_advances_and_dispatches_next_task(orch_client, owner, no
     assert response.status_code == 200 and response.json() == {"changed": True}
     result = tree(orch_client, owner, run)
     assert statuses(result) == {"first": "succeeded", "second": "dispatched"}
-    first, second = result["tasks"]
+    tasks = tasks_by_key(result)
+    first, second = tasks["first"], tasks["second"]
     dispatch, = first["dispatches"]
     assert dispatch["status"] == "succeeded" and first["attempts"] == 1
     assert first["result"] == dispatch["result"] == {"reason": "execution_succeeded", "summary": "Build passed",
@@ -266,7 +470,7 @@ def test_failed_report_retries_once_then_fails_run(orch_client, owner, node, hub
     result = tree(orch_client, owner, run)
     assert result["run"]["status"] == "failed"
     assert statuses(result) == {"first": "failed", "second": "skipped"}
-    task = result["tasks"][0]
+    task = tasks_by_key(result)["first"]
     assert task["attempts"] == 2
     assert [dispatch["errorCode"] for dispatch in task["dispatches"]] == ["build_error", "build_error"]
 
@@ -320,3 +524,33 @@ def test_postgres_report_waits_for_the_rpc_transaction(postgres_client, postgres
     finally:
         event.remove(report_engine, "before_cursor_execute", before_execute)
         dispatch_engine.dispose()
+
+
+def test_postgres_persists_worktree_receipt_before_prompt_claim(postgres_client, hub, monkeypatch):
+    owner = register(postgres_client, "orch_worktree_receipt_pg")
+    node, headers = _register_node(postgres_client, owner)
+    hub.online.add((node["workspaceId"], node["id"]))
+    set_dispatch_enabled(monkeypatch, True)
+    hub.reply = lambda frame: worktree_receipt(frame["dispatchId"])
+    task = task_for(node["id"], isolation="worktree")
+    task["baseSha"] = BASE_SHA
+    task["payload"]["cwd"] = "/work"
+    run = create_run(postgres_client, owner, [task])
+
+    def read_receipt():
+        stored, = tree(postgres_client, owner, run)["tasks"]
+        receipt, = stored["dispatches"]
+        return receipt
+
+    receipt = read_receipt()
+    path = f"/work/.git/studiolo-orch/{receipt['id']}"
+    assert receipt["status"] == "leased"
+    assert (receipt["cwd"], receipt["worktreePath"], receipt["baseSha"]) == (path, path, BASE_SHA)
+    assert start(postgres_client, headers, receipt["id"]).json() == {"started": True}
+    assert start(postgres_client, headers, receipt["id"]).json() == {"started": False}
+    assert read_receipt()["status"] == "running"
+    assert report(postgres_client, headers, receipt["id"]).json() == {"changed": True}
+    final = read_receipt()
+    assert final["status"] == "succeeded"
+    assert (final["cwd"], final["worktreePath"], final["baseSha"]) == (path, path, BASE_SHA)
+    assert len(hub.calls) == 1

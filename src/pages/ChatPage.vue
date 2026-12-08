@@ -1860,6 +1860,10 @@ function handleClearMemory() {
               </div>
 
               <div class="m-fmenu-sep" />
+              <button type="button" class="m-fmenu-item" @click="closeMobileFilterMenu(); emit('navigate', 'DevWorkspaces')">
+                <OpusIcon name="layers" class="m-fmenu-ic" />
+                <span class="m-fmenu-lbl">开发工作区</span>
+              </button>
               <button
                 v-if="mobileHasActiveFilter"
                 type="button"

@@ -14,7 +14,7 @@ RUN_TRANSITIONS = {
 }
 TASK_TRANSITIONS = {
     "pending": {"ready", "skipped", "canceled"},
-    "ready": {"dispatched", "canceled"},
+    "ready": {"dispatched", "failed", "canceled"},
     "dispatched": {"running", "failed", "canceled"},  # A lease can expire before execution starts.
     "running": {"succeeded", "failed", "canceled"},
     "failed": {"pending", "ready"},
@@ -23,7 +23,7 @@ TASK_TRANSITIONS = {
     "canceled": set(),
 }
 DISPATCH_TRANSITIONS = {
-    "queued": {"leased", "failed", "canceled"},
+    "queued": {"leased", "failed", "expired", "canceled"},
     "leased": {"running", "expired", "canceled"},
     "running": {"succeeded", "failed", "expired", "canceled"},
     "succeeded": set(),
@@ -43,6 +43,7 @@ TERMINAL_TASKS = {"succeeded", "failed", "skipped", "canceled"}
 ACTIVE_DISPATCHES = {"queued", "leased", "running"}
 LEASED_DISPATCHES = {"leased", "running"}
 LEASE_EXPIRED = "lease_expired"
+DISPATCH_OUTCOME_UNKNOWN = "dispatch_outcome_unknown"
 
 
 class InvalidTransition(ValueError):
@@ -65,8 +66,9 @@ def transition_run(run: OrchRun, status: str, at: datetime, reason: str) -> None
 def transition_task(task: OrchTask, status: str, at: datetime, reason: str) -> None:
     if task.status == "failed" and status == "ready" and task.attempts >= task.max_attempts:
         raise InvalidTransition("Task has exhausted its attempts")
-    if task.status == "dispatched" and status == "failed" and reason != LEASE_EXPIRED:
-        raise InvalidTransition("A dispatched task can fail before running only on lease expiry")
+    if task.status == "dispatched" and status == "failed":
+        if reason != LEASE_EXPIRED and not (task.dispatch_mode == "outbox" and reason == DISPATCH_OUTCOME_UNKNOWN):
+            raise InvalidTransition("A dispatched task can fail before running only on lease expiry or uncertain delivery")
     _transition(task, TASK_TRANSITIONS, status, at, reason)
     if status in TERMINAL_TASKS:
         task.finished_at = at
@@ -79,6 +81,8 @@ def transition_task(task: OrchTask, status: str, at: datetime, reason: str) -> N
 
 
 def transition_dispatch(dispatch: OrchDispatch, status: str, at: datetime, reason: str) -> None:
+    if dispatch.status == "queued" and status == "expired" and reason != DISPATCH_OUTCOME_UNKNOWN:
+        raise InvalidTransition("A queued dispatch can expire only when delivery is uncertain")
     _transition(dispatch, DISPATCH_TRANSITIONS, status, at, reason)
     if status == "running":
         dispatch.started_at = at

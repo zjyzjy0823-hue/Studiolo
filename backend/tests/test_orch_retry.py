@@ -10,7 +10,7 @@ from app.orch.service import evaluate_run
 from app.orch.state import transition_dispatch, transition_run, transition_task
 from test_orch import (
     CHAIN, ORCH, RUNS, add_dispatch, create, orch_client, owner, register, run, sessions, set_task_running, statuses,
-    tree,
+    tasks_by_key, tree,
 )
 from test_orch_dispatch import hub, node, report, set_dispatch_enabled, task_for
 
@@ -29,7 +29,7 @@ def fail_task(task, now):
 
 @pytest.mark.parametrize("terminal", ["failed", "succeeded", "canceled"])
 def test_retry_task_reopens_a_finished_run(orch_client, owner, run, sessions, terminal):
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     now = utcnow()
     with sessions.begin() as db:
         task = db.get(OrchTask, first["id"])
@@ -45,12 +45,14 @@ def test_retry_task_reopens_a_finished_run(orch_client, owner, run, sessions, te
     assert retry.json() == {"changed": True, "runId": run["id"], "taskIds": [first["id"]]}
 
     after = tree(orch_client, owner, run)
-    task = after["tasks"][0]
+    before_tasks, after_tasks = tasks_by_key(before), tasks_by_key(after)
+    task = after_tasks["first"]
     assert (task["status"], task["attempts"]) == ("ready", 0)
     for field in ("result", "errorCode", "sessionId", "finishedAt"):
         assert task[field] is None
-    assert task["dispatches"] == before["tasks"][0]["dispatches"]
-    assert after["tasks"][1:] == before["tasks"][1:]
+    assert task["dispatches"] == before_tasks["first"]["dispatches"]
+    for key in ("second", "third"):
+        assert after_tasks[key] == before_tasks[key]
     assert after["run"]["status"] == "running" and after["run"]["finishedAt"] is None
     audit, = after["run"]["result"]["manualRetries"]
     assert audit["userId"] == run["initiatorUserId"]
@@ -66,7 +68,7 @@ def test_retry_task_reopens_a_finished_run(orch_client, owner, run, sessions, te
 
 @pytest.mark.parametrize("status", ["pending", "ready", "dispatched", "running", "succeeded", "canceled"])
 def test_retry_task_with_other_status_is_a_noop(orch_client, owner, run, sessions, status):
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     with sessions.begin() as db:
         db.get(OrchTask, first["id"]).status = status
 
@@ -78,7 +80,7 @@ def test_retry_task_with_other_status_is_a_noop(orch_client, owner, run, session
 
 
 def test_retry_rejects_an_invalid_run_transition(orch_client, owner, run, sessions):
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     with sessions.begin() as db:
         fail_task(db.get(OrchTask, first["id"]), utcnow())
         db.get(OrchRun, run["id"]).status = "queued"
@@ -133,7 +135,8 @@ def test_retry_run_requeues_failed_and_skipped_tasks(orch_client, owner, session
 
 
 def test_retry_skipped_task_waits_for_its_failed_dependency(orch_client, owner, run, sessions):
-    first, second, _ = tree(orch_client, owner, run)["tasks"]
+    tasks = tasks_by_key(tree(orch_client, owner, run))
+    first, second = tasks["first"], tasks["second"]
     with sessions.begin() as db:
         now = utcnow()
         fail_task(db.get(OrchTask, first["id"]), now)
@@ -165,7 +168,7 @@ def test_retry_skipped_task_waits_for_its_failed_dependency(orch_client, owner, 
 
 def test_retry_routes_are_workspace_scoped(orch_client, owner, run, sessions):
     other = register(orch_client, "orch_retry_other")
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     with sessions.begin() as db:
         fail_task(db.get(OrchTask, first["id"]), utcnow())
 
@@ -183,7 +186,8 @@ def test_retried_task_is_dispatched_and_gets_its_full_attempt_budget(
     run = create(orch_client, owner, tasks=[
         task_for(node_id, key="retry"), task_for(node_id, key="other"), {"key": "unassigned", "title": "Unassigned"},
     ]).json()
-    retry, other, _ = tree(orch_client, owner, run)["tasks"]
+    tasks = tasks_by_key(tree(orch_client, owner, run))
+    retry, other = tasks["retry"], tasks["other"]
     with sessions.begin() as db:
         now = utcnow()
         for item in (retry, other):

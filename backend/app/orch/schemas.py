@@ -1,11 +1,17 @@
 from datetime import datetime
+from pathlib import PurePosixPath, PureWindowsPath
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal, Self
+from uuid import UUID
 
 from pydantic import AliasGenerator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 from ..utils.time import aware_utc
+
+
+SHA_PATTERN = r"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"
+Isolation = Literal["shared", "worktree"]
 
 
 RunStatus = Literal["queued", "running", "succeeded", "failed", "canceled"]
@@ -20,8 +26,23 @@ class TaskInput(_Input):
     title: str = Field(min_length=1, max_length=200)
     depends_on: list[str] = Field(default_factory=list)
     provider: str | None = Field(default=None, max_length=20)
-    isolation: str = Field(default="worktree", min_length=1, max_length=20)
+    isolation: Isolation = "worktree"
+    base_sha: str | None = Field(default=None, pattern=SHA_PATTERN)
     payload: JsonValue = None
+    dev_workspace_id: UUID | None = None
+    workspace_generation: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
+
+    @model_validator(mode="after")
+    def validate_base(self) -> Self:
+        if (self.dev_workspace_id is None) != (self.workspace_generation is None):
+            raise ValueError("devWorkspaceId and workspaceGeneration are required together")
+        if self.dev_workspace_id is not None and self.isolation != "worktree":
+            raise ValueError("Registered workspace requires worktree isolation")
+        if self.base_sha is not None:
+            if self.isolation != "worktree":
+                raise ValueError("baseSha requires worktree isolation")
+            self.base_sha = self.base_sha.lower()
+        return self
 
 
 class RunInput(_Input):
@@ -58,7 +79,39 @@ class DispatchUsage(_Input):
     output_tokens: int = Field(alias="out", ge=0)
 
 
-class DispatchReport(_Input):
+class _FencedOperation(_Input):
+    operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    delivery_fence: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
+
+    @model_validator(mode="after")
+    def paired_fence(self) -> Self:
+        if (self.operation_id is None) != (self.delivery_fence is None):
+            raise ValueError("operationId and deliveryFence are required together")
+        return self
+
+
+class DispatchStart(_FencedOperation):
+    session_id: str = Field(min_length=1, max_length=255)
+
+
+class WorktreeReceipt(_Input):
+    cwd: str = Field(min_length=1, max_length=4096)
+    worktree_path: str = Field(min_length=1, max_length=4096)
+    worktree_id: str = Field(min_length=1, max_length=64)
+    base_sha: str = Field(pattern=SHA_PATTERN)
+
+    @model_validator(mode="after")
+    def validate_paths(self) -> Self:
+        path = PurePosixPath if self.worktree_path.startswith("/") else PureWindowsPath
+        checkout, cwd = path(self.worktree_path), path(self.cwd)
+        if (not checkout.is_absolute() or not cwd.is_absolute() or not cwd.is_relative_to(checkout)
+                or ".." in cwd.parts or ".." in checkout.parts or "\x00" in self.cwd + self.worktree_path):
+            raise ValueError("The working directory must be inside the worktree")
+        self.base_sha = self.base_sha.lower()
+        return self
+
+
+class DispatchReport(_FencedOperation):
     state: Literal["succeeded", "failed"]
     session_id: str = Field(min_length=1, max_length=255)
     turn_id: str | None = None
@@ -106,6 +159,14 @@ class DispatchOut(_Record):
     provider: str
     session_id: str | None
     worktree_id: str | None
+    operation_id: str | None = None
+    delivery_fence: int | None = None
+    delivery_state: str | None = None
+    delivery_error_code: str | None = None
+    checkout_id: str | None = None
+    cwd: str | None
+    worktree_path: str | None
+    base_sha: str | None
     status: str
     lease_expires_at: datetime | None
     started_at: datetime | None
@@ -121,6 +182,9 @@ class TaskOut(_Record):
     depends_on: list[str] = Field(validation_alias="depends_on_json")
     provider: str | None
     isolation: str
+    base_sha: str | None
+    dev_workspace_id: str | None
+    workspace_generation: int | None
     status: str
     max_attempts: int
     attempts: int
@@ -167,3 +231,21 @@ class RetryResult(_Output):
     changed: bool
     run_id: str
     task_ids: list[str]
+
+
+class QuestionRef(_Input):
+    request_key: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+class WorkerQuestionProof(QuestionRef):
+    delivery_fence: int = Field(strict=True, gt=0, le=2**31 - 1)
+    session_id: str = Field(min_length=1, max_length=255)
+
+
+class WorkerAsk(WorkerQuestionProof):
+    question: str = Field(min_length=1, max_length=500, pattern=r"\S")
+
+
+class WorkerAnswer(QuestionRef):
+    dispatch_id: UUID
+    answer: str = Field(min_length=1, max_length=500, pattern=r"\S")

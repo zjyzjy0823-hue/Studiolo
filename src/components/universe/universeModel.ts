@@ -17,6 +17,8 @@ export type SessionPlanetTier = 'full' | 'anchor'
 export type MoonStatus = 'running' | 'idle' | 'failed' | 'done'
 export type UniverseProvider = 'hermes' | 'codex' | 'opencode' | 'claude' | 'antigravity' | 'mock'
 
+export interface WorkerQuestionRef { dispatchId: string; requestKey: string }
+
 export interface OrchRunProjection {
   id: string
   title: string
@@ -33,8 +35,16 @@ export interface OrchRunProjection {
     gateId: string | null
     nodeId: string | null
     provider?: string | null
+    execution?: {
+      attempt: number
+      status: string
+      cwd: string | null
+      worktreePath: string | null
+      baseSha: string | null
+      errorCode: string | null
+    }
   }>
-  pendingGates?: Array<{ id: string; taskKey: string | null; summary: string }>
+  pendingGates?: Array<{ id: string; taskKey: string | null; summary: string; workerQuestion?: WorkerQuestionRef | null }>
 }
 
 export interface UniverseBodyTarget {
@@ -1026,6 +1036,12 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
     id: gate.id,
     taskKey: taskKeys.get(gate.taskId ?? '') ?? null,
     summary: gate.summary,
+    ...(gate.kind === 'worker_question' ? { workerQuestion:
+      gate.payload && typeof gate.payload === 'object' && !Array.isArray(gate.payload)
+      && typeof gate.payload.dispatchId === 'string' && typeof gate.payload.requestKey === 'string'
+        ? { dispatchId: gate.payload.dispatchId, requestKey: gate.payload.requestKey }
+        : null,
+    } : {}),
   }))
   // A rejected dispatch has a nodeId too. Prefer a node executing now, then the last dispatch that opened a session.
   const dispatches = tasks.flatMap(task => task.dispatches)
@@ -1041,6 +1057,14 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
     pendingGates,
     tasks: tasks.map(task => {
       const dispatch = dispatches.find(item => item.taskId === task.id && (!task.sessionId || item.sessionId === task.sessionId))
+      // Show the newest attempt, even when rejected before it opened a session.
+      // The navigation session can still point at an older successful attempt.
+      const latest = task.dispatches.reduce<OrchDispatch | undefined>((current, item) => {
+        if (!current || item.attempt > current.attempt) return item
+        if (item.attempt < current.attempt) return current
+        return item.createdAt > current.createdAt ||
+          (item.createdAt === current.createdAt && item.id > current.id) ? item : current
+      }, undefined)
       return {
         id: task.id,
         key: task.key,
@@ -1051,6 +1075,14 @@ export function projectOrchRun(run: OrchRun, detail?: OrchRunDetail): OrchRunPro
         gateId: pendingGates.find(gate => gate.taskKey === task.key)?.id ?? null,
         nodeId: dispatch?.nodeId ?? null,
         provider: dispatch?.provider ?? task.provider,
+        execution: latest && {
+          attempt: latest.attempt,
+          status: latest.status,
+          cwd: latest.cwd ?? null,
+          worktreePath: latest.worktreePath ?? null,
+          baseSha: latest.baseSha ?? null,
+          errorCode: latest.errorCode,
+        },
       }
     }),
   }

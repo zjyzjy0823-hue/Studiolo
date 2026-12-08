@@ -480,6 +480,51 @@ class EventStore:
             for seq, turn_id, participant, kind, payload, at in rows
         ]
 
+    @staticmethod
+    def _orch_origin(db, session_id: str, provider: str) -> str | None:
+        origins = db.execute(
+            """SELECT DISTINCT json_extract(payload, '$.dispatchId') FROM session_events
+               WHERE session_id = ? AND participant_id = ? AND type = 'session.created'
+                 AND json_type(payload, '$.dispatchId') = 'text' LIMIT 2""",
+            (session_id, provider),
+        ).fetchall()
+        return origins[0][0] if len(origins) == 1 else None
+
+    def orch_session_origin(self, session_id: str, provider: str) -> str | None:
+        with self._connection() as db:
+            return self._orch_origin(db, session_id, provider)
+
+    def orch_session_excerpt(
+        self, session_id: str, provider: str, operation_id: str,
+    ) -> tuple[str, "Snapshot"] | None:
+        # One log snapshot across ownership and event queries; no append, session
+        # open or adapter call. A restarted Node can still read its old log epoch.
+        if not self.path.is_file():
+            return None
+        with self._connection() as db:
+            db.execute("BEGIN")
+            if self._orch_origin(db, session_id, provider) != operation_id:
+                return None
+            head = db.execute(
+                """SELECT epoch FROM session_events WHERE session_id = ? AND participant_id = ?
+                   ORDER BY at DESC, seq DESC LIMIT 1""",
+                (session_id, provider),
+            ).fetchone()
+            if head is None:
+                return None
+            epoch = head[0]
+            rows = db.execute(
+                """SELECT seq, turn_id, type, payload, at FROM session_events
+                   WHERE session_id = ? AND epoch = ? AND participant_id = ?
+                   ORDER BY seq DESC LIMIT 2000""",
+                (session_id, epoch, provider),
+            ).fetchall()
+        return epoch, fold(
+            SessionEvent(sessionId=session_id, epoch=epoch, seq=seq, turnId=turn_id, participantId=provider,
+                         type=kind, at=at, payload=json.loads(payload))
+            for seq, turn_id, kind, payload, at in reversed(rows)
+        )
+
     def core_upload_metadata(self, session_id: str, epoch: str) -> dict[str, str]:
         with self._connection() as db:
             # Reopening a session can write another session.created without orchestration fields.

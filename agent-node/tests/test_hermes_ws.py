@@ -1267,6 +1267,41 @@ def test_control_socket_missing_keeps_static_url(tmp_path):
     assert adapter._http_base == "http://127.0.0.1:9119"
 
 
+def test_control_identify_framing_and_ephemeral_port_with_fragmented_reply(tmp_path, monkeypatch):
+    """Check the wire protocol independently of whether the host supports Unix sockets.
+
+    The neighboring real-socket test remains the OS transport integration gate.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, sentinel
+    from agent_node.adapters import hermes_ws
+
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.recv.side_effect = [
+        b'{"id":1,"ok":true,"result":{"api_origin":"http://127.',
+        b'0.0.1:5555"}}\n',
+    ]
+    factory = MagicMock(return_value=sock)
+    # Patch the adapter's binding only, not asyncio's process-wide socket API.
+    monkeypatch.setattr(hermes_ws, "socket", SimpleNamespace(
+        socket=factory, AF_UNIX=sentinel.unix_family, SOCK_STREAM=sentinel.stream))
+
+    path = tmp_path / "gateway.sock"
+    adapter = HermesWsAdapter((tmp_path,), control_socket=path)
+    asyncio.run(adapter._refresh_control_origin())
+
+    factory.assert_called_once_with(sentinel.unix_family, sentinel.stream)
+    sock.connect.assert_called_once_with(str(path))
+    sock.sendall.assert_called_once()
+    frame = sock.sendall.call_args.args[0]
+    assert frame.endswith(b"\n")
+    assert json.loads(frame) == {"protocol": 1, "verb": "identify", "id": 1}
+    assert sock.recv.call_count == 2
+    assert adapter._ws_url == "ws://127.0.0.1:5555/api/ws"
+    assert adapter._http_base == "http://127.0.0.1:5555"
+
+
 def test_resume_coordination_conflict_maps_to_provider_error(tmp_path, wire_adapter):
     def dispatch(socket, message):
         if message["method"] == "session.resume":

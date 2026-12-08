@@ -14,8 +14,11 @@ from ..models import Workspace, utcnow
 from ..tenancy import workspace_scope
 from .dispatcher import dispatch_ready_tasks, ready_tasks_without_dispatch
 from .models import OrchDispatch, OrchRun, OrchTask
+from .outbox import command_for
+from .questions import expire_pending
 from .service import dispatches_for_run, evaluate_run, get_run, tasks_for_run
-from .state import LEASED_DISPATCHES, LEASE_EXPIRED, TERMINAL_RUNS, transition_dispatch, transition_task
+from .state import DISPATCH_OUTCOME_UNKNOWN, LEASED_DISPATCHES, LEASE_EXPIRED, TERMINAL_RUNS
+from .state import transition_dispatch, transition_task
 
 
 logger = logging.getLogger(__name__)
@@ -45,14 +48,23 @@ def _reclaim_workspace(db: Session, workspace_id: str, now: datetime) -> tuple[i
         tasks = {task.id: task for task in tasks_for_run(db, run)}
         readied_task = False
         for dispatch in dispatches:
-            transition_dispatch(dispatch, "expired", now, LEASE_EXPIRED)
+            # An isolated prompt with an accepted delivery claim might still be
+            # running on its host. Do not start a new attempt automatically.
+            command = command_for(db, workspace_id, dispatch.id, lock=True)
+            uncertain = command is not None or (dispatch.worktree_id is not None and dispatch.status == "running")
+            if command is not None:
+                command.state, command.available_at, command.updated_at = "unknown", None, now
+                command.error_code = DISPATCH_OUTCOME_UNKNOWN
+            reason = DISPATCH_OUTCOME_UNKNOWN if uncertain else LEASE_EXPIRED
+            expire_pending(db, workspace_id, run.id, now, dispatch_id=dispatch.id)
+            transition_dispatch(dispatch, "expired", now, reason)
             reclaimed += 1
             task = tasks.get(dispatch.task_id)
             if run.status in TERMINAL_RUNS or task is None or task.status not in {"dispatched", "running"}:
                 continue
             task.attempts += 1
-            transition_task(task, "failed", now, LEASE_EXPIRED)
-            if task.attempts < task.max_attempts:
+            transition_task(task, "failed", now, reason)
+            if not uncertain and task.attempts < task.max_attempts:
                 transition_task(task, "ready", now, LEASE_EXPIRED)
                 readied_task = True
 

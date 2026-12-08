@@ -97,3 +97,53 @@ def test_ensure_managed_serve_leaves_existing_external_serve_alone(tmp_path, mon
 
     spawn.assert_not_awaited()
     wait_ready.assert_not_awaited()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_managed_startup_contacts_existing_loopback_server_directly(tmp_path, monkeypatch, host):
+    """Even with an explicit system proxy, healthy local serve must not spawn another daemon."""
+    async def run():
+        paths, proxy_paths = [], []
+
+        def endpoint(record, body):
+            async def serve(reader, writer):
+                try:
+                    headers = await reader.readuntil(b"\r\n\r\n")
+                    record.append(headers.split(b"\r\n", 1)[0])
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 + f"Content-Length: {len(body)}\r\n".encode()
+                                 + b"Connection: close\r\n\r\n" + body)
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            return serve
+
+        async with (
+            await asyncio.start_server(endpoint(paths, b'{"version":"2.0"}'), "127.0.0.1", 0) as direct,
+            await asyncio.start_server(endpoint(proxy_paths, b"{}"), "127.0.0.1", 0) as proxy,
+        ):
+            proxy_url = f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+            for key in ("http_proxy", "https_proxy", "all_proxy"):
+                monkeypatch.setenv(key, proxy_url)
+                monkeypatch.setenv(key.upper(), proxy_url)
+            for key in ("no_proxy", "NO_PROXY"):
+                monkeypatch.setenv(key, "")
+            spawn = AsyncMock(side_effect=AssertionError("healthy serve must not spawn"))
+            monkeypatch.setattr(opencode.asyncio, "create_subprocess_exec", spawn)
+            monkeypatch.setattr(opencode.shutil, "which", lambda _command: "/fake/opencode")
+            adapter = OpenCodeAdapter((tmp_path,), auto_start=True,
+                                      serve_url=f"http://{host}:{direct.sockets[0].getsockname()[1]}")
+            await adapter._ensure_managed_serve()
+            assert paths == [b"GET /api/info HTTP/1.1"]
+            assert proxy_paths == []
+            spawn.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_explicit_remote_serve_keeps_environment_proxy_policy(tmp_path, monkeypatch):
+    options = {}
+    monkeypatch.setattr(opencode.httpx, "AsyncClient", lambda **kwargs: options.update(kwargs))
+    OpenCodeAdapter((tmp_path,), serve_url="https://service.example")._client()
+    assert options["trust_env"] is True

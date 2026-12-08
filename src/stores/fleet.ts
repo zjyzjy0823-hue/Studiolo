@@ -25,6 +25,10 @@ import { applyLiveProcessCompletion, finalProcessEvent, orderedProcessCompletion
 import { attachTurnCauses, hasEpochMessageContent, mapEpochSnapshotMessage, normalizeEpochMessageContent, type EpochSnapshotMessage } from '../services/epochSnapshot'
 import { createSessionSync, fetchOlder, readSyncMode } from '../services/sessionSync'
 import { createConnectionHealthMonitor } from '../services/connectionHealth'
+import {
+  createWorkspaceControlRequests, WORKSPACE_CONTROL_V1, WORKSPACE_PRIVATE_OUTPUT_V1, WorkspaceControlError, workspaceEventKey,
+  workspaceTerminalEvent, type WorkspaceWireCommand, type WorkspaceTerminalIdentity, type WorkspaceTerminalEvent,
+} from '../services/workspaceTerminal'
 import { retainSessionProcesses } from '../services/sessionActivity'
 import {
   type BusySendMode,
@@ -446,6 +450,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
   // ---------------- 节点元信息（允许从 Core REST 刷新，不包含聊天正文） ----------------
   const nodes = ref<AgentNode[]>([])
+  const nodePresenceRevision = ref<Record<string, number>>({})
   const nodesLoading = ref(false)
   const nodesLoadFailed = ref(false)
   let nodesRequestId = 0
@@ -453,6 +458,41 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
   // ---------------- 实时连接状态 ----------------
   const wsState = ref<FleetConnectionState>('disconnected')
+  // Workspace terminal control belongs to this live Web socket only. Never put
+  // its commands or output in the chat outbox, legacy terminal or local cache.
+  const workspaceControlEnabled = ref(false)
+  const workspaceControlRequests = createWorkspaceControlRequests(
+    frame => wsState.value === 'online' && workspaceControlEnabled.value && sendWsCommand(frame, false),
+    createRequestId,
+  )
+  const workspaceTerminalListeners = new Map<string, Set<(event: WorkspaceTerminalEvent) => void>>()
+
+  function requestWorkspaceControl(command: WorkspaceWireCommand) {
+    if (wsState.value !== 'online') return Promise.reject(new WorkspaceControlError('workspace_control_connection_changed'))
+    if (!workspaceControlEnabled.value) return Promise.reject(new WorkspaceControlError('workspace_control_disabled'))
+    return workspaceControlRequests.request(command)
+  }
+
+  function subscribeWorkspaceTerminal(identity: WorkspaceTerminalIdentity, listener: (event: WorkspaceTerminalEvent) => void) {
+    const key = workspaceEventKey(identity)
+    if (!key) return () => {}
+    const group = workspaceTerminalListeners.get(key) ?? new Set()
+    group.add(listener)
+    workspaceTerminalListeners.set(key, group)
+    return () => {
+      group.delete(listener)
+      if (!group.size && workspaceTerminalListeners.get(key) === group) workspaceTerminalListeners.delete(key)
+    }
+  }
+
+  watch(wsState, state => {
+    if (state !== 'online') {
+      workspaceControlEnabled.value = false
+      workspaceControlRequests.clear()
+    }
+  }, { flush: 'sync' })
+  onScopeDispose(() => { workspaceControlRequests.clear(); workspaceTerminalListeners.clear() })
+
   // 实验（未提交）：桌面端暂时回退浏览器 WebSocket，仅 Android 走原生常驻传输
   const nativeTransport = desktopPlatform() === 'android'
   const syncMode = readSyncMode()
@@ -949,6 +989,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     trustPatternsByNode.value = {}
     terminalBySession.value = {}
     terminalPreviews.value = {}
+    workspaceControlEnabled.value = false
+    workspaceControlRequests.clear()
+    workspaceTerminalListeners.clear()
     bookmarkedIdsBySession.value = {}
     diffAnnotationsBySession.value = {}
     unreadCountBySession.value = {}
@@ -1098,6 +1141,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
   watch(fleetRoute, (route, previous) => {
     if (previous) clearSessionMemory()
     nodes.value = []
+    nodePresenceRevision.value = {}
     selectedNodeId.value = ''
     nodesLoading.value = false
     nodesLoadFailed.value = false
@@ -2181,6 +2225,20 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
   function handleWsEvent(frame: FleetWsEvent) {
     connectionHealth.noteFrame(frame)
+    if (frame.type === 'WorkspaceControlResult') {
+      workspaceControlRequests.accept({ ...frame })
+      return
+    }
+    if ((frame.type === 'TerminalOutput' || frame.type === 'TerminalClosed') && (
+      frame.devWorkspaceId !== undefined || frame.dispatchId !== undefined || frame.workspaceGeneration !== undefined
+    )) {
+      const key = workspaceEventKey(frame)
+      const event = workspaceTerminalEvent({ ...frame })
+      if (workspaceControlEnabled.value && key && event) {
+        workspaceTerminalListeners.get(key)?.forEach(listener => listener(event))
+      }
+      return
+    }
     if (frame.type === 'Pong') return
     if (frame.requestId && connectionHealth.consumeHeartbeatRequest(frame.requestId)
       && ['Failed', 'NodeUnavailable', 'Error'].includes(frame.type)) return
@@ -2314,6 +2372,9 @@ const useFleetStoreInternal = defineStore('fleet', () => {
         reconnectTimer = null
       }
       reconnectAttempt = 0
+      workspaceControlEnabled.value = desktopPlatform() === 'web'
+        && Array.isArray(frame.capabilities) && frame.capabilities.includes(WORKSPACE_CONTROL_V1)
+        && frame.capabilities.includes(WORKSPACE_PRIVATE_OUTPUT_V1)
       wsState.value = 'online'
       for (const item of outbox.value) {
         item.steerAttemptedRunId = undefined
@@ -2348,6 +2409,7 @@ const useFleetStoreInternal = defineStore('fleet', () => {
     }
 
     if (etype === 'NodePresence' && frame.nodeId) {
+      nodePresenceRevision.value[frame.nodeId] = (nodePresenceRevision.value[frame.nodeId] ?? 0) + 1
       const liveStatus = (frame as unknown as { status?: string }).status ?? 'offline'
       if (liveStatus !== 'online') {
         if (nodes.value.find(node => node.id === frame.nodeId)?.status === 'online') {
@@ -6255,6 +6317,10 @@ const useFleetStoreInternal = defineStore('fleet', () => {
 
   return {
     nodes,
+    nodePresenceRevision,
+    workspaceControlEnabled,
+    requestWorkspaceControl,
+    subscribeWorkspaceTerminal,
     syncMode,
     coreWorkspaceRoute: fleetRoute,
     coreSignInUrl,

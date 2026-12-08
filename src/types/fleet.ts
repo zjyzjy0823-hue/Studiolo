@@ -534,6 +534,13 @@ export type FleetConnectionState = 'disconnected' | 'connecting' | 'reconnecting
 
 export interface FleetWsEvent {
   type: string
+  capabilities?: string[]
+  devWorkspaceId?: string
+  dispatchId?: string
+  workspaceGeneration?: number
+  ok?: boolean
+  lease?: unknown
+  terminal?: unknown
   contextUsage?: ChatContextUsage | null
   currentModel?: string
   currentEffort?: string | null

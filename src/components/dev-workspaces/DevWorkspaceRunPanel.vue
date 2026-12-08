@@ -1,0 +1,230 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import Modal from '../ui/Modal.vue'
+import OpusIcon from '../ui/OpusIcon.vue'
+import { createRequestId, useFleetStore } from '../../stores/fleet'
+import { createBoundDevRun, getBoundDevRun, listExecutionHosts, type DevProject, type DevWorkspace } from '../../services/devWorkspaces'
+import { createWorkspaceDraftKeys, devWorkspaceError, type FleetRepo } from '../../services/devWorkspacePresentation'
+import {
+  boundRunContext, routeBlock, selectableOrchModels, TEST_PLAN_MODEL, workspaceRunInput, workspaceRunProgress,
+} from '../../services/devWorkspaceRun'
+import type { OrchRunDetail } from '../../services/orch'
+
+const props = defineProps<{ workspace: DevWorkspace; project: DevProject; repo?: FleetRepo }>()
+const emit = defineEmits<{ action: [message: string]; evidenceChanged: [] }>()
+const fleet = useFleetStore()
+const core = computed(() => fleet.coreWorkspaceRoute)
+const node = computed(() => fleet.nodes.find(item => item.id === props.workspace.desiredNodeId))
+const context = computed(() => boundRunContext(props.workspace, props.project, props.repo, node.value, fleet.wsState === 'online'))
+const open = ref(false)
+const saving = ref(false)
+const loading = ref(false)
+const catalogError = ref('')
+const readError = ref('')
+const formError = ref('')
+const model = ref('')
+const title = ref('')
+const prompt = ref('')
+const directory = ref('')
+const modelInventory = computed(() => fleet.catalogs[`${props.workspace.desiredNodeId}::opencode`])
+const catalogBefore = shallowRef<typeof modelInventory.value>()
+const confirmedCatalog = computed(() => modelInventory.value && modelInventory.value !== catalogBefore.value ? modelInventory.value : undefined)
+const modelOptions = computed(() => selectableOrchModels(confirmedCatalog.value?.models ?? []))
+const catalogPending = ref(false)
+let modelTimer: ReturnType<typeof setTimeout> | undefined
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+let write: AbortController | undefined
+let read: AbortController | undefined
+const idempotency = createWorkspaceDraftKeys(createRequestId)
+const submission = ref<{ id: string; title: string; model: string; workspaceId: string; generation: number }>()
+const result = ref<OrchRunDetail>()
+const progress = computed(() => submission.value
+  ? workspaceRunProgress(result.value, submission.value.workspaceId, submission.value.generation)
+  : undefined)
+
+function requestModelCatalog() {
+  model.value = ''
+  catalogBefore.value = modelInventory.value
+  catalogError.value = ''
+  if (modelTimer) clearTimeout(modelTimer)
+  catalogPending.value = !context.value.blocked && fleet.requestModels(props.workspace.desiredNodeId, 'opencode')
+  if (!catalogPending.value) {
+    catalogError.value = '无法请求模型目录，请检查节点与 Fleet 连接。'
+    return
+  }
+  modelTimer = setTimeout(() => {
+    catalogPending.value = false
+    if (!confirmedCatalog.value) catalogError.value = '节点尚未回报模型目录，可以重试。'
+  }, 10_000)
+}
+
+watch(confirmedCatalog, value => {
+  if (!value) return
+  if (modelTimer) clearTimeout(modelTimer)
+  catalogPending.value = false
+  if (!modelOptions.value.length) catalogError.value = value.message || '此节点没有可确认的 OpenCode 模型，不能提交。'
+})
+
+function startForm() {
+  if (context.value.blocked || !core.value) return
+  title.value = prompt.value = formError.value = ''
+  directory.value = context.value.directories.length === 1 ? context.value.directories[0] : ''
+  open.value = true
+  requestModelCatalog()
+}
+function closeForm() {
+  if (saving.value) return
+  open.value = false
+  if (modelTimer) clearTimeout(modelTimer)
+}
+
+function reset() {
+  if (modelTimer) clearTimeout(modelTimer)
+  if (pollTimer) clearTimeout(pollTimer)
+  write?.abort()
+  read?.abort()
+  open.value = false
+  saving.value = false
+  loading.value = false
+  submission.value = undefined
+  result.value = undefined
+  idempotency.clear()
+}
+watch(() => [core.value, props.workspace.id], reset)
+watch(() => [props.workspace.generation, props.workspace.status], () => {
+  if (open.value && !saving.value) closeForm()
+})
+onBeforeUnmount(reset)
+
+async function refreshResult(remaining = 0) {
+  const route = core.value
+  const target = submission.value
+  if (!route || !target) return
+  if (pollTimer) clearTimeout(pollTimer)
+  read?.abort()
+  const request = read = new AbortController()
+  const current = () => core.value === route && read === request && !request.signal.aborted && target === submission.value
+  loading.value = true
+  readError.value = ''
+  try {
+    const value = await getBoundDevRun(route, target.id, request.signal)
+    if (!current()) return
+    result.value = value
+    emit('evidenceChanged')
+  } catch (error) {
+    if (current()) readError.value = devWorkspaceError(error)
+  } finally {
+    if (current()) {
+      loading.value = false
+      if (remaining > 0 && !progress.value?.done) pollTimer = setTimeout(() => { void refreshResult(remaining - 1) }, 2_500)
+    }
+  }
+}
+
+async function submit() {
+  const route = core.value
+  const workspace = props.workspace
+  if (!route || !open.value || saving.value) return
+  formError.value = ''
+  const request = write = new AbortController()
+  const current = () => core.value === route && write === request && !request.signal.aborted && props.workspace.id === workspace.id
+  saving.value = true
+  try {
+    const body = workspaceRunInput(workspace, props.project, context.value, {
+      key: idempotency.key([workspace.id, String(workspace.generation), directory.value, model.value, title.value.trim(), prompt.value.trim()]),
+      title: title.value, prompt: prompt.value, directory: directory.value, model: model.value,
+    }, modelOptions.value)
+    const routes = await listExecutionHosts(route, workspace.projectId, 'opencode', {
+      nodeId: workspace.desiredNodeId, signal: request.signal,
+    })
+    if (!current()) return
+    if (props.workspace.status !== 'active' || props.workspace.generation !== body.tasks[0].workspaceGeneration
+      || props.workspace.desiredNodeId !== body.tasks[0].payload.nodeId) {
+      throw new Error('工作区在宿主核对期间已变化，请重新打开任务。')
+    }
+    const blocked = routeBlock(routes.items.find(host => host.nodeId === workspace.desiredNodeId), workspace.desiredNodeId)
+    if (blocked) throw new Error(blocked)
+    const run = await createBoundDevRun(route, body, request.signal)
+    if (!current()) return
+    result.value = undefined
+    submission.value = { id: run.id, title: body.title, model: body.tasks[0].payload.model, workspaceId: workspace.id, generation: workspace.generation }
+    idempotency.clear()
+    open.value = false
+    emit('action', run.status === 'failed' ? 'Core 已返回失败，正在读取原因。' : 'Core 已登记任务，等待节点回执。')
+    void refreshResult(15)
+  } catch (error) {
+    if (current()) formError.value = devWorkspaceError(error)
+  } finally {
+    if (current()) saving.value = false
+  }
+}
+</script>
+
+<template>
+  <section v-if="workspace.status === 'active' || submission" class="ws-run" aria-label="隔离派工">
+    <div class="ws-run-header">
+      <div>
+        <strong>隔离派工</strong>
+        <p v-if="context.blocked">{{ context.blocked }}</p>
+        <p v-else>在固定提交上创建工作树，按你选的 OpenCode 模型执行。</p>
+      </div>
+      <button v-if="workspace.status === 'active'" class="btn btn-ghost" type="button"
+        :disabled="!!context.blocked || !core" @click="startForm">
+        <OpusIcon name="tasks" /> 从此工作区运行
+      </button>
+    </div>
+    <div v-if="submission" class="ws-run-receipt">
+      <div>
+        <strong>{{ submission.title }} · 第 {{ submission.generation }} 代</strong>
+        <p>{{ progress?.message }}</p>
+        <p v-if="progress?.code">{{ devWorkspaceError(new Error(progress.code)) }}</p>
+        <p v-if="readError" role="alert">读取运行状态失败：{{ readError }}</p>
+        <small>任务 ID <code>{{ submission.id }}</code></small>
+      </div>
+      <button class="btn btn-ghost" type="button" :disabled="loading" @click="refreshResult()">刷新运行状态</button>
+    </div>
+    <Modal :open="open" title="提交隔离任务" description="使用当前工作区的固定提交和节点。不回退到共享目录或默认模型。" @close="closeForm">
+      <form class="ws-run-form" @submit.prevent="submit">
+        <label>任务标题<input v-model="title" required maxlength="200" :disabled="saving" data-initial-focus></label>
+        <label>任务要求<textarea v-model="prompt" required rows="4" maxlength="12000" :disabled="saving"></textarea></label>
+        <label>源仓库目录
+          <select v-model="directory" required :disabled="saving">
+            <option value="" disabled>请选择节点已识别的仓库目录</option>
+            <option v-for="path in context.directories" :key="path" :value="path">{{ path }}</option>
+          </select>
+        </label>
+        <label>OpenCode 模型
+          <select v-model="model" required :disabled="saving || catalogPending || !modelOptions.length">
+            <option value="" disabled>{{ catalogPending ? '等待节点回报目录…' : '请选择确切模型' }}</option>
+            <option v-for="option in modelOptions" :key="option.id" :value="option.id">{{ option.label }} · {{ option.id }}</option>
+          </select>
+        </label>
+        <div class="ws-run-model-row">
+          <small v-if="catalogError" role="alert">{{ catalogError }}</small>
+          <small v-else-if="confirmedCatalog && !modelOptions.some(option => option.id === TEST_PLAN_MODEL)">计划验收模型 {{ TEST_PLAN_MODEL }} 不在此节点本次目录。不会自动换模型。</small>
+          <button type="button" class="btn btn-ghost" :disabled="saving || catalogPending || !!context.blocked" @click="requestModelCatalog">刷新模型目录</button>
+        </div>
+        <p v-if="context.blocked || formError" class="ws-run-error" role="alert">{{ context.blocked || formError }}</p>
+        <div class="ws-run-actions">
+          <button class="btn btn-ghost" type="button" :disabled="saving" @click="closeForm">取消</button>
+          <button class="btn btn-primary" type="submit" :disabled="saving || !!context.blocked || !model || !directory">
+            {{ saving ? '正在提交…' : '提交任务' }}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  </section>
+</template>
+
+<style scoped>
+.ws-run { padding: 10px 0; margin-top: 10px; border-top: 1px solid var(--line); }
+.ws-run-header, .ws-run-receipt, .ws-run-actions, .ws-run-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ws-run-header p, .ws-run-receipt p, .ws-run-form p { margin: 0; line-height: 1.55; color: var(--muted, var(--text-2)); font-size: calc(12.5px * var(--fs)); }
+.ws-run-receipt { margin-top: 9px; padding: 9px; border-radius: var(--r-sm); background: var(--surface-2); overflow-wrap: anywhere; }
+.ws-run-form { display: grid; gap: 9px; }
+.ws-run-form label { display: grid; gap: 5px; font-weight: 600; }
+.ws-run-form input, .ws-run-form textarea, .ws-run-form select { width: 100%; min-width: 0; box-sizing: border-box; background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-sm); font: inherit; padding: 7px; }
+.ws-run-form option { color: var(--text); background: var(--solid); }
+.ws-run-actions { justify-content: flex-end; }
+.ws-run-form .ws-run-error { color: var(--danger, #c75257); }
+</style>

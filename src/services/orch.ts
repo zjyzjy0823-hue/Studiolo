@@ -32,6 +32,12 @@ export interface OrchDispatch extends OrchRecord {
   provider: string
   sessionId: string | null
   worktreeId: string | null
+  checkoutId?: string | null
+  deliveryState?: string | null
+  deliveryErrorCode?: string | null
+  cwd?: string | null
+  worktreePath?: string | null
+  baseSha?: string | null
   status: string
   leaseExpiresAt: string | null
   startedAt: string | null
@@ -47,6 +53,9 @@ export interface OrchTask extends OrchRecord {
   dependsOn: string[]
   provider: string | null
   isolation: string
+  devWorkspaceId?: string | null
+  workspaceGeneration?: number | null
+  baseSha?: string | null
   status: string
   maxAttempts: number
   attempts: number
@@ -126,5 +135,12 @@ export async function decideGate(id: string, decision: GateDecision, note?: stri
   const { token, origin } = coreRoute()
   await apiResponse(`${base}/gates/${encodeURIComponent(id)}/decide`, {
     method: 'POST', body: JSON.stringify({ decision, note }),
+  }, token, origin)
+}
+
+export async function answerWorkerQuestion(id: string, dispatchId: string, requestKey: string, answer: string): Promise<void> {
+  const { token, origin } = coreRoute()
+  await apiResponse(`${base}/gates/${encodeURIComponent(id)}/answer`, {
+    method: 'POST', body: JSON.stringify({ dispatchId, requestKey, answer }),
   }, token, origin)
 }

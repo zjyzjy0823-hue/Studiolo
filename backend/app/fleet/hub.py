@@ -12,12 +12,15 @@ from uuid import uuid4
 from fastapi import WebSocket
 
 from .audit import audit_event
+from .execution_hosts import RouteState, workspace_route_state
 
 
 MAX_DEDUP_KEYS = 2048
 CLIENT_OUTBOUND_QUEUE_SIZE = 256
 CLIENT_SEND_TIMEOUT = 10.0
 SESSION_EVENTS_V1 = "session.events.v1"
+WORKSPACE_CONTROL_V1 = "workspace.control.v1"
+WORKSPACE_PRIVATE_OUTPUT_V1 = "workspace.terminal.private-output.v1"
 logger = logging.getLogger(__name__)
 ALLOWED_CLIENT_COMMANDS = frozenset({
     "sessions.list",
@@ -134,6 +137,7 @@ ALLOWED_NODE_EVENTS = frozenset({
     "SubscriptionQuotaResult",
     "HermesMediaResult",
     "SessionReplayResult",
+    "WorkspaceControlResult",
     "OrchDispatchResult",
 })
 
@@ -149,6 +153,13 @@ class ConnectedNode:
     adapters: list[dict[str, Any]] = field(default_factory=list)
     allowed_roots: list[str] = field(default_factory=list)
     transfer_endpoints: list[dict[str, Any]] = field(default_factory=list)
+    # Capabilities of this authenticated socket, never stale DB metadata.
+    live_adapter_capabilities: dict[str, frozenset[str]] = field(default_factory=dict)
+    connection_id: str = field(default_factory=lambda: str(uuid4()))
+    live_route_providers: frozenset[str] = field(default_factory=frozenset)
+
+    def workspace_route(self, provider: str) -> tuple[RouteState, list[str]]:
+        return workspace_route_state(self.live_adapter_capabilities, provider, self.live_route_providers)
 
 
 @dataclass
@@ -185,11 +196,15 @@ class FleetRelayHub:
         self._seen_requests: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
         self._forwarding_requests: dict[tuple[str, str, str], asyncio.Future[bool]] = {}
         # Core REST -> AgentNode 同步 RPC 挂起表（纯内存，不落盘）
-        self._pending_rpcs: dict[str, tuple[str, str, asyncio.Future[dict[str, Any]]]] = {}
+        self._pending_rpcs: dict[str, tuple[ConnectedNode, asyncio.Future[dict[str, Any]]]] = {}
 
     async def register_node(self, conn: ConnectedNode) -> None:
         async with self._lock:
-            self._nodes[(conn.workspace_id, conn.node_id)] = conn
+            key = (conn.workspace_id, conn.node_id)
+            previous = self._nodes.get(key)
+            if previous is not None and previous is not conn:
+                self._discard_node_rpcs(previous)
+            self._nodes[key] = conn
         await self.broadcast_workspace(
             conn.workspace_id,
             {
@@ -204,22 +219,22 @@ class FleetRelayHub:
             },
         )
 
+    def _discard_node_rpcs(self, connection: ConnectedNode) -> None:
+        # Caller holds _lock. A replacement socket is a distinct RPC owner,
+        # even when it authenticated as the same registered device.
+        for rpc_id, (owner, future) in list(self._pending_rpcs.items()):
+            if owner is connection:
+                self._pending_rpcs.pop(rpc_id)
+                if not future.done():
+                    future.set_result({"ok": False, "code": "node_disconnected"})
+
     async def unregister_node(self, workspace_id: str, node_id: str, websocket: WebSocket | None = None) -> None:
         removed: ConnectedNode | None = None
-        stale_futs: list[asyncio.Future[dict[str, Any]]] = []
         async with self._lock:
             current = self._nodes.get((workspace_id, node_id))
             if current is not None and (websocket is None or current.websocket is websocket):
                 removed = self._nodes.pop((workspace_id, node_id))
-                stale_ids = [
-                    rid for rid, (ws_id, n_id, _) in self._pending_rpcs.items()
-                    if ws_id == workspace_id and n_id == node_id
-                ]
-                for rid in stale_ids:
-                    stale_futs.append(self._pending_rpcs.pop(rid)[2])
-        for fut in stale_futs:
-            if not fut.done():
-                fut.set_result({"ok": False, "code": "node_disconnected", "error": "Target device node disconnected"})
+                self._discard_node_rpcs(removed)
         if removed is not None:
             await self.broadcast_workspace(
                 workspace_id,
@@ -246,6 +261,7 @@ class FleetRelayHub:
 
     async def register_client(
         self, workspace_id: str, websocket: WebSocket, *, session_events_v1: bool = False,
+        workspace_control: bool = False,
     ) -> str:
         conn_id = str(uuid4())
         client = ConnectedClient(websocket=websocket, session_events_v1=session_events_v1)
@@ -265,7 +281,8 @@ class FleetRelayHub:
             ]
             # 首帧先入队再公开连接，保证快照先于后续事件，且所有写操作由同一个 writer 串行执行。
             client.outbound.put_nowait({
-                "type": "FleetSnapshot", "nodes": online_snapshot, "capabilities": ["active-runs"],
+                "type": "FleetSnapshot", "nodes": online_snapshot,
+                "capabilities": ["active-runs", *([WORKSPACE_CONTROL_V1, WORKSPACE_PRIVATE_OUTPUT_V1] if workspace_control else [])],
             })
             if session_events_v1:
                 client.outbound.put_nowait(client_ready())
@@ -383,9 +400,25 @@ class FleetRelayHub:
             self._fail_client(workspace_id, conn_id, client, "queue_full", rejected_frames=1)
             return False
 
+    async def is_client_online(self, workspace_id: str, connection_id: str) -> bool:
+        async with self._lock:
+            client = self._clients.get(workspace_id, {}).get(connection_id)
+            return client is not None and not client.closing
+
     async def get_online_node(self, workspace_id: str, node_id: str) -> ConnectedNode | None:
         async with self._lock:
             return self._nodes.get((workspace_id, node_id))
+
+    async def workspace_route_snapshot(
+        self, workspace_id: str, node_ids: list[str], provider: str,
+    ) -> dict[str, tuple[RouteState, list[str]]]:
+        """Only evaluate IDs prefiltered by tenant registration and project policy."""
+        async with self._lock:
+            routes = {}
+            for node_id in node_ids:
+                node = self._nodes.get((workspace_id, node_id))
+                routes[node_id] = node.workspace_route(provider) if node is not None else ("offline", [])
+            return routes
 
     async def call_node_rpc(
         self,
@@ -394,17 +427,33 @@ class FleetRelayHub:
         frame: dict[str, Any],
         *,
         timeout: float = 10.0,
+        required_capability: str | None = None,
+        expected_connection: ConnectedNode | None = None,
     ) -> dict[str, Any]:
         """向工作区内目标在线 AgentNode 发送一次性控制 RPC 并等待回执。"""
         node = await self.get_online_node(workspace_id, node_id)
         if node is None:
             return {"ok": False, "code": "node_offline", "error": "Target device node is offline"}
 
+        if expected_connection is not None and node is not expected_connection:
+            return {"ok": False, "code": "node_disconnected"}
+
         rpc_id = str(uuid4())
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         async with self._lock:
-            self._pending_rpcs[rpc_id] = (workspace_id, node_id, fut)
+            if self._nodes.get((workspace_id, node_id)) is not node:
+                return {"ok": False, "code": "node_disconnected"}
+            # Recheck at delivery even if the client previously saw a ready route.
+            # A reconnect may change provider availability without changing the Node ID.
+            if frame.get("type") == "orch.dispatch" and "devWorkspaceId" in frame:
+                state, _ = node.workspace_route(frame.get("provider", ""))
+                if state != "ready":
+                    return {"ok": False, "code": f"host_{state}"}
+            if required_capability is not None and required_capability not in node.live_adapter_capabilities.get(
+                frame.get("provider"), frozenset(),
+            ):
+                return {"ok": False, "code": "isolation_unsupported"}
+            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._pending_rpcs[rpc_id] = (node, fut)
 
         outbound = {**frame, "_rpcId": rpc_id}
         try:
@@ -422,14 +471,16 @@ class FleetRelayHub:
             async with self._lock:
                 self._pending_rpcs.pop(rpc_id, None)
 
-    async def resolve_node_rpc(self, workspace_id: str, node_id: str, rpc_id: str, payload: dict[str, Any]) -> bool:
+    async def resolve_node_rpc(
+        self, workspace_id: str, node_id: str, rpc_id: str, payload: dict[str, Any], *, websocket: WebSocket,
+    ) -> bool:
         """收到节点回执时唤醒等待中的 Core REST 调用。"""
         async with self._lock:
             entry = self._pending_rpcs.get(rpc_id)
             if entry is None:
                 return False
-            ws_id, n_id, fut = entry
-            if ws_id != workspace_id or n_id != node_id:
+            owner, fut = entry
+            if self._nodes.get((workspace_id, node_id)) is not owner or owner.websocket is not websocket:
                 return False
             self._pending_rpcs.pop(rpc_id, None)
         if not fut.done():
@@ -544,6 +595,16 @@ class FleetRelayHub:
             if key:
                 self._finish_forward(key, delivered)
         return None
+
+    async def queue_private_terminal_output(self, source: ConnectedNode, client_id: str, frame: dict) -> bool:
+        """One authenticated destination only; never fall back to workspace broadcast."""
+        async with self._lock:
+            if self._nodes.get((source.workspace_id, source.node_id)) is not source:
+                return False
+            client = self._clients.get(source.workspace_id, {}).get(client_id)
+            if client is None or client.closing:
+                return False
+            return self._queue_client_frame(source.workspace_id, client_id, client, frame)
 
     async def broadcast_node_event(
         self,

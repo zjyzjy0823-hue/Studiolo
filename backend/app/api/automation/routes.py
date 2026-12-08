@@ -11,6 +11,7 @@ from ...runtime_mode import require_core_mode
 from ...database import runtime_config
 from ...security import current_user, read_user_for, client_from_token
 from ...automation import connection
+from ...automation.receipts import AgentTaskReceipt, agent_task_receipts
 from ...automation.engine import enqueue, ActionError, cancel_pending
 from ...workspaces import get_personal_workspace
 from ...sync.publisher import prepare_write, publish, delete_entity
@@ -117,7 +118,7 @@ def validate_definition(item):
     adapter.apply_data(item, data)
 
 
-def execution_out(item: AutomationExecution) -> dict:
+def execution_out(item: AutomationExecution, agent_task: AgentTaskReceipt | None = None) -> dict:
     return {"id": item.id, "workflowId": item.workflow_id, "status": item.status,
             "startedAt": iso_utc(item.started_at), "finishedAt": iso_utc(item.finished_at),
             "message": item.message, "resultJson": item.result_json,
@@ -125,7 +126,14 @@ def execution_out(item: AutomationExecution) -> dict:
             "attempt": item.attempt, "createdAt": iso_utc(item.created_at),
             "errorCode": item.error_code, "resultSummary": item.result_json,
             "nextAttemptAt": iso_utc(item.next_attempt_at), "automationRevision": item.automation_revision,
-            "action": item.action_snapshot, "trigger": item.trigger_snapshot}
+            "action": item.action_snapshot, "trigger": item.trigger_snapshot,
+            **({"agentTaskReceipt": agent_task} if agent_task is not None else {})}
+
+
+def projected_executions(db, workflow, items) -> list[dict]:
+    rows = list(items)
+    receipts = agent_task_receipts(db, workflow, rows)
+    return [execution_out(item, receipts.get(item.id)) for item in rows]
 
 
 @router.get("")
@@ -185,10 +193,11 @@ def delete_workflow(id: str, user: User = Depends(current_user), db: Session = D
 
 @v1_router.get("/{id}/executions")
 def list_executions(id: str, runtime: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    workflow_or_404(db, user, id)
+    workflow = workflow_or_404(db, user, id)
     if runtime and runtime_config.mode == "local":
         return connection.request(user.id, id, "executions", expect_list=True)
-    return [execution_out(item) for item in db.scalars(select(AutomationExecution).where(AutomationExecution.workflow_id == id).order_by(AutomationExecution.started_at.desc())).all()]
+    return projected_executions(db, workflow, db.scalars(select(AutomationExecution).where(
+        AutomationExecution.workflow_id == id).order_by(AutomationExecution.started_at.desc())))
 
 
 class RunInput(BaseModel):
@@ -203,7 +212,7 @@ def queue_manual(db, workflow, payload):
         identity = str(uuid5(NAMESPACE_URL, f"studiolo:manual:{workflow.id}:{payload.request_id}"))
         item = enqueue(db, workflow, "manual", identity)
         db.commit()
-        return execution_out(item)
+        return projected_executions(db, workflow, [item])[0]
     except ActionError:
         raise HTTPException(422, "Definition is not executable") from None
 
@@ -224,7 +233,7 @@ def detail(db, workflow, execution_id):
         AutomationExecution.workflow_id == workflow.id, AutomationExecution.workspace_id == workflow.workspace_id))
     if item is None:
         raise HTTPException(404, "Execution not found")
-    return execution_out(item)
+    return projected_executions(db, workflow, [item])[0]
 
 
 @v1_router.get("/{id}/executions/{execution_id}")
@@ -238,10 +247,13 @@ def execution_detail(id: str, execution_id: UUID, user: User = Depends(current_u
 def runtime_out(db, workflow):
     state = db.get(AutomationScheduleState, workflow.id)
     latest = db.scalar(select(AutomationExecution).where(AutomationExecution.workflow_id == workflow.id,
+        AutomationExecution.workspace_id == workflow.workspace_id,
         AutomationExecution.trigger_type != "simulation").order_by(AutomationExecution.created_at.desc()).limit(1))
+    receipt = agent_task_receipts(db, workflow, [latest]).get(latest.id) if latest else None
     return {"authority": "core", "available": True,
             "nextRunAt": iso_utc(state.next_due_at) if state and workflow.enabled else None,
-            "lastRunAt": iso_utc(latest.started_at) if latest else None, "lastResult": latest.status if latest else None}
+            "lastRunAt": iso_utc(latest.started_at) if latest else None, "lastResult": latest.status if latest else None,
+            **({"lastAgentTaskReceipt": receipt} if receipt is not None else {})}
 
 
 @v1_router.get("/{id}/runtime")
@@ -272,9 +284,9 @@ def client_run(id: str, payload: RunInput | None = None, client: Client = Depend
 @client_router.get("/{id}/executions")
 def client_history(id: str, client: Client = Depends(client_from_token), db: Session = Depends(get_db)):
     workflow = client_workflow(db, client, id)
-    return [execution_out(item) for item in db.scalars(select(AutomationExecution).where(
+    return projected_executions(db, workflow, db.scalars(select(AutomationExecution).where(
         AutomationExecution.workflow_id == workflow.id, AutomationExecution.workspace_id == client.workspace_id,
-        AutomationExecution.trigger_type != "simulation").order_by(AutomationExecution.created_at.desc()).limit(100))]
+        AutomationExecution.trigger_type != "simulation").order_by(AutomationExecution.created_at.desc()).limit(100)))
 
 
 @client_router.get("/{id}/executions/{execution_id}")

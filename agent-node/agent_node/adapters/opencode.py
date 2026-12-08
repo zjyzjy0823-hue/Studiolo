@@ -4,6 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from collections import Counter
 from datetime import datetime
+from ipaddress import ip_address
 import json
 import logging
 import os
@@ -47,6 +48,10 @@ logger = logging.getLogger(__name__)
 
 class UnsupportedProtocol(RuntimeError):
     pass
+
+
+class OpenCodeOrchModelUnavailable(UnsupportedProtocol):
+    code = "opencode_model_unavailable"
 
 
 class _SessionNotFound(PathOutsideAllowedRootsError):
@@ -325,8 +330,42 @@ class OpenCodeAdapter(AgentAdapter):
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
 
     def _client(self) -> httpx.AsyncClient:
+        # Local startup checks and normal requests must address the same server.
+        # A system proxy can otherwise break discovery or receive local Basic Auth.
+        host = urlsplit(self.serve_url).hostname or ""
+        try:
+            local = ip_address(host).is_loopback
+        except ValueError:
+            local = host == "localhost"
         options = {"transport": self._transport} if self._transport is not None else {}
-        return httpx.AsyncClient(auth=self._auth, timeout=httpx.Timeout(180.0, connect=4.0), **options)
+        return httpx.AsyncClient(
+            auth=self._auth, trust_env=not local,
+            timeout=httpx.Timeout(180.0, connect=4.0), **options,
+        )
+
+    def _is_local_serve(self) -> bool:
+        try:
+            endpoint = urlsplit(self.serve_url)
+            return bool(
+                endpoint.scheme in ("http", "https")
+                and not (endpoint.username or endpoint.password or endpoint.path or endpoint.query or endpoint.fragment)
+                and ip_address(endpoint.hostname or "").is_loopback
+            )
+        except ValueError:
+            return False
+
+    @property
+    def supports_orch_worktree(self) -> bool:
+        return self._is_local_serve() and self._generation == "2.x"
+
+    def _isolated_client(self) -> httpx.AsyncClient:
+        if not self._is_local_serve():
+            raise UnsupportedProtocol("Isolated OpenCode requires a direct loopback serve endpoint")
+        options = {"transport": self._transport} if self._transport is not None else {}
+        return httpx.AsyncClient(
+            auth=self._auth, trust_env=False, follow_redirects=False,
+            timeout=httpx.Timeout(180.0, connect=4.0), **options,
+        )
 
     async def read_auth_status(self) -> dict[str, Any] | None:
         directory = getattr(self, "_default_cwd", None) or (
@@ -615,7 +654,8 @@ class OpenCodeAdapter(AgentAdapter):
         key_quota_caps = (*caps, "subscription-quota") if self._go_api_key else caps
         try:
             await self._ensure_managed_serve()
-            async with self._client() as c:
+            client = self._isolated_client if self._is_local_serve() else self._client
+            async with client() as c:
                 generation = await self._detect_generation(c)
                 self._generation = generation
                 if generation is not None:
@@ -793,6 +833,83 @@ class OpenCodeAdapter(AgentAdapter):
                 raise UnsupportedProtocol("OpenCode session creation did not return a session object")
             sid = str(data.get("id") or sid_seed)
             return {"sessionId": sid, "provider": self.provider, "cwd": str(eff_cwd), "worktreePath": wt_path, "title": data.get("title") or sid}
+
+    @staticmethod
+    def _orch_session_result(payload: Any) -> dict[str, Any]:
+        details = payload.get("data", payload) if isinstance(payload, dict) else None
+        if not isinstance(details, dict):
+            raise UnsupportedProtocol("OpenCode did not attest its isolated session")
+        return details
+
+    def _orch_checkout(self, raw: str) -> Path:
+        if not Path(raw).is_absolute():
+            raise PathOutsideAllowedRootsError("The isolated OpenCode checkout is not absolute")
+        expected = ensure_allowed_path(raw, self.allowed_roots)
+        if expected != Path(raw) or not expected.is_dir():
+            raise PathOutsideAllowedRootsError("The isolated OpenCode checkout changed or is missing")
+        return expected
+
+    def _attest_orch_session(self, details: dict[str, Any], expected: Path, session_id: str | None = None) -> str:
+        sid = details.get("id")
+        location = details.get("location")
+        if (not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", sid)
+                or (session_id is not None and sid != session_id) or not isinstance(location, dict)
+                or details.get("parentID") or location.get("workspaceID")):
+            raise UnsupportedProtocol("OpenCode did not attest its isolated session")
+        actual = location.get("directory")
+        if (not isinstance(actual, str) or self._orch_checkout(actual) != expected
+                or ("directory" in details and details["directory"] is not None and (
+                    not isinstance(details["directory"], str) or self._orch_checkout(details["directory"]) != expected
+                ))):
+            raise PathOutsideAllowedRootsError("OpenCode did not bind to the expected worktree")
+        return sid
+
+    async def _read_orch_session(self, c: httpx.AsyncClient, session_id: str, expected: Path) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", session_id):
+            raise UnsupportedProtocol("OpenCode did not attest its isolated session")
+        # Don't send a directory override on verification: the server must
+        # return the real persisted location for this ID, not echo our input.
+        response = await c.get(f"{self.serve_url}/api/session/{session_id}")
+        if response.status_code != 200:
+            raise UnsupportedProtocol("OpenCode could not verify its isolated session")
+        details = self._orch_session_result(self._require_json_or_no_content(response))
+        self._attest_orch_session(details, expected, session_id)
+        return details
+
+    async def _set_orch_model(
+        self, c: httpx.AsyncClient, session_id: str, cwd: Path, model: dict[str, Any],
+    ) -> None:
+        location = {"location[directory]": str(cwd)}
+        response = await c.get(f"{self.serve_url}/api/model", params=location, timeout=8)
+        raw = self._optional_json(response)
+        rows = raw.get("data") if isinstance(raw, dict) else None
+        if not isinstance(rows, list) or not any(
+            isinstance(row, dict) and row.get("enabled", True) and (row.get("type") or "chat") == "chat"
+            and row.get("providerID") == model["providerID"] and (row.get("modelID") or row.get("id")) == model["id"]
+            for row in rows
+        ):
+            raise OpenCodeOrchModelUnavailable("Requested OpenCode model is unavailable in the isolated runtime")
+        response = await c.post(
+            f"{self.serve_url}/api/session/{session_id}/model", params=location, json={"model": model},
+        )
+        if not response.is_success:
+            raise OpenCodeOrchModelUnavailable("OpenCode refused the requested model")
+        self._require_json_or_no_content(response)
+
+    async def _require_orch_v2(self, c: httpx.AsyncClient) -> None:
+        if await self._detect_generation(c) != "2.x":
+            raise UnsupportedProtocol("Isolated OpenCode requires its native 2.x protocol")
+
+    async def open_orch_session(self, *, cwd: str) -> dict[str, Any]:
+        expected = self._orch_checkout(cwd)
+        async with self._isolated_client() as c:
+            await self._require_orch_v2(c)
+            response = await c.post(f"{self.serve_url}/api/session", json={"location": {"directory": str(expected)}})
+            details = self._orch_session_result(self._require_json_or_no_content(response))
+            sid = self._attest_orch_session(details, expected)
+            await self._read_orch_session(c, sid, expected)
+            return {"sessionId": sid, "provider": self.provider, "cwd": str(expected),
+                    "title": details.get("title") or f"OpenCode ({expected.name})"}
 
     async def fork_session(
         self, *, session_id: str, message_id: str | None = None, name: str | None = None,
@@ -1142,11 +1259,21 @@ class OpenCodeAdapter(AgentAdapter):
         options: dict[str, str] | None = None,
     ) -> None:
         run_id = request_id
-        async with self._client() as c:
-            prefix = await self._detect_api_prefix(c)
-            directory = await self._session_directory(c, prefix, session_id)
+        raw_checkout = (options or {}).get("_orchWorktreeCwd")
+        checkout = self._orch_checkout(raw_checkout) if raw_checkout is not None else None
+        client = self._isolated_client if checkout is not None else self._client
+        async with client() as c:
+            if checkout is not None:
+                await self._require_orch_v2(c)
+                await self._read_orch_session(c, session_id, checkout)
+                prefix, directory = "/api", checkout
+            else:
+                prefix = await self._detect_api_prefix(c)
+                directory = await self._session_directory(c, prefix, session_id)
             if prefix == "/api":
-                await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id, "requestId": request_id, "provider": self.provider})
+                if checkout is None:
+                    await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id,
+                                "requestId": request_id, "provider": self.provider})
                 try:
                     await self._send_prompt_v2(
                         c,
@@ -1158,6 +1285,7 @@ class OpenCodeAdapter(AgentAdapter):
                         request_approval=request_approval,
                         attachments=attachments,
                         options=options,
+                        worktree_cwd=checkout,
                     )
                 finally:
                     self._global_forms.pop(session_id, None)
@@ -1576,6 +1704,7 @@ class OpenCodeAdapter(AgentAdapter):
         request_approval: ApprovalCallback,
         attachments: list[dict[str, Any]] | None = None,
         options: dict[str, str] | None = None,
+        worktree_cwd: Path | None = None,
     ) -> None:
         if options and options.get("agent"):
             a_res = await c.post(
@@ -1583,14 +1712,19 @@ class OpenCodeAdapter(AgentAdapter):
                 json={"agent": options["agent"]},
             )
             self._require_json_or_no_content(a_res)
+        pinned_model = None
         if options and options.get("model"):
             provider, model = self._split_model_id(options["model"])
             model_obj = {"providerID": provider, "id": model}
             if options.get("effort"):
                 self._validate_model_variant(f"{provider}/{model}", options["effort"])
                 model_obj["variant"] = options["effort"]
-            m_res = await c.post(f"{self.serve_url}/api/session/{session_id}/model", json={"model": model_obj})
-            self._require_json_or_no_content(m_res)
+            if worktree_cwd is not None:
+                await self._set_orch_model(c, session_id, worktree_cwd, model_obj)
+                pinned_model = model_obj
+            else:
+                m_res = await c.post(f"{self.serve_url}/api/session/{session_id}/model", json={"model": model_obj})
+                self._require_json_or_no_content(m_res)
 
         v2_files: list[dict[str, Any]] = []
         extra_attachments: list[dict[str, Any]] = []
@@ -1630,8 +1764,22 @@ class OpenCodeAdapter(AgentAdapter):
                     "message": f"opencode v2 事件流不可用（HTTP {stream.status_code}）",
                 })
                 return
-            p_res = await c.post(f"{self.serve_url}/api/session/{session_id}/prompt", json={"prompt": prompt})
+            location = None
+            if worktree_cwd is not None:
+                details = await self._read_orch_session(c, session_id, worktree_cwd)
+                actual_model = details.get("model")
+                if pinned_model is not None and (
+                    not isinstance(actual_model, dict)
+                    or any(actual_model.get(k) != value for k, value in pinned_model.items())
+                ):
+                    raise OpenCodeOrchModelUnavailable("OpenCode did not retain the requested model")
+                location = {"location[directory]": str(worktree_cwd)}
+            p_res = await c.post(f"{self.serve_url}/api/session/{session_id}/prompt", params=location,
+                                 json={"prompt": prompt})
             self._require_json_or_no_content(p_res)
+            if worktree_cwd is not None:
+                await emit({"type": "Accepted", "sessionId": session_id, "runId": run_id,
+                            "requestId": request_id, "provider": self.provider})
             async for line in stream.aiter_lines():
                 if not line.startswith("data:"):
                     continue

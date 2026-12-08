@@ -575,6 +575,26 @@ class CodexAdapter(AgentAdapter):
             "title": thread.get("preview") or f"Codex ({eff_cwd.name})",
         }
 
+    supports_orch_worktree = True
+
+    @staticmethod
+    def _check_orch_thread(response: dict, cwd: Path, session_id: str | None = None) -> str:
+        thread = (response or {}).get("thread") or {}
+        sid, actual_cwd = thread.get("id"), thread.get("cwd")
+        if (not isinstance(sid, str) or not sid or (session_id is not None and sid != session_id)
+                or not isinstance(actual_cwd, str) or not Path(actual_cwd).is_absolute()
+                or Path(actual_cwd).resolve() != cwd):
+            raise RuntimeError("Codex did not attest the requested worktree")
+        return sid
+
+    async def open_orch_session(self, *, cwd: str) -> dict[str, Any]:
+        checkout = ensure_allowed_path(cwd, self.allowed_roots)
+        proc = await self._ensure_proc()
+        result = await proc.call("thread/start", {"cwd": str(checkout), "approvalPolicy": "on-request"})
+        sid = self._check_orch_thread(result, checkout)
+        self._defaults[sid] = _turn_defaults(result)
+        return {"sessionId": sid, "provider": self.provider, "cwd": str(checkout)}
+
     async def fork_session(
         self, *, session_id: str, last_turn_id: str | None = None, name: str | None = None,
     ) -> dict[str, Any] | None:
@@ -758,6 +778,12 @@ class CodexAdapter(AgentAdapter):
             overrides: dict[str, Any] = {k: options[k] for k in ("model", "effort") if options.get(k)}
             if options.get("readOnly"):
                 overrides.update(sandboxPolicy={"type": "readOnly"}, approvalPolicy="never")
+            orch_cwd = options.get("_orchWorktreeCwd")
+            if orch_cwd is not None:
+                checkout = ensure_allowed_path(orch_cwd, self.allowed_roots)
+                if not checkout.is_dir() or str(checkout) != orch_cwd:
+                    raise RuntimeError("Isolated checkout is no longer available")
+                overrides["cwd"] = str(checkout)
             if session_id in self._turns:
                 raise ValueError("当前会话已有任务运行中")
             turn = ActiveTurn(request_id, "", emit, request_approval, asyncio.get_running_loop().create_future())
@@ -788,7 +814,11 @@ class CodexAdapter(AgentAdapter):
                 # Retry only after Codex rejected the first request before starting a turn.
                 if err.code != -32600 or not err.message.lower().startswith(("thread not found", "thread not loaded")):
                     raise
-                resumed = await self._resume_thread(proc, session_id)
+                resumed = await self._resume_thread(proc, session_id, checkout) if orch_cwd is not None else (
+                    await self._resume_thread(proc, session_id)
+                )
+                if orch_cwd is not None:
+                    self._check_orch_thread(resumed, checkout, session_id)
                 self._defaults[session_id] = _turn_defaults(resumed)
                 turn_res = await start_turn()
             turn.run_id = str(((turn_res or {}).get("turn") or {}).get("id") or "")

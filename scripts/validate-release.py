@@ -7,6 +7,7 @@ import sys
 import re
 
 from change_impact import ROOT, arguments, git, human, plan
+from verify_release_candidate import SCOPE as CANDIDATE_SCOPE, verify as verify_candidate
 
 
 def fingerprint(result):
@@ -101,12 +102,25 @@ def ci_status(run_id, head):
     return {"status": "PASS" if passed else "PENDING" if run["status"] != "completed" else "FAIL", "runId": run_id, "url": run["url"]}
 
 
+def release_gate(local, ci, clean, candidate):
+    code_ready = clean and ci["status"] == "PASS" and all(value == "PASS" for value in local.values())
+    return {"sourceValidationReady": code_ready,
+            "releaseReadyScope": CANDIDATE_SCOPE if candidate is not None else "source-validation-only",
+            "releaseCandidate": candidate if candidate is not None else {"status": "NOT_RUN"},
+            "releaseReady": code_ready and (candidate is None or candidate["status"] == "PASS")}
+
+
 def main():
     parser = arguments(__doc__)
     parser.add_argument("--run-local", action="store_true", help="execute supported required checks; physical/smoke checks remain NOT_RUN")
     parser.add_argument("--evidence", type=Path, help="save or reuse command results for the same tree (local trusted evidence)")
     parser.add_argument("--ci-run", help="verify this exact HEAD against a GitHub Actions run")
+    parser.add_argument("--staged-release", type=Path, help="also require an offline Windows+Android candidate check (docs/release-candidate-preflight.md)")
+    parser.add_argument("--asset-base-url", help="expected staged asset location; not fetched")
+    parser.add_argument("--android-asset-base-url", help="alternate expected Android asset location; not fetched")
     args = parser.parse_args()
+    if bool(args.staged_release) != bool(args.asset_base_url) or (args.android_asset_base_url is not None and not args.staged_release):
+        parser.error("--staged-release and --asset-base-url must be provided together")
     # Release reports always cover all changes from the physical validation baseline.
     args.base = json.loads((ROOT / ".validation-baseline.json").read_text())["baselineCommit"]
     result = plan(args)
@@ -135,13 +149,28 @@ def main():
     ci = ci_status(args.ci_run, result["head"])
     local = {name: checks.get(name, "NOT_RUN") for name in result["requiredValidation"] if name != "github-ci"}
     clean = not bool(git("status", "--porcelain").strip())
-    ready = all(value == "PASS" for value in local.values()) and ci["status"] == "PASS" and clean
-    result.update(version=json.loads((ROOT / "package.json").read_text())["version"], localValidation=local, ci=ci,
-                  worktreeClean=clean, releaseReady=ready)
+    # A historical --head must use that commit's version, not the current checkout's.
+    metadata = ((ROOT / "package.json").read_text(encoding="utf-8") if result["includesWorktree"]
+                else git("show", f'{result["head"]}:package.json'))
+    version = json.loads(metadata)["version"]
+    # Cached source validation evidence is never used as package / channel evidence.
+    candidate = (verify_candidate(args.staged_release, version, args.asset_base_url, args.android_asset_base_url)
+                 if args.staged_release else None)
+    gate = release_gate(local, ci, clean, candidate)
+    result.update(version=version, localValidation=local, ci=ci, worktreeClean=clean, **gate)
+    candidate_text = ""
+    if candidate is not None:
+        if "reason" in candidate:
+            candidate_text += "\nCANDIDATE_REASON=" + candidate["reason"]
+        for platform in ("windows", "android"):
+            item = candidate[platform]
+            candidate_text += f'\nCANDIDATE_{platform.upper()}={item["status"]}' + (": " + item["reason"] if "reason" in item else "")
     print(json.dumps(result, indent=2) if args.json else human(result, "STUDIOLO_VALIDATION_REPORT") +
-          f'\nVERSION={result["version"]}\n' + "\n".join(f"{name.upper().replace('-', '_')}={status}" for name, status in local.items()) +
-          f'\nCI={ci["status"]}\nWORKTREE_CLEAN={"YES" if clean else "NO"}\nRELEASE_READY={"YES" if ready else "NO"}')
-    return 1 if "FAIL" in local.values() or ci["status"] == "FAIL" else 0
+          f'\nVERSION={version}\n' + "\n".join(f"{name.upper().replace('-', '_')}={status}" for name, status in local.items()) +
+          f'\nCI={ci["status"]}\nWORKTREE_CLEAN={"YES" if clean else "NO"}' +
+          f'\nRELEASE_READY_SCOPE={gate["releaseReadyScope"]}\nCANDIDATE={gate["releaseCandidate"]["status"]}{candidate_text}' +
+          f'\nRELEASE_READY={"YES" if gate["releaseReady"] else "NO"}')
+    return 1 if "FAIL" in local.values() or ci["status"] == "FAIL" or (candidate is not None and candidate["status"] != "PASS") else 0
 
 
 if __name__ == "__main__":

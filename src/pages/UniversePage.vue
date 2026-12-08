@@ -4,6 +4,8 @@ import { ApiError } from '../api/client'
 import { PROVIDER_META } from '../components/chat/providerMeta'
 import OpusIcon from '../components/ui/OpusIcon.vue'
 import { desktopPlatform } from '../desktop/platform'
+import OrchExecutionReceipt from '../components/universe/OrchExecutionReceipt.vue'
+import WorkerQuestionForm from '../components/universe/WorkerQuestionForm.vue'
 import { cancelRun, decideGate, getRun, listRuns, retryRun, retryTask, type GateDecision, type OrchRun, type OrchRunDetail } from '../services/orch'
 import { PROMPT_VISUAL_REPLAY_MS, sessionKey, useFleetStore } from '../stores/fleet'
 import type { AdapterProvider, ChatMessage } from '../types/fleet'
@@ -749,6 +751,13 @@ const historyEntries = computed(() => {
 })
 const filteredHistory = computed(() => historyFilter.value === 'all' ? historyEntries.value
   : historyEntries.value.filter(entry => entry.run?.status === historyFilter.value))
+
+function gateStatusLabel(run: OrchRunProjection) {
+  const pending = run.pendingGates ?? []
+  if (pending.some(gate => gate.workerQuestion !== undefined))
+    return pending.every(gate => gate.workerQuestion !== undefined) ? '等待答复' : '等待处理'
+  return '等待审批'
+}
 
 function formatHistoryTime(time: number) {
   if (!time) return '—'
@@ -2586,8 +2595,8 @@ onUnmounted(() => {
                     <span
                       v-if="entry.run && hasPendingGate(entry.run)"
                       class="sp-dot sp-history-gate-dot"
-                      :title="`待审批 (${entry.run.pendingGates?.length || 1})`"
-                      aria-label="有待审批项"
+                      :title="`${gateStatusLabel(entry.run)} (${entry.run.pendingGates?.length || 1})`"
+                      :aria-label="gateStatusLabel(entry.run)"
                     />
                     <span class="sp-title" :title="entry.title">{{ entry.title }}</span>
                   </span>
@@ -2599,7 +2608,7 @@ onUnmounted(() => {
                       'is-failed': entry.run?.status === 'failed' && !hasPendingGate(entry.run),
                     }"
                   >
-                    {{ entry.run ? (hasPendingGate(entry.run) ? '等待审批' : orchStatusLabels[entry.run.status]) : '—' }}
+                    {{ entry.run ? (hasPendingGate(entry.run) ? gateStatusLabel(entry.run) : orchStatusLabels[entry.run.status]) : '—' }}
                   </span>
                   <span class="sp-history-time">{{ formatHistoryTime(entry.activityAt) }}</span>
                 </button>
@@ -2644,7 +2653,7 @@ onUnmounted(() => {
                 <ul v-else-if="expandedHistoryRunRows.length" class="sp-run-tasks sp-history-tasks">
                   <li v-for="row in expandedHistoryRunRows" :key="row.key" class="sp-run-task__row">
                     <span class="sp-run-task__key" :title="row.tooltip">{{ row.title }}</span>
-                    <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">等待审批</span>
+                    <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">{{ row.gate.workerQuestion !== undefined ? '等待答复' : '等待审批' }}</span>
                     <span v-else-if="row.task" class="sp-run-status" :class="{ 'is-ok': row.task.status === 'succeeded', 'is-failed': row.task.status === 'failed' }">
                       {{ orchStatusLabels[row.task.status] ?? row.task.status }}
                     </span>
@@ -2656,7 +2665,11 @@ onUnmounted(() => {
                       :disabled="retryingTasks.has(row.task.id!) || retryingRuns.has(entry.run.id)"
                       @click="submitRetryTask(entry.run.id, row.task.id!)"
                     >{{ retryingTasks.has(row.task.id!) ? '重跑中…' : '重跑' }}</button>
-                    <div v-if="row.gate" class="sp-gate__btns">
+                    <OrchExecutionReceipt v-if="row.task?.execution" :receipt="row.task.execution" />
+                    <WorkerQuestionForm v-if="row.gate && row.gate.workerQuestion !== undefined"
+                      :key="row.gate.id" :id="row.gate.id" :summary="row.gate.summary" :question="row.gate.workerQuestion"
+                      @refresh="refreshRuns(entry.run.id)" />
+                    <div v-else-if="row.gate" class="sp-gate__btns">
                       <button
                         type="button"
                         class="sp-btn sp-btn--primary"
@@ -2701,7 +2714,7 @@ onUnmounted(() => {
               <div class="sp-title" :title="`Run · ${activeRun.title}`">{{ activePlanet.title }}</div>
             </div>
             <span class="sp-run-status" :class="{ 'is-warn': activePlanet.status === 'gate' }">
-              {{ activePlanet.status === 'gate' ? '等待审批' : orchStatusLabels[activeRun.status] }}
+              {{ activePlanet.status === 'gate' ? gateStatusLabel(activeRun) : orchStatusLabels[activeRun.status] }}
             </span>
             <button type="button" class="sp-icon-btn" aria-label="关闭" @click="closePopover()"><OpusIcon name="x" /></button>
           </header>
@@ -2723,7 +2736,7 @@ onUnmounted(() => {
               :data-task-key="row.task?.key"
             >
               <span class="sp-run-task__key" :title="row.task?.title">{{ row.title }}</span>
-              <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">等待审批</span>
+              <span v-if="row.gate" class="sp-run-status is-warn" :title="row.gate.summary">{{ row.gate.workerQuestion !== undefined ? '等待答复' : '等待审批' }}</span>
               <span v-else-if="row.task" class="sp-run-status" :class="{ 'is-ok': row.task.status === 'succeeded', 'is-failed': row.task.status === 'failed' }">
                 {{ orchStatusLabels[row.task.status] ?? row.task.status }}
               </span>
@@ -2735,7 +2748,11 @@ onUnmounted(() => {
                 :disabled="retryingTasks.has(row.task.id!) || retryingRuns.has(activeRun.id)"
                 @click="submitRetryTask(activeRun.id, row.task.id!)"
               >{{ retryingTasks.has(row.task.id!) ? '重跑中…' : '重跑' }}</button>
-              <div v-if="row.gate" class="sp-gate__btns">
+              <OrchExecutionReceipt v-if="row.task?.execution" :receipt="row.task.execution" />
+              <WorkerQuestionForm v-if="row.gate && row.gate.workerQuestion !== undefined"
+                :key="row.gate.id" :id="row.gate.id" :summary="row.gate.summary" :question="row.gate.workerQuestion"
+                @refresh="refreshRuns(activeRun.id)" />
+              <div v-else-if="row.gate" class="sp-gate__btns">
                 <button type="button" class="sp-btn sp-btn--primary" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'approve')">批准</button>
                 <button type="button" class="sp-btn" :disabled="decidingGates.has(row.gate.id) || submittedGates.has(row.gate.id)" @click="resolveRunGate(activeRun.id, row.gate.id, 'deny')">拒绝</button>
               </div>

@@ -17,6 +17,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket
 
 
@@ -31,7 +32,90 @@ _LOG = logging.getLogger(__name__)
 _NO_PROXY = {"proxy": None} if "proxy" in signature(websockets.connect).parameters else {}
 
 
-def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: str, expires: float) -> Starlette:
+class PreviewLifetime:
+    def __init__(self, duration: float):
+        self.deadline = time.monotonic() + duration
+        self.revoked = asyncio.Event()
+
+    @property
+    def active(self) -> bool:
+        return not self.revoked.is_set() and time.monotonic() < self.deadline
+
+    async def wait(self) -> None:
+        try:
+            async with asyncio.timeout(max(0, self.deadline - time.monotonic())):
+                await self.revoked.wait()
+        except TimeoutError:
+            pass
+
+
+class PreviewLifetimeGate:
+    """Apply the same deadline to requests *and* already-established streams."""
+
+    def __init__(self, app: ASGIApp, *, lifetime: PreviewLifetime):
+        self.app, self.lifetime = app, lifetime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        started, ended = False, False
+
+        async def guarded_send(event: Message) -> None:
+            nonlocal started, ended
+            if not self.lifetime.active:
+                return
+            kind = event["type"]
+            if kind == "http.response.start":
+                started = True
+            elif kind == "websocket.close" or (kind == "http.response.body" and not event.get("more_body")):
+                ended = True
+            await send(event)
+
+        work = expired = None
+        try:
+            if self.lifetime.active:
+                work = asyncio.create_task(self.app(scope, receive, guarded_send))
+                expired = asyncio.create_task(self.lifetime.wait())
+                await asyncio.wait((work, expired), return_when=asyncio.FIRST_COMPLETED)
+                if work.done() and self.lifetime.active:
+                    await work
+                    return
+        finally:
+            tasks = [task for task in (work, expired) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if not ended:
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            elif started:
+                # No entity bytes cross the preview boundary after revocation.
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            else:
+                await PlainTextResponse("Preview expired or unavailable", status_code=404)(scope, receive, send)
+
+
+class PreviewStreamingResponse(StreamingResponse):
+    def __init__(self, upstream: httpx.Response, client: httpx.AsyncClient, **kwargs):
+        super().__init__(upstream.aiter_raw(), **kwargs)
+        self.upstream, self.client = upstream, client
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Also release the upstream when cancelled between generator
+            # iterations or when downstream left before response headers.
+            try:
+                await self.upstream.aclose()
+            finally:
+                await self.client.aclose()
+
+
+def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: str, lifetime: PreviewLifetime) -> Starlette:
     authority = f"{host}:{public_port}"
     origin = f"http://{authority}"
     cookie = f"studiolo_preview_{public_port}"
@@ -40,7 +124,7 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
     ticket_used = False
 
     def matching_host(headers) -> bool:
-        return headers.get("host") == authority and time.monotonic() < expires
+        return headers.get("host") == authority and lifetime.active
 
     async def proxy(request: Request):
         nonlocal ticket_used
@@ -66,6 +150,8 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
             payload.extend(chunk)
             if len(payload) > _MAX_REQUEST:
                 return PlainTextResponse("Preview request is too large", status_code=413)
+        if not lifetime.active:
+            return PlainTextResponse("Preview expired or unavailable", status_code=404)
         raw = request.scope.get("raw_path") or b"/"
         if request.scope["query_string"]:
             raw += b"?" + request.scope["query_string"]
@@ -79,16 +165,15 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
         except httpx.HTTPError:
             await client.aclose()
             return PlainTextResponse("Node preview service is unavailable", status_code=502)
-
-        async def response_body():
-            try:
-                async for chunk in received.aiter_raw():
-                    yield chunk
-            finally:
-                await received.aclose()
-                await client.aclose()
+        except BaseException:
+            await client.aclose()
+            raise
 
         result_headers = {key: value for key, value in received.headers.items() if key.lower() not in _HOP_HEADERS}
+        # A lease may end before all upstream bytes arrive. Send chunked when
+        # a body is permitted, rather than promise a length we can't deliver.
+        if request.method != "HEAD" and received.status_code not in (204, 304):
+            result_headers.pop("content-length", None)
         result_headers.update({"referrer-policy": "no-referrer", "cache-control": "no-store"})
         location = result_headers.get("location")
         if location:
@@ -98,7 +183,7 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
                     result_headers["location"] = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
             except ValueError:
                 result_headers.pop("location", None)
-        return StreamingResponse(response_body(), status_code=received.status_code, headers=result_headers)
+        return PreviewStreamingResponse(received, client, status_code=received.status_code, headers=result_headers)
 
     async def socket_proxy(browser: WebSocket):
         if not matching_host(browser.headers) or browser.headers.get("origin") != origin or not secrets.compare_digest(
@@ -112,14 +197,14 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
         target = upstream.copy_with(scheme="wss" if tls else "ws", raw_path=raw)
         try:
             async with websockets.connect(str(target), origin=str(upstream).rstrip("/"),
-                                          subprotocols=browser.scope["subprotocols"], max_size=_MAX_REQUEST,
-                                          open_timeout=5, **_NO_PROXY) as service:
+                                          subprotocols=browser.scope["subprotocols"] or None, max_size=_MAX_REQUEST,
+                                          open_timeout=5, close_timeout=0.3, **_NO_PROXY) as service:
                 await browser.accept(subprotocol=service.subprotocol)
 
                 async def from_browser():
                     while True:
                         event = await browser.receive()
-                        if event["type"] == "websocket.disconnect":
+                        if event["type"] == "websocket.disconnect" or not lifetime.active:
                             return
                         await service.send(event["bytes"] if event.get("bytes") is not None else event["text"])
 
@@ -147,7 +232,9 @@ def _make_app(host: str, public_port: int, target_port: int, tls: bool, ticket: 
 
     routes = [Route("/{path:path}", proxy, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]),
               WebSocketRoute("/{path:path}", socket_proxy)]
-    return Starlette(routes=routes)
+    app = Starlette(routes=routes)
+    app.add_middleware(PreviewLifetimeGate, lifetime=lifetime)
+    return app
 
 
 @dataclass
@@ -155,6 +242,11 @@ class Preview:
     server: uvicorn.Server
     task: asyncio.Task
     socket: socket.socket
+    lifetime: PreviewLifetime
+
+    def revoke(self) -> None:
+        self.lifetime.revoked.set()
+        self.server.should_exit = True
 
 
 class PreviewServer(uvicorn.Server):
@@ -165,36 +257,45 @@ class PreviewServer(uvicorn.Server):
 class PortPreviewManager:
     def __init__(self) -> None:
         self._leases: dict[tuple[str, str, int], Preview] = {}
+        self._opening: dict[tuple[str, str, int], object] = {}
 
     async def open(self, provider: str, sid: str, host: str, target_port: int, tls: bool = False) -> str:
         key = (provider, sid, target_port)
-        if key not in self._leases and len(self._leases) >= 4:
+        occupied = self._leases.keys() | self._opening.keys()
+        if key not in occupied and len(occupied) >= 4:
             raise ValueError("节点已有 4 个端口预览，请等待其到期")
+        reservation = self._opening[key] = object()
+        try:
+            return await self._open(key, reservation, host, target_port, tls)
+        finally:
+            if self._opening.get(key) is reservation:
+                self._opening.pop(key)
+
+    async def _open(self, key: tuple[str, str, int], reservation: object, host: str, target_port: int, tls: bool) -> str:
         async with asyncio.timeout(2):
             _, writer = await asyncio.open_connection("127.0.0.1", target_port)
             writer.close()
             await writer.wait_closed()
-        if key not in self._leases and len(self._leases) >= 4:
-            raise ValueError("节点已有 4 个端口预览，请等待其到期")
+        if self._opening.get(key) is not reservation:
+            raise ValueError("端口预览已关闭")
         previous = self._leases.pop(key, None)
         if previous:
-            previous.server.should_exit = True
+            previous.revoke()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lease: Preview | None = None
         try:
             listener.bind((host, 0))
             port = listener.getsockname()[1]
             token = secrets.token_urlsafe(32)
-            app = _make_app(host, port, target_port, tls, token, time.monotonic() + _TTL)
+            lifetime = PreviewLifetime(_TTL)
+            app = _make_app(host, port, target_port, tls, token, lifetime)
             server = PreviewServer(uvicorn.Config(app, log_level="warning", access_log=False,
                                                    proxy_headers=False, timeout_graceful_shutdown=2))
             task = asyncio.create_task(server.serve(sockets=[listener]))
-            lease = Preview(server, task, listener)
+            lease = Preview(server, task, listener, lifetime)
             self._leases[key] = lease
 
-            def stop():
-                server.should_exit = True
-
-            expiry = asyncio.get_running_loop().call_later(_TTL, stop)
+            expiry = asyncio.get_running_loop().call_later(_TTL, lease.revoke)
 
             def cleanup(done: asyncio.Task):
                 expiry.cancel()
@@ -211,16 +312,21 @@ class PortPreviewManager:
                         await task
                         raise OSError("Preview listener failed to start")
                     await asyncio.sleep(0.02)
+            if not lifetime.active or self._opening.get(key) is not reservation:
+                raise ValueError("端口预览已关闭")
             return f"http://{host}:{port}/__studiolo_preview/{token}"
         except BaseException:
-            if key in self._leases and self._leases[key].socket is listener:
-                self._leases[key].server.should_exit = True
+            if lease is not None:
+                lease.revoke()
             else:
                 listener.close()
             raise
 
     async def close(self, session: tuple[str, str] | None = None) -> None:
+        for key in tuple(self._opening):
+            if session is None or key[:2] == session:
+                self._opening.pop(key)
         previews = [preview for key, preview in self._leases.items() if session is None or key[:2] == session]
         for preview in previews:
-            preview.server.should_exit = True
+            preview.revoke()
         await asyncio.gather(*(preview.task for preview in previews), return_exceptions=True)

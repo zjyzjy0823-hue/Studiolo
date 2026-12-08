@@ -9,18 +9,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..dev_workspaces.service import RegistryError
 from ..fleet.hub import fleet_hub
 from ..models import AgentNode, User, utcnow
 from ..runtime_mode import require_core_mode
 from ..security import current_user, node_from_token
 from ..tenancy import apply_workspace_scope, workspace_scope
 from ..workspaces import get_personal_workspace
-from . import service
+from . import questions, service
 from .dispatcher import dispatch_ready_tasks
-from .models import OrchDispatch, OrchGate, OrchRun, OrchTask
+from .models import OrchDispatch, OrchDispatchCommand, OrchGate, OrchRun, OrchTask
 from .schemas import (
-    CancelRunResult, DispatchOut, DispatchReport, GateDecision, GateOut, RetryResult, RunInput, RunList, RunOut,
-    RunStatus, RunTree, TaskOut,
+    CancelRunResult, DispatchOut, DispatchReport, DispatchStart, GateDecision, GateOut, RetryResult, RunInput, RunList, RunOut,
+    RunStatus, RunTree, TaskOut, WorkerAnswer, WorkerAsk, WorkerQuestionProof,
 )
 from .state import InvalidTransition, transition_gate
 
@@ -40,7 +41,10 @@ def _workspace_session(db: Session, user: User) -> Iterator[str]:
 
 def _create_run(db: Session, user: User, payload: RunInput) -> tuple[OrchRun, bool, RunOut]:
     with _workspace_session(db, user) as workspace_id:
-        run, created = service.create_run(db, workspace_id, user.id, payload)
+        try:
+            run, created = service.create_run(db, workspace_id, user.id, payload)
+        except RegistryError as error:
+            raise HTTPException(error.status_code, detail={"code": error.code}) from error
         if created:
             db.commit()
         return run, created, RunOut.model_validate(run)
@@ -67,6 +71,22 @@ def _record_report(db: Session, node: AgentNode, dispatch_id: str, payload: Disp
         if changed:
             db.commit()
         return run, changed
+
+
+@report_router.post("/dispatches/{dispatch_id}/start")
+def start_dispatch(dispatch_id: str, payload: DispatchStart, node: AgentNode = Depends(node_from_token),
+                   db: Session = Depends(get_db)) -> dict[str, bool]:
+    with workspace_scope(node.workspace_id):
+        apply_workspace_scope(db.connection())
+        exists, started, pending = service.claim_dispatch_start(
+            db, node.workspace_id, node.id, dispatch_id, payload.session_id,
+            operation_id=payload.operation_id, delivery_fence=payload.delivery_fence,
+        )
+        if not exists:
+            raise HTTPException(404, "Dispatch not found")
+        if started:
+            db.commit()
+    return {"started": started, **({"pending": True} if pending else {})}
 
 
 @report_router.post("/dispatches/{dispatch_id}/report")
@@ -104,6 +124,19 @@ def get_run(run_id: str, user: User = Depends(current_user), db: Session = Depen
         for dispatch in db.scalars(service.dispatches_for_run(run).order_by(OrchDispatch.attempt, OrchDispatch.id)):
             dispatches[dispatch.task_id].append(DispatchOut.model_validate(dispatch))
 
+        if command_ids := [dispatch.id for group in dispatches.values() for dispatch in group]:
+            commands = db.scalars(select(OrchDispatchCommand).where(
+                OrchDispatchCommand.workspace_id == workspace_id, OrchDispatchCommand.operation_id.in_(command_ids),
+            ))
+            selected = {command.operation_id: command for command in commands}
+            for group in dispatches.values():
+                for dispatch in group:
+                    if command := selected.get(dispatch.id):
+                        dispatch.operation_id = command.operation_id
+                        dispatch.delivery_fence = command.delivery_fence
+                        dispatch.delivery_state = command.state
+                        dispatch.delivery_error_code = command.error_code
+                        dispatch.checkout_id = command.payload.get("checkoutId")
         tasks = []
         for task in service.tasks_for_run(db, run):
             task_out = TaskOut.model_validate(task)
@@ -168,6 +201,8 @@ def decide_gate(gate_id: str, payload: GateDecision, user: User = Depends(curren
         ).with_for_update())
         if gate is None:
             raise HTTPException(404, "Gate not found")
+        if gate.kind == questions.KIND:
+            raise HTTPException(409, detail={"code": "worker_question_requires_answer"})
         if gate.status != "pending":
             raise HTTPException(409, "Gate is no longer pending")
 
@@ -177,3 +212,32 @@ def decide_gate(gate_id: str, payload: GateDecision, user: User = Depends(curren
         gate.decision_note = payload.note
         db.commit()
         return GateOut.model_validate(gate)
+
+
+@report_router.post("/dispatches/{dispatch_id}/questions", response_model=GateOut)
+def ask_worker_question(dispatch_id: str, payload: WorkerAsk, node: AgentNode = Depends(node_from_token),
+                        db: Session = Depends(get_db)):
+    with workspace_scope(node.workspace_id):
+        apply_workspace_scope(db.connection())
+        gate = questions.worker_question(db, node.workspace_id, node.id, dispatch_id, payload, text=payload.question)
+        result = GateOut.model_validate(gate)
+        db.commit()
+        return result
+
+
+@report_router.post("/dispatches/{dispatch_id}/questions/read", response_model=GateOut)
+def read_worker_question(dispatch_id: str, payload: WorkerQuestionProof, node: AgentNode = Depends(node_from_token),
+                         db: Session = Depends(get_db)):
+    with workspace_scope(node.workspace_id):
+        apply_workspace_scope(db.connection())
+        return GateOut.model_validate(questions.worker_question(db, node.workspace_id, node.id, dispatch_id, payload))
+
+
+@router.post("/gates/{gate_id}/answer", response_model=GateOut)
+def answer_worker_question(gate_id: str, payload: WorkerAnswer, user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+    with _workspace_session(db, user) as tenant:
+        gate = questions.answer(db, tenant, user.id, str(payload.dispatch_id), payload.request_key, gate_id, payload.answer)
+        result = GateOut.model_validate(gate)
+        db.commit()
+        return result

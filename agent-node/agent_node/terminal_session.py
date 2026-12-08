@@ -1,6 +1,7 @@
 """受控工作区交互式终端会话管理器（隔离限定在 allowedRoots 内，POSIX 优先使用真 PTY，Windows 兼容增强并支持中断信号）。"""
 
 import asyncio
+from codecs import getincrementaldecoder
 from collections.abc import Awaitable, Callable
 import os
 from pathlib import Path
@@ -130,6 +131,7 @@ class WorkspaceTerminalSession:
         proc = self._proc
         if fd is None or proc is None:
             return
+        decoder = getincrementaldecoder("utf-8")(errors="replace")
         try:
             while not self._closed:
                 try:
@@ -138,7 +140,7 @@ class WorkspaceTerminalSession:
                     break
                 if not chunk:
                     break
-                text = chunk.decode("utf-8", errors="replace")
+                text = decoder.decode(chunk)
                 if text:
                     await self._emit(
                         {
@@ -159,12 +161,13 @@ class WorkspaceTerminalSession:
         proc = self._proc
         if proc is None or proc.stdout is None:
             return
+        decoder = getincrementaldecoder("utf-8")(errors="replace")
         try:
             while not self._closed:
                 chunk = await proc.stdout.read(4096)
                 if not chunk:
                     break
-                text = chunk.decode("utf-8", errors="replace")
+                text = decoder.decode(chunk)
                 if text:
                     await self._emit(
                         {
@@ -279,6 +282,17 @@ class TerminalManager:
         self.allowed_roots = allowed_roots
         self.max_sessions = max_sessions
         self._sessions: dict[str, WorkspaceTerminalSession] = {}
+        self._managed: dict[str, tuple[str, int, str, str, str]] = {}
+
+    def is_controlled(self, terminal_id: str) -> bool:
+        return terminal_id in self._managed
+
+    def controlled_terminal(self, binding: tuple[str, int, str, str, str]) -> dict | None:
+        for terminal_id, owner in self._managed.items():
+            terminal = self._sessions.get(terminal_id)
+            if owner == binding and terminal is not None and not terminal._closed:
+                return {"terminalId": terminal_id, "pty": terminal._pty_master_fd is not None}
+        return None
 
     def is_open_for(self, terminal_id: str, session_id: str) -> bool:
         terminal = self._sessions.get(terminal_id)
@@ -292,6 +306,7 @@ class TerminalManager:
         emit: TerminalEmitFn,
         cols: int = 100,
         rows: int = 28,
+        control_binding: tuple[str, int, str, str, str] | None = None,
     ) -> dict[str, Any]:
         safe_cwd = ensure_allowed_path(cwd, self.allowed_roots)
         if not safe_cwd.is_dir():
@@ -299,15 +314,26 @@ class TerminalManager:
         dead_ids = [tid for tid, s in self._sessions.items() if s._closed]
         for tid in dead_ids:
             self._sessions.pop(tid, None)
-        while len(self._sessions) >= self.max_sessions:
-            oldest = next(iter(self._sessions))
+            self._managed.pop(tid, None)
+        if len(self._sessions) >= self.max_sessions:
+            # An unrelated tool/legacy terminal must never evict a controlled terminal.
+            oldest = next((key for key in self._sessions if key not in self._managed), None)
+            if oldest is None or control_binding is not None:
+                raise RuntimeError("No capacity for a controlled terminal")
             old_sess = self._sessions.pop(oldest)
             await old_sess.close()
-
-        tid = f"term-{uuid4().hex[:8]}"
+        tid = f"term-{uuid4().hex}" if control_binding else f"term-{uuid4().hex[:8]}"
         sess = WorkspaceTerminalSession(tid, safe_cwd, session_id, emit, cols=cols, rows=rows)
         self._sessions[tid] = sess
-        await sess.start()
+        if control_binding is not None:
+            self._managed[tid] = control_binding
+        try:
+            await sess.start()
+        except BaseException:
+            self._sessions.pop(tid, None)
+            self._managed.pop(tid, None)
+            await sess.close()
+            raise
         return {
             "terminalId": tid,
             "sessionId": session_id,
@@ -334,6 +360,7 @@ class TerminalManager:
 
     async def close_terminal(self, terminal_id: str) -> bool:
         sess = self._sessions.pop(terminal_id, None)
+        self._managed.pop(terminal_id, None)
         if sess is None:
             return False
         await sess.close()
@@ -342,4 +369,5 @@ class TerminalManager:
     async def close_all(self) -> None:
         items = list(self._sessions.values())
         self._sessions.clear()
+        self._managed.clear()
         await asyncio.gather(*(s.close() for s in items), return_exceptions=True)

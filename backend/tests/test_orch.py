@@ -71,6 +71,10 @@ def tree(client, headers, run):
     return response.json()
 
 
+def tasks_by_key(result):
+    return {task["key"]: task for task in result["tasks"]}
+
+
 def statuses(result):
     return {task["key"]: task["status"] for task in result["tasks"]}
 
@@ -104,18 +108,29 @@ def add_gate(db, run, task_id=None):
     return gate.id
 
 
-def test_create_run_and_inline_chain(orch_client, owner, run):
+@pytest.mark.parametrize("order", ["declared", "reverse", "tied_timestamps"])
+def test_create_run_and_inline_chain(orch_client, owner, sessions, order):
+    response = create(orch_client, owner, tasks=CHAIN[::-1] if order == "reverse" else CHAIN)
+    assert response.status_code == 201, response.text
+    run = response.json()
+    if order == "tied_timestamps":
+        # Distinct tasks in the same insert batch can have identical timestamps.
+        with sessions.begin() as db:
+            db.execute(update(OrchTask).where(OrchTask.run_id == run["id"]).values(created_at=utcnow()))
     result = tree(orch_client, owner, run)
     assert result["run"] == run
     assert run["status"] == "running"
     assert run["result"]["reason"] == "tasks_ready"
     assert statuses(result) == {"first": "ready", "second": "pending", "third": "pending"}
-    first, second, _ = result["tasks"]
+    tasks = tasks_by_key(result)
+    first = tasks["first"]
     assert first["maxAttempts"] == 2 and first["attempts"] == 0
     assert first["isolation"] == "worktree" and first["provider"] == "hermes"
     assert first["payload"] == {"keep_snake_case": 1}
     assert first["result"]["reason"] == "dependencies_succeeded"
-    assert second["dependsOn"] == ["first"]
+    assert {key: task["dependsOn"] for key, task in tasks.items()} == {
+        "first": [], "second": ["first"], "third": ["second"],
+    }
     assert result["gates"] == []
     assert all(task["dispatches"] == [] for task in result["tasks"])
 
@@ -148,7 +163,7 @@ def test_invalid_dag_leaves_no_run(orch_client, owner, tasks, message):
 
 
 def test_evaluate_unblocks_next_task_and_is_idempotent(orch_client, owner, run, sessions):
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     with sessions.begin() as db:
         stored = get_run(db, run["workspaceId"], run["id"], lock=True)
         task = db.get(OrchTask, first["id"])
@@ -166,11 +181,12 @@ def test_evaluate_unblocks_next_task_and_is_idempotent(orch_client, owner, run, 
 
 
 def test_all_tasks_succeeded_finishes_run(orch_client, owner, run, sessions):
-    tasks = tree(orch_client, owner, run)["tasks"]
+    tasks = tasks_by_key(tree(orch_client, owner, run))
     with sessions.begin() as db:
         stored = get_run(db, run["workspaceId"], run["id"], lock=True)
-        for item in tasks:
-            task = db.get(OrchTask, item["id"])
+        for key in ("first", "second", "third"):
+            task = db.get(OrchTask, tasks[key]["id"])
+            assert task.status == "ready"
             now = utcnow()
             set_task_running(task, now)
             transition_task(task, "succeeded", now, "checks_passed")
@@ -184,7 +200,7 @@ def test_all_tasks_succeeded_finishes_run(orch_client, owner, run, sessions):
 
 def test_exhausted_task_fails_run_and_skips_blocked_tasks(orch_client, owner, sessions):
     run = create(orch_client, owner, tasks=[*CHAIN, {"key": "independent", "title": "Independent"}]).json()
-    first = tree(orch_client, owner, run)["tasks"][0]
+    first = tasks_by_key(tree(orch_client, owner, run))["first"]
     with sessions.begin() as db:
         stored = get_run(db, run["workspaceId"], run["id"], lock=True)
         task = db.get(OrchTask, first["id"])
@@ -205,11 +221,12 @@ def test_exhausted_task_fails_run_and_skips_blocked_tasks(orch_client, owner, se
     assert statuses(failed) == {"first": "failed", "second": "skipped", "third": "skipped", "independent": "ready"}
     assert failed["run"]["status"] == "failed"
     assert failed["run"]["summary"] == {"taskCounts": {"failed": 1, "skipped": 2, "ready": 1}}
-    assert failed["tasks"][1]["result"]["reason"] == "dependency_unsuccessful"
+    assert tasks_by_key(failed)["second"]["result"]["reason"] == "dependency_unsuccessful"
 
 
 def test_cancel_is_atomic_and_leaves_finished_records_untouched(orch_client, owner, run, sessions):
-    first, second, _ = tree(orch_client, owner, run)["tasks"]
+    tasks = tasks_by_key(tree(orch_client, owner, run))
+    first, second = tasks["first"], tasks["second"]
     with sessions.begin() as db:
         task = db.get(OrchTask, first["id"])
         now = utcnow()
@@ -230,8 +247,10 @@ def test_cancel_is_atomic_and_leaves_finished_records_untouched(orch_client, own
     canceled = tree(orch_client, owner, run)
     assert statuses(canceled) == {"first": "succeeded", "second": "canceled", "third": "canceled"}
     assert canceled["run"]["status"] == "canceled"
-    assert canceled["tasks"][0]["dispatches"][0]["status"] == "succeeded"
-    for dispatch in canceled["tasks"][1]["dispatches"]:
+    tasks = tasks_by_key(canceled)
+    assert tasks["first"]["dispatches"][0]["status"] == "succeeded"
+    assert len(tasks["second"]["dispatches"]) == 2
+    for dispatch in tasks["second"]["dispatches"]:
         assert dispatch["status"] == "canceled"
         assert dispatch["result"]["reason"] == "run_canceled"
         assert dispatch["updatedAt"] == dispatch["endedAt"]
@@ -239,7 +258,7 @@ def test_cancel_is_atomic_and_leaves_finished_records_untouched(orch_client, own
 
 
 def test_expired_lease_retries_once_then_fails_run(orch_client, owner, run, sessions):
-    task_id = tree(orch_client, owner, run)["tasks"][0]["id"]
+    task_id = tasks_by_key(tree(orch_client, owner, run))["first"]["id"]
     now = utcnow() + timedelta(seconds=2)
     with sessions.begin() as db:
         task = db.get(OrchTask, task_id)
@@ -249,7 +268,7 @@ def test_expired_lease_retries_once_then_fails_run(orch_client, owner, run, sess
     assert reclaim_expired_leases(sessions, now=now) == 1
     assert reclaim_expired_leases(sessions, now=now) == 0
     retried = tree(orch_client, owner, run)
-    task = retried["tasks"][0]
+    task = tasks_by_key(retried)["first"]
     assert (task["status"], task["attempts"], task["errorCode"], task["finishedAt"]) == (
         "ready", 1, "lease_expired", None,
     )
@@ -268,7 +287,7 @@ def test_expired_lease_retries_once_then_fails_run(orch_client, owner, run, sess
     assert reclaim_expired_leases(sessions, now=later) == 1
     assert reclaim_expired_leases(sessions, now=later) == 0
     exhausted = tree(orch_client, owner, run)
-    task = exhausted["tasks"][0]
+    task = tasks_by_key(exhausted)["first"]
     assert (task["status"], task["attempts"]) == ("failed", 2)
     assert exhausted["run"]["status"] == "failed"
     assert task["finishedAt"] == task["updatedAt"]

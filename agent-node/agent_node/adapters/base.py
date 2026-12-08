@@ -303,6 +303,10 @@ class AgentAdapter(ABC):
     """所有 Coding Agent / Gateway CLI 适配器均实现的统一控制边界。"""
 
     provider: str
+    supports_orch_worktree = False
+
+    async def open_orch_session(self, *, cwd: str) -> dict[str, Any]:
+        raise NotImplementedError("Adapter does not attest isolated working directories")
 
     async def list_models(self) -> list[dict[str, Any]]:
         return []
