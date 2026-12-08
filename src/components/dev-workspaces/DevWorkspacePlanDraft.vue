@@ -119,8 +119,8 @@ function markSubmitted(version: number, id: string, runId: string) {
 defineExpose({ markSubmitted })
 </script>
 <template>
-  <button v-if="workspace.status === 'active'" class="btn btn-ghost" type="button" :disabled="!core" @click="open = true">
-    <OpusIcon name="hermes" /> 帮我拆任务
+  <button v-if="workspace.status === 'active'" class="btn btn-ghost plan-trigger-btn" type="button" :disabled="!core" @click="open = true">
+    <OpusIcon name="hermes" class="plan-trigger-ic" /> 帮我拆任务
   </button>
   <Modal :open="open" wide title="Hermes 拆任务" :description="workspace.name + ' · 第 ' + workspace.generation + ' 代'" @close="closeDraft">
     <div class="plan-draft">
@@ -175,6 +175,24 @@ defineExpose({ markSubmitted })
   </Modal>
 </template>
 <style scoped>
+.plan-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  font-size: calc(12px * var(--fs));
+  font-weight: 560;
+  white-space: nowrap;
+}
+.plan-trigger-ic {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+}
 .plan-draft, .plan-task { display: grid; gap: 10px; min-width: 0; }
 .plan-draft p { margin: 0; color: var(--text-2); line-height: 1.55; overflow-wrap: anywhere; }
 .plan-actions, .plan-deps { display: flex; flex-wrap: wrap; gap: 6px; }

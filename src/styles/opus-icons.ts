@@ -92,5 +92,6 @@ export default {
     clip: '<path d="m14.5 7.5-6 6a2.5 2.5 0 0 0 3.5 3.5l6.5-6.5a4.2 4.2 0 0 0-6-6l-6.5 6.5a5.8 5.8 0 0 0 8.2 8.2l5-5"/>',
     download: '<path d="M12 4v11M7.5 11.5 12 16l4.5-4.5M4 19h16"/>',
     branch: '<circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="8" r="2.2"/><path d="M7 8.2v7.6M17 10.2c0 3-2.5 4.8-10 4.8"/>',
+    devWorkspace: '<rect x="3" y="9" width="6" height="6" rx="1.6"/><circle cx="18" cy="6.5" r="2.5"/><circle cx="18" cy="17.5" r="2.5"/><path d="M9 12c3.5 0 3-5.5 6.5-5.5M9 12c3.5 0 3 5.5 6.5 5.5"/>',
     terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7.5 9.5 3.5 2.5-3.5 2.5M12.5 15h4"/>',
   } as const
