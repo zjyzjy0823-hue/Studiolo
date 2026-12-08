@@ -189,6 +189,7 @@ class Backup:
         self.bindir = _abs(bindir, "invalid_pg_bindir")
         self.conn = _connection(connection)
         self.backups = _abs(backups, "unsafe_backup_directory")
+        self._fingerprint_key_supported = None
 
     def _bin(self, name):
         if name not in _PROGRAMS:
@@ -238,6 +239,16 @@ class Backup:
 
     def _fingerprint(self, conn, snapshot=None):
         flags = ["-w", "--format=plain", "--schema-only", "--create", "--lock-wait-timeout=5s"]
+        if self._fingerprint_key_supported is None:
+            help_text = self._run("pg_dump", ["--help"], code="schema_dump_failed", timeout=5)
+            self._fingerprint_key_supported = re.search(rb"(?m)^[ \t]+--restrict-key(?:[= \t]|$)", help_text) is not None
+        if self._fingerprint_key_supported:
+            # Newer clients emit more than one random guard for --create, including
+            # a pair around the database reconnect. This plain output is printed to
+            # a private pipe and hashed only: it is NEVER persisted or executed by
+            # psql. The real custom archive/restore never receives a fixed key.
+            flags.append("--restrict-key=StudioloCtlFingerprint")
+
         if snapshot is not None:
             flags += ["--snapshot", snapshot]
         return _canonical_schema(self._run("pg_dump", flags, conn=conn, code="schema_dump_failed"))
