@@ -402,7 +402,7 @@ onUnmounted(() => {
       <SettingsPage v-else-if="currentPage === 'Settings'" :key="settingsPageKey" ref="settingsPageRef" :sync-status="syncStatus" :sync-label="syncLabel" :mobile="mobile" :reduced-motion="motionReduced" :open-sync="settingsSection === 'sync'" @update:reduced-motion="setReducedMotion" @section-change="settingsSection = $event" @action="showToast" @navigate="navigate" @back="back" />
       <DataPage v-else-if="currentPage === 'Data'" ref="pageRef" @action="showToast" />
       <DownloadsPage v-else-if="currentPage === 'Downloads'" :mobile="mobile" @action="showToast" @navigate="navigate" @back="back" />
-      <div v-else :class="mobile ? 'opus-subpage-host' : 'page'">
+      <div v-else :class="mobile ? 'opus-subpage-host' : (currentPage === 'DevInbox' || currentPage === 'DevWorkspaces' ? 'page full' : 'page')">
         <component :is="currentComponent" :key="currentPage" ref="pageRef" :mobile="mobile" @action="showToast" @navigate="navigate" @back="back" />
       </div>
     </template>

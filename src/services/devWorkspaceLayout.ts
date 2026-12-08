@@ -21,20 +21,21 @@ export function workspaceLayoutKey(coreOrigin: string, account: string | null, t
   }
 }
 
-export function readWorkspaceLayout(storage: LayoutStorage | undefined, key: string | null) {
-  if (!storage || !key) return { mode: 'stacked' as const, stored: false }
+export function readWorkspaceLayout(storage: LayoutStorage | undefined, key: string | null, fallback: WorkspaceLayout = 'stacked') {
+  if (!storage || !key) return { mode: fallback, stored: false }
   try {
-    const mode: WorkspaceLayout = storage.getItem(key) === 'split' ? 'split' : 'stacked'
+    const stored = storage.getItem(key)
+    const mode = stored === 'stacked' || stored === 'split' ? stored : fallback
     return { mode, stored: true }
   } catch {
-    return { mode: 'stacked' as const, stored: false }
+    return { mode: fallback, stored: false }
   }
 }
 
-export function saveWorkspaceLayout(storage: LayoutStorage | undefined, key: string | null, mode: WorkspaceLayout): boolean {
+export function saveWorkspaceLayout(storage: LayoutStorage | undefined, key: string | null, mode: WorkspaceLayout, fallback: WorkspaceLayout = 'stacked'): boolean {
   if (!storage || !key) return false
   try {
-    if (mode === 'split') storage.setItem(key, 'split')
+    if (mode !== fallback) storage.setItem(key, mode)
     else storage.removeItem(key)
     return true
   } catch {

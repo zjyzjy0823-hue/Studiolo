@@ -5,10 +5,10 @@ import OpusIcon from '../ui/OpusIcon.vue'
 import { ApiError } from '../../api/client'
 import { generateDevPlanDraft, type DevWorkspace, type DevWorkspaceCore } from '../../services/devWorkspaces'
 import { createRequestId } from '../../stores/fleet'
-import { draftItemKeys, stageBlock, type DevPlanTask } from '../../services/devPlanDraft'
+import { checkedPlan, draftItemKeys, stageBlock, type DevPlanTask } from '../../services/devPlanDraft'
 
-const props = defineProps<{ workspace: DevWorkspace; core: DevWorkspaceCore | null | undefined; manualBlock: string }>()
-const emit = defineEmits<{ stage: [task: DevPlanTask, revision: number, clientRunKey: string]; manual: [] }>()
+const props = defineProps<{ workspace: DevWorkspace; core: DevWorkspaceCore | null | undefined; manualBlock: string; graphWritable: boolean }>()
+const emit = defineEmits<{ stage: [task: DevPlanTask, revision: number, clientRunKey: string]; manual: []; persist: [items: { task: DevPlanTask; key: string }[]] }>()
 const open = ref(false)
 const goal = ref('')
 const pending = ref(false)
@@ -108,6 +108,14 @@ function stage(t: DevPlanTask) {
   closeDraft()
   emit('stage', t, revision.value, keys.forTask(t.id))
 }
+function persist() {
+  if (!props.graphWritable || !tasks.value.length || !open.value) return
+  try {
+    const valid = checkedPlan({ tasks: tasks.value })
+    closeDraft()
+    emit('persist', valid.map(task => ({ task, key: keys.forTask(task.id) })))
+  } catch (e) { error.value = e instanceof Error ? e.message : '草案格式无效。' }
+}
 function manual() {
   if (!props.core || props.manualBlock) return
   closeDraft()
@@ -119,8 +127,8 @@ function markSubmitted(version: number, id: string, runId: string) {
 defineExpose({ markSubmitted })
 </script>
 <template>
-  <button v-if="workspace.status === 'active'" class="btn btn-ghost" type="button" :disabled="!core" @click="open = true">
-    <OpusIcon name="hermes" /> 帮我拆任务
+  <button v-if="workspace.status === 'active'" class="btn btn-ghost plan-trigger-btn" type="button" :disabled="!core" @click="open = true">
+    <OpusIcon name="hermes" class="plan-trigger-ic" /> 帮我拆任务
   </button>
   <Modal :open="open" wide title="Hermes 拆任务" :description="workspace.name + ' · 第 ' + workspace.generation + ' 代'" @close="closeDraft">
     <div class="plan-draft">
@@ -165,8 +173,10 @@ defineExpose({ markSubmitted })
           <p v-if="block(t)">{{ block(t) }}</p>
           <button class="btn btn-ghost plan-stage" type="button" :disabled="!!block(t)" @click="stage(t)">预填这条任务</button>
         </fieldset>
-        <p>预填不会执行。请在下一步核对节点、目录与模型，再点击「提交任务」。草案仅保留在当前工作区页面。</p>
+        <p v-if="error" role="alert" class="dlg-error">{{ error }}</p>
+        <p>预填不会执行。请在下一步核对节点、目录与模型，再点击「提交任务」。未保存的编辑仅保留在此页面。也可以仅保存整张草案，再逐项审核。</p>
         <div class="plan-actions">
+          <button class="btn btn-primary" type="button" :disabled="!graphWritable" @click="persist">保存整张草案到行动图</button>
           <button class="btn btn-ghost" type="button" @click="clearDraft">丢弃草案并重新填写</button>
         </div>
       </template>
@@ -175,6 +185,24 @@ defineExpose({ markSubmitted })
   </Modal>
 </template>
 <style scoped>
+.plan-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  font-size: calc(12px * var(--fs));
+  font-weight: 560;
+  white-space: nowrap;
+}
+.plan-trigger-ic {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+}
 .plan-draft, .plan-task { display: grid; gap: 10px; min-width: 0; }
 .plan-draft p { margin: 0; color: var(--text-2); line-height: 1.55; overflow-wrap: anywhere; }
 .plan-actions, .plan-deps { display: flex; flex-wrap: wrap; gap: 6px; }

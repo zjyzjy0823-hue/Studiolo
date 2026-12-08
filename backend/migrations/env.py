@@ -3,6 +3,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 from app.database import Base, DATABASE_URL
 from app import models  # noqa: F401
+from app.dev_agent_tools import models as dev_agent_models  # noqa: F401
 from app.dev_inbox import models as dev_inbox_models  # noqa: F401
 from app.dev_workspaces import models as dev_workspace_models  # noqa: F401
 from app.orch import models as orch_models  # noqa: F401

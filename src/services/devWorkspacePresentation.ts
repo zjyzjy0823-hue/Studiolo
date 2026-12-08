@@ -73,6 +73,10 @@ export function checkoutEvidence(checkout: DevCheckout, workspace: DevWorkspace)
 }
 
 const errorMessages: Record<string, string> = {
+  legacy_run_receipt_only: '旧版派工无法核对原请求，请打开原运行回执；不要换请求键重发。',
+  run_idempotency_conflict: '此派工键已用于不同内容。请核对原运行回执，不要换键重发。',
+  graph_revision_conflict: '行动图已改变，请刷新核对后再操作。',
+  action_node_already_bound: '该节点已有派工，请刷新行动图查看原回执。',
   project_definition_conflict: '这个仓库已经登记，名称或配置不同。请使用已有项目。',
   workspace_create_conflict: '这次创建请求与已保存的内容不一致，请刷新后检查。',
   base_required: '请选择一个明确的基线提交。',

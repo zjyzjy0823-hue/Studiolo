@@ -123,7 +123,16 @@ class ProjectOut(_Record):
     allowed_node_ids: list[UUID]
 
 
+class LatestRunSummary(_Output):
+    run_id: UUID
+    stage: str
+    active_node_count: int
+    total_node_count: int
+    updated_at: Annotated[datetime, AfterValidator(aware_utc)]
+
+
 class WorkspaceOut(_Record):
+    latest_run_summary: LatestRunSummary | None = None
     project_id: UUID
     client_key: str
     name: str

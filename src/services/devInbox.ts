@@ -1,12 +1,22 @@
 import { apiRequest } from '../api/client'
 import type { DevWorkspaceCore } from './devWorkspaces'
+import type { DevTicketType } from './devHandoff'
 
 const base = '/api/v1/fleet/dev/inbox/tickets'
-export type TicketStatus = 'pending' | 'resolved'
-export type EventKind = 'note' | 'resolve' | 'reopen'
-export type Summary = { id: string; title: string; source: string; status: TicketStatus; revision: number; createdAt: string }
-export type Ticket = Summary & { description: string }
-export type TicketEvent = { id: string; ticketId: string; kind: EventKind; note: string | null; revision: number; status: TicketStatus; createdAt: string }
+export type TicketStatus = 'pending' | 'active' | 'resolved'
+export type EventKind = 'note' | 'resolve' | 'reopen' | 'start' | 'defer'
+export type TicketSearch = { type?: DevTicketType; label?: string; q?: string }
+export type TicketFields = {type: DevTicketType; labels: string[]; rationale: string}
+export type TicketLink = {
+  workspaceId: string; workspaceName: string; generation: number; actionNodeId: string
+  runId: string; taskId: string; title: string; state: string
+  attempts: Array<{dispatchId: string; checkoutId: string | null; attempt: number; state: string;
+    startedAt: string | null; receiptReceived: boolean; headSha: string | null}>
+}
+type Attribution = { authorKind?: 'user' | 'agent'; authorName?: string }
+export type Summary = Attribution & { id: string; title: string; source: string; status: TicketStatus; revision: number; createdAt: string; type?: DevTicketType; labels?: string[]; number?: number; commentCount?: number; updatedAt?: string }
+export type Ticket = Summary & { description: string; rationale?: string | null; linkedRuns?: TicketLink[] }
+export type TicketEvent = Attribution & { id: string; ticketId: string; kind: EventKind; note: string | null; revision: number; status: TicketStatus; createdAt: string }
 
 function get<T>(core: DevWorkspaceCore, path: string, signal: AbortSignal) {
   return apiRequest<T>(base + path, { signal, cache: 'no-store' }, core.token, core.origin)
@@ -14,17 +24,18 @@ function get<T>(core: DevWorkspaceCore, path: string, signal: AbortSignal) {
 function post<T>(core: DevWorkspaceCore, path: string, body: object, signal: AbortSignal) {
   return apiRequest<T>(base + path, { method: 'POST', body: JSON.stringify(body), signal }, core.token, core.origin)
 }
-export function listTickets(c: DevWorkspaceCore, filter: TicketStatus, cursor: string | null, signal: AbortSignal) {
+export function listTickets(c: DevWorkspaceCore, filter: TicketStatus, cursor: string | null, signal: AbortSignal, search: TicketSearch = {}) {
   const q = new URLSearchParams({ status: filter })
   if (cursor) q.set('cursor', cursor)
-  return get<{ items: Summary[]; nextCursor: string | null }>(c, '?' + q, signal)
+  for (const [k, v] of Object.entries(search)) if (v) q.set(k, v)
+  return get<{ items: Summary[]; nextCursor: string | null; counts?: Record<TicketStatus, number> }>(c, '?' + q, signal)
 }
 export const readTicket = (c: DevWorkspaceCore, id: string, signal: AbortSignal) =>
   get<Ticket>(c, '/' + encodeURIComponent(id), signal)
 export const readEvents = (c: DevWorkspaceCore, id: string, before: number | null, signal: AbortSignal) =>
   get<{ items: TicketEvent[]; nextBefore: number | null }>(c, '/' + encodeURIComponent(id) + '/events' + (before ? '?before=' + before : ''), signal)
-export const createTicket = (c: DevWorkspaceCore, key: string, title: string, description: string, signal: AbortSignal) =>
-  post<Ticket>(c, '', { requestKey: key, title, description }, signal)
+export const createTicket = (c: DevWorkspaceCore, key: string, title: string, description: string, signal: AbortSignal, fields?: TicketFields) =>
+  post<Ticket>(c, '', { requestKey: key, title, description, ...fields }, signal)
 export const changeTicket = (c: DevWorkspaceCore, t: Ticket, key: string, kind: EventKind, note: string, signal: AbortSignal) =>
   post<TicketEvent>(c, '/' + encodeURIComponent(t.id) + '/events', {
     requestKey: key, kind, expectedRevision: t.revision, ...(kind === 'note' ? { note } : {}),

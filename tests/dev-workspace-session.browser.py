@@ -31,7 +31,7 @@ from agent_node.worktree import create_orch_worktree, project_identity
 from app.main import app
 
 
-DIST = Path.cwd() / "dist"
+DIST = Path(os.environ.get("STUDIOLO_QA_WEB_DIST", Path.cwd() / "dist"))
 DEV = "/api/v1/fleet/dev"
 RUNS = "/api/v1/fleet/orch/runs"
 TEXT, ARCHIVE, NEW_TEXT = ("Synthetic Node excerpt, exact attempt", "Synthetic Core retained excerpt",
@@ -237,17 +237,31 @@ async def scenario(base, repo, commit, state):
             page = await browser.new_page(viewport={"width": 1280, "height": 880})
             await init(page)
             await page.goto(f"{base}/dev-workspaces", wait_until="domcontentloaded")
-            await page.get_by_role("button", name=re.compile("^Exact recovery workspace")).click()
+            await page.get_by_role("button", name="进入工作区 Exact recovery workspace", exact=True).click()
             await page.get_by_role("button", name=re.compile("^Read this exact attempt")).click()
             await expect(page.get_by_text(TEXT, exact=True)).to_be_visible()
             deep_link = page.url
             assert f"workspace={chosen['id']}" in deep_link and f"session={op}" in deep_link
             reads_before = len(node.reads)
             await page.reload(wait_until="domcontentloaded")
-            await expect(page.get_by_role("heading", name="Exact recovery workspace", exact=True)).to_be_visible()
+            await expect(page.get_by_role("heading", name="Exact recovery workspace", level=1, exact=True)).to_be_visible()
             await expect(page.get_by_text(TEXT, exact=True)).to_be_visible()
             assert len(node.reads) > reads_before
 
+            # Make the exact attempt fall off the first page: the actual by-ID route must still be used.
+            async def no_list(route):
+                response = await route.fetch()
+                await route.fulfill(response=response, json={"items": [], "nextCursor":"fixture-next"})
+            await page.route("**/sessions?*", no_list)
+            await page.reload(wait_until="domcontentloaded")
+            await expect(page.get_by_text(TEXT, exact=True)).to_be_visible()
+            # Bogus attempt must not silently display this workspace's latest transcript/checkout.
+            await page.goto(deep_link.replace(op, str(uuid4())))
+            await expect(page.get_by_text("找不到这个工作区的指定尝试。不会自动切到另一个会话。", exact=True)).to_be_visible()
+            await expect(page.get_by_text(TEXT, exact=True)).to_have_count(0)
+            await expect(page.get_by_text("本次暂无可核对的工作树回执。")).to_be_visible()
+            await page.goto(deep_link)
+            await expect(page.get_by_text(TEXT, exact=True)).to_be_visible()
             await node.disconnect()
             await expect(page.get_by_text(ARCHIVE, exact=True)).to_be_visible()
             await expect(page.get_by_text("原节点未连接。", exact=True)).to_be_visible()
@@ -257,9 +271,10 @@ async def scenario(base, repo, commit, state):
             await expect(page.get_by_text(NEW_TEXT, exact=True)).to_be_visible()
             assert len(node.reads) > reads_before and set(node.reads) == {op}
 
-            await page.get_by_role("button", name="开启新一代", exact=True).click()
+            await page.get_by_role("button", name="工作区更多操作", exact=True).click()
+            await page.get_by_role("menuitem", name="开启新一代", exact=True).click()
             await page.get_by_role("button", name="确认开启", exact=True).click()
-            await expect(page.get_by_text("期望设置 · 第 2 代", exact=True)).to_be_visible()
+            await expect(page.get_by_role("combobox", name="切换代数").locator('option[value="2"]')).to_have_text(re.compile("当前"))
             await expect(page.get_by_text("这是旧代会话，不再读取节点。", exact=True)).to_be_visible()
             await expect(page.get_by_text(ARCHIVE, exact=True)).to_be_visible()
             reads_before = len(node.reads)

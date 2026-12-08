@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 
 from .. import runtime_mode
-from ..dev_workspaces.service import RegistryError, get_project, get_workspace, require_active_workspace
+from ..dev_workspaces.action_graph import bind_confirmed_node
+from ..dev_workspaces.service import _digest, RegistryError, get_project, get_workspace, require_active_workspace
 from ..models import utcnow
 from ..utils.time import aware_utc
 from .dispatcher import WORKTREE_REJECTIONS, lock_dispatch_visibility
@@ -41,7 +42,10 @@ def _run_by_client_key(db: Session, workspace_id: str, client_run_key: str) -> O
 def create_run(db: Session, workspace_id: str, user_id: int, payload: RunInput) -> tuple[OrchRun, bool]:
     run_id = str(uuid4())
     now = utcnow()
-    values = dict(id=run_id, workspace_id=workspace_id, initiator_user_id=user_id, title=payload.title,
+    # Legacy/non-workspace orchestration keeps its historic replay semantics.
+    # Bound submissions compare the entire canonical body, not just a client key.
+    digest = _digest(payload) if any(t.dev_workspace_id is not None for t in payload.tasks) else None
+    values = dict(create_digest=digest, id=run_id, workspace_id=workspace_id, initiator_user_id=user_id, title=payload.title,
                   client_run_key=payload.client_run_key, project_key=payload.project_key, budget_json=payload.budget,
                   status="queued", created_at=now, updated_at=now, result_json={"reason": "created"},
                   summary_json={"defaultNodeId": payload.default_node_id} if payload.default_node_id else None)
@@ -59,12 +63,21 @@ def create_run(db: Session, workspace_id: str, user_id: int, payload: RunInput) 
             # The unique constraint serializes concurrent requests with the same key.
             existing = _run_by_client_key(db, workspace_id, payload.client_run_key)
             assert existing is not None
+            if existing.create_digest is None:
+                legacy_bound = db.scalar(select(OrchTask.id).where(OrchTask.workspace_id == workspace_id,
+                    OrchTask.run_id == existing.id, OrchTask.dev_workspace_id.is_not(None)).limit(1))
+                if legacy_bound:
+                    # Old rows lack the original unmodified request; never create or silently replay one.
+                    raise RegistryError(409, "legacy_run_receipt_only")
+            if digest != existing.create_digest or (digest and existing.initiator_user_id != user_id):
+                raise RegistryError(409, "run_idempotency_conflict")
             return existing, False
         run = inserted
 
     # Lock multiple development workspaces in canonical order. New and
     # replayed requests share one authoritative execution path per task.
     registered = {}
+    graph_workspaces = {}
     for task in sorted(payload.tasks, key=lambda item: str(item.dev_workspace_id or "")):
         if task.dev_workspace_id is None:
             continue
@@ -80,10 +93,13 @@ def create_run(db: Session, workspace_id: str, user_id: int, payload: RunInput) 
             raise RegistryError(409, "workspace_project_mismatch")
         task_payload["nodeId"] = workspace.desired_node_id
         registered[task.key] = task_payload
+        if task.action_node_id:
+            graph_workspaces[task.key] = workspace
 
     for task in payload.tasks:
+        task_id = str(uuid4())
         db.add(OrchTask(
-            id=str(uuid4()), workspace_id=workspace_id, run_id=run_id, task_key=task.key, title=task.title,
+            id=task_id, workspace_id=workspace_id, run_id=run_id, task_key=task.key, title=task.title,
             depends_on_json=task.depends_on, provider=task.provider, isolation=task.isolation, base_sha=task.base_sha,
             dispatch_mode=("outbox" if task.isolation == "worktree" and runtime_mode.runtime_config.orch_outbox_enabled
                            else None),
@@ -91,6 +107,11 @@ def create_run(db: Session, workspace_id: str, user_id: int, payload: RunInput) 
             workspace_generation=task.workspace_generation,
             payload_json=registered.get(task.key, task.payload), result_json={"reason": "created"},
         ))
+        if task.action_node_id:
+            # Persist the referenced task first (no ORM relationships between the two modules).
+            db.flush()
+            bind_confirmed_node(db, workspace_id, graph_workspaces[task.key], task.graph_revision,
+                                str(task.action_node_id), task, task_id, run_id)
     evaluate_run(db, run)
     enqueue_outbox_ready_tasks(db, run)
     return run, True

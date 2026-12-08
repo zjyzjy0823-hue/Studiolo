@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import runtime_mode
 from app.dev_inbox import service
-from app.dev_inbox.models import Ticket, TicketEvent
+from app.dev_inbox.models import Ticket, TicketCounter, TicketEvent, TicketLabel
 from app.dev_inbox.schemas import AddEvent, NewTicket
 from app.dev_workspaces.service import RegistryError
 from app.models import User
@@ -119,7 +119,7 @@ def test_pg_intake_races_and_pooled_rls(postgres_client, postgres_sessions, monk
         engine = create_engine(db.get_bind().url, pool_size=3)
         actor = db.scalar(select(User.id).where(User.username == "inbox_pg_owner"))
     factory = sessionmaker(engine, expire_on_commit=False)
-    native = NewTicket.model_validate(spec())
+    native = NewTicket.model_validate(spec(labels=["private-tag"]))
     try:
         def raced(fn):
             go = Barrier(2)
@@ -146,6 +146,8 @@ def test_pg_intake_races_and_pooled_rls(postgres_client, postgres_sessions, monk
             with workspace_scope(scope), postgres_sessions() as db:
                 assert db.scalar(select(func.count()).select_from(Ticket)) == count
                 assert db.scalar(select(func.count()).select_from(TicketEvent)) == 2 * count
+                assert db.scalar(select(func.count()).select_from(TicketLabel)) == count
+                assert db.scalar(select(func.count()).select_from(TicketCounter)) == count
         with postgres_sessions() as db:
             assert db.scalar(select(func.count()).select_from(Ticket)) == 0
         with workspace_scope(tenant), postgres_sessions() as db:

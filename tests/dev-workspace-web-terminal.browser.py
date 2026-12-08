@@ -110,6 +110,7 @@ async def init_browser(browser, base, token, link, *, mobile=False):
     page.on("websocket", socket_opened)
     await page.goto(link, wait_until="domcontentloaded")
     await expect(page.get_by_text(fixture["TEXT"], exact=True)).to_be_visible()
+    await page.get_by_role("button", name="受控终端", exact=True).click()
     panel = page.get_by_role("region", name="工作区 Web 终端")
     await expect(panel.get_by_role("heading", name="工作区终端")).to_be_visible()
     return page, panel, commands, errors
@@ -227,6 +228,7 @@ async def scenario(base, repo, commit, state):
             # On a fresh browser transport, no writes or retakes are replayed.
             acquire_count = sum(frame["type"] == ACQUIRE for frame in sent_b)
             await b.reload(wait_until="domcontentloaded")
+            await b.get_by_role("button", name="受控终端", exact=True).click()
             await expect(take_b).to_be_enabled()
             assert sum(frame["type"] == ACQUIRE for frame in sent_b) == acquire_count
             await take_b.click()
@@ -248,11 +250,15 @@ async def scenario(base, repo, commit, state):
             assert sum(x.get("body", {}).get("action") == "open" for x in [*sent_a, *sent_b]) == 1
             await line(pa, "printf 'NEW:%s\\n' 'explicit'", "NEW:explicit")
             assert not any("NEW:" in x.get("data", "") for x in await terminal_wire(b))
+            await a.get_by_role("button", name="对应会话", exact=True).click()
             await a.get_by_role("button", name="只看 Core 历史").click()
+            await a.get_by_role("button", name="受控终端", exact=True).click()
             await expect(pa.get_by_text("历史会话只读，不能取得终端控制。")).to_be_visible()
             await expect(pa.get_by_role("log", name="工作区终端输出")).to_have_count(0)
             assert node.delivered.empty()
+            await b.get_by_role("button", name="对应会话", exact=True).click()
             await b.get_by_role("button", name="只看 Core 历史").click()
+            await b.get_by_role("button", name="受控终端", exact=True).click()
             await expect(pb.get_by_text("历史会话只读，不能取得终端控制。")).to_be_visible()
             assert not await pb.get_by_role("textbox", name="工作区终端输入").count()
             assert not errors_a and not errors_b, [*errors_a, *errors_b]
