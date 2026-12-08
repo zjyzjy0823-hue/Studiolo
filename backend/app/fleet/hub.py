@@ -138,6 +138,7 @@ ALLOWED_NODE_EVENTS = frozenset({
     "HermesMediaResult",
     "SessionReplayResult",
     "WorkspaceControlResult",
+    "WorkspacePlanDraftResult",
     "OrchDispatchResult",
 })
 
@@ -196,7 +197,7 @@ class FleetRelayHub:
         self._seen_requests: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
         self._forwarding_requests: dict[tuple[str, str, str], asyncio.Future[bool]] = {}
         # Core REST -> AgentNode 同步 RPC 挂起表（纯内存，不落盘）
-        self._pending_rpcs: dict[str, tuple[ConnectedNode, asyncio.Future[dict[str, Any]]]] = {}
+        self._pending_rpcs: dict[str, tuple[ConnectedNode, asyncio.Future[dict[str, Any]], str | None]] = {}
 
     async def register_node(self, conn: ConnectedNode) -> None:
         async with self._lock:
@@ -222,7 +223,7 @@ class FleetRelayHub:
     def _discard_node_rpcs(self, connection: ConnectedNode) -> None:
         # Caller holds _lock. A replacement socket is a distinct RPC owner,
         # even when it authenticated as the same registered device.
-        for rpc_id, (owner, future) in list(self._pending_rpcs.items()):
+        for rpc_id, (owner, future, _) in list(self._pending_rpcs.items()):
             if owner is connection:
                 self._pending_rpcs.pop(rpc_id)
                 if not future.done():
@@ -429,6 +430,7 @@ class FleetRelayHub:
         timeout: float = 10.0,
         required_capability: str | None = None,
         expected_connection: ConnectedNode | None = None,
+        expected_result_type: str | None = None,
     ) -> dict[str, Any]:
         """向工作区内目标在线 AgentNode 发送一次性控制 RPC 并等待回执。"""
         node = await self.get_online_node(workspace_id, node_id)
@@ -448,12 +450,14 @@ class FleetRelayHub:
                 state, _ = node.workspace_route(frame.get("provider", ""))
                 if state != "ready":
                     return {"ok": False, "code": f"host_{state}"}
+            if frame.get("type") == "workspace.plan_draft" and "hermes" not in node.live_route_providers:
+                return {"ok": False, "code": "isolation_unsupported"}
             if required_capability is not None and required_capability not in node.live_adapter_capabilities.get(
                 frame.get("provider"), frozenset(),
             ):
                 return {"ok": False, "code": "isolation_unsupported"}
             fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-            self._pending_rpcs[rpc_id] = (node, fut)
+            self._pending_rpcs[rpc_id] = (node, fut, expected_result_type)
 
         outbound = {**frame, "_rpcId": rpc_id}
         try:
@@ -473,13 +477,18 @@ class FleetRelayHub:
 
     async def resolve_node_rpc(
         self, workspace_id: str, node_id: str, rpc_id: str, payload: dict[str, Any], *, websocket: WebSocket,
+        result_type: str | None = None,
     ) -> bool:
         """收到节点回执时唤醒等待中的 Core REST 调用。"""
         async with self._lock:
             entry = self._pending_rpcs.get(rpc_id)
             if entry is None:
                 return False
-            owner, fut = entry
+            owner, fut, expected_type = entry
+            if expected_type is not None and result_type != expected_type:
+                return False
+            if result_type == "WorkspacePlanDraftResult" and expected_type != result_type:
+                return False  # A draft reply can never complete an unrelated command.
             if self._nodes.get((workspace_id, node_id)) is not owner or owner.websocket is not websocket:
                 return False
             self._pending_rpcs.pop(rpc_id, None)

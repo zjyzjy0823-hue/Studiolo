@@ -13,6 +13,7 @@
     "advertiseUrls": []
   },
   "hermes": { "transport": "ws" },
+  "hermesPlanner": { "enabled": false, "profileHome": "" },
   "hermesMedia": {
     "baseUrl": "",
     "tokenFile": "",

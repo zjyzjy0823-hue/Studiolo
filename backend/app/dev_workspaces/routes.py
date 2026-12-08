@@ -15,7 +15,7 @@ from ..runtime_mode import require_core_mode
 from ..security import current_user, node_from_token
 from ..tenancy import apply_workspace_scope, workspace_scope
 from ..workspaces import get_personal_workspace
-from . import service, session_recovery as recovery
+from . import plan_drafts as planner, service, session_recovery as recovery
 from .control_plane import ClaimInput, workspace_control
 from .schemas import (
     ArchiveInput, CheckoutList, CheckoutOut, ExecutionHostList, ExecutionHostOut, ProjectInput, ProjectList, ProjectOut,
@@ -125,6 +125,41 @@ def list_workspaces(
 def read_workspace(dev_workspace_id: UUID, user: User = Depends(current_user), db: Session = Depends(get_db)):
     with _tenant(db, user) as tenant:
         return WorkspaceOut.model_validate(service.get_workspace(db, tenant, str(dev_workspace_id)))
+
+
+@router.post("/workspaces/{dev_workspace_id}/plan-drafts", response_model=planner.Draft)
+async def draft_workspace_plan(
+    dev_workspace_id: UUID, payload: planner.Goal, response: Response,
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+
+    def resolve():
+        try:
+            with _tenant(db, user) as tenant:
+                return planner.binding(db, tenant, str(dev_workspace_id))
+        finally:
+            db.close()  # Never hold a transaction during model inference.
+
+    try:
+        target = await run_in_threadpool(resolve)
+        goal = planner.sanitize_goal(payload.goal)
+        with planner.single_flight(target):
+            connection = await fleet_hub.get_online_node(target.tenant, target.node_id)
+            allowed = planner.candidates(connection)
+            reply = await fleet_hub.call_node_rpc(target.tenant, target.node_id, {
+                "type": "workspace.plan_draft", "provider": "hermes", "goal": goal, "candidates": allowed,
+            }, expected_connection=connection, expected_result_type="WorkspacePlanDraftResult",
+                required_capability=planner.CAPABILITY, timeout=planner.TIMEOUT_SECONDS)
+            if await run_in_threadpool(resolve) != target:
+                raise service.RegistryError(409, "workspace_changed")
+            if await fleet_hub.get_online_node(target.tenant, target.node_id) is not connection:
+                raise service.RegistryError(503, "planner_unavailable")
+            # Heartbeat reports can change even on the same authenticated connection.
+            current = planner.candidates(connection)
+            return planner.parse_reply(reply, [item for item in allowed if item in current])
+    except service.RegistryError as exc:
+        raise HTTPException(exc.status_code, detail=exc.code) from exc
 
 
 @router.get("/workspaces/{dev_workspace_id}/checkouts", response_model=CheckoutList)

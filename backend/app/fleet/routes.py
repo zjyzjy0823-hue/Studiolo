@@ -812,10 +812,10 @@ async def fleet_node_ws(websocket: WebSocket):
                     db.commit()
                 continue
 
-            if evt_type == "OrchDispatchResult":
+            if evt_type in ("OrchDispatchResult", "WorkspacePlanDraftResult"):
                 rpc_id = str(frame.get("_rpcId") or "").strip()
                 if rpc_id:
-                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, frame, websocket=websocket)
+                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, frame, websocket=websocket, result_type=evt_type)
                 continue
 
             if evt_type in ("CronRpcResult", "SubscriptionQuotaResult", "HermesMediaResult", "SessionReplayResult",
@@ -823,7 +823,7 @@ async def fleet_node_ws(websocket: WebSocket):
                 rpc_id = str(frame.get("_rpcId") or "").strip()
                 payload = frame.get("result") if evt_type in ("SessionReplayResult", "WorkspaceControlResult") else frame
                 if rpc_id and isinstance(payload, dict):
-                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, payload, websocket=websocket)
+                    await fleet_hub.resolve_node_rpc(workspace_id, node_id, rpc_id, payload, websocket=websocket, result_type=evt_type)
                 continue
 
             if evt_type == "TokenUsage" or (evt_type == "Completed" and isinstance(frame.get("usage"), dict)):

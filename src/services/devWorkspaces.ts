@@ -1,4 +1,5 @@
 import { apiRequest } from '../api/client'
+import { checkedPlan } from './devPlanDraft'
 import type { BoundWorkspaceRunInput } from './devWorkspaceRun'
 import type { OrchRun, OrchRunDetail } from './orch'
 
@@ -113,6 +114,10 @@ export function listDevWorkspaces(
 
 export function getDevWorkspace(core: DevWorkspaceCore, workspaceId: string, signal?: AbortSignal) {
   return apiRequest<DevWorkspace>(`${base}/workspaces/${encodeURIComponent(workspaceId)}`, { signal }, core.token, core.origin)
+}
+
+export async function generateDevPlanDraft(core: DevWorkspaceCore, workspaceId: string, goal: string, signal?: AbortSignal) {
+  return checkedPlan(await post<unknown>(core, `/workspaces/${encodeURIComponent(workspaceId)}/plan-drafts`, { goal: goal.trim() }, signal))
 }
 
 export function createDevWorkspace(core: DevWorkspaceCore, data: NewWorkspace, signal?: AbortSignal) {

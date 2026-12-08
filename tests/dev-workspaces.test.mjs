@@ -104,7 +104,7 @@ test('运行阶段以本代有效回执为准，不把 Core 入队、工作树�
 })
 
 test('真实前端请求契约：Core 鉴权、分页、续代、归档与已绑定运行', async () => {
-  const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null } })
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, hmr: false, watch: null } })
   const original = globalThis.fetch
   const called = []
   globalThis.fetch = async (url, init) => {
@@ -163,7 +163,7 @@ test('桌面导航、移动菜单和直接访问使用同一个真实页面', ()
 })
 
 test('会话恢复只携带已登记 attempt 和代数，不让客户端传入模型、目录或节点', async () => {
-  const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null } })
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, hmr: false, watch: null } })
   const original = globalThis.fetch
   const called = []
   globalThis.fetch = async (url, init) => {
@@ -241,4 +241,77 @@ test('受控终端事件须完整身份与登记终端 ID；过期或无效租�
   assert.equal(workspaceLeaseRemaining('invalid', now), 0)
   assert.equal(workspaceLeaseRemaining(new Date(now - 1).toISOString(), now), 0)
   assert.equal(workspaceLeaseRemaining(new Date(now + 60_000).toISOString(), now), 30_000)
+})
+
+test('Hermes 草案是只含目标的独立请求；保留依赖与空推荐，不走运行端点', async () => {
+  const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, hmr: false, watch: null } })
+  const before = globalThis.fetch
+  const calls = []
+  const proposal = { id: 'prepare', title: '准备', description: '检查输入',
+    dependsOn: [], acceptanceCriteria: ['输入存在'], recommendation: { nodeId: null, provider: null, model: null } }
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push([new URL(url), init])
+      return Response.json({ tasks: [proposal, { ...proposal, id: 'verify', dependsOn: ['prepare'] }] })
+    }
+    const { generateDevPlanDraft } = await vite.ssrLoadModule('/src/services/devWorkspaces.ts')
+    const abort = new AbortController()
+    const tasks = await generateDevPlanDraft({ origin: 'https://core.example.test', token: 'test-token' },
+      'isolated/ws', '  拆分目标  ', abort.signal)
+    assert.deepEqual(tasks.map(t => t.dependsOn), [[], ['prepare']])
+    assert.deepEqual(tasks[0].recommendation, { nodeId: null, provider: null, model: null })
+    assert.equal(calls.length, 1)
+    const [url, init] = calls[0]
+    assert.equal(url.pathname, '/api/v1/fleet/dev/workspaces/isolated%2Fws/plan-drafts')
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(JSON.parse(init.body), { goal: '拆分目标' })
+    assert.equal(init.headers.Authorization, 'Bearer test-token')
+    assert.equal(init.signal, abort.signal)
+  } finally {
+    globalThis.fetch = before
+    await vite.close()
+  }
+})
+
+test('草案必须整体有效；按用户编辑的内容预填，不自动解锁依赖、不换执行目标', async () => {
+  const { checkedPlan, stageBlock, taskPrompt, validPlanDependencies } = await import('../src/services/devPlanDraft.ts')
+  const base = { id: 'first', title: '标题', description: '原任务', dependsOn: [], acceptanceCriteria: ['原标准'],
+    recommendation: { nodeId: null, provider: null, model: null } }
+  const after = { ...base, id: 'second', dependsOn: ['first'] }
+  const tasks = checkedPlan({ tasks: [base, after] })
+  tasks[0].description = '修订要求'
+  tasks[0].acceptanceCriteria = ['验收一', '验收二']
+  tasks.reverse()
+  assert.equal(validPlanDependencies(tasks), true)
+  assert.match(stageBlock(tasks[0], tasks, 'chosen'), /前置/)
+  assert.equal(stageBlock(tasks[1], tasks, 'chosen'), '')
+  assert.equal(taskPrompt(tasks[1]), '修订要求\n\n验收标准：\n- 验收一\n- 验收二')
+  for (const invalid of [
+    [], [base, base], [{ ...base, id: 'constructor' }], [base, { ...after, dependsOn: ['ghost'] }], [{ ...base, dependsOn: ['first'] }],
+    [base, { ...after, dependsOn: ['first', 'first'] }],
+    [{ ...base, dependsOn: ['second'] }, after], [base, { ...after, acceptanceCriteria: [] }],
+    [base, { ...after, recommendation: { nodeId: null, provider: 'opencode', model: null } }],
+    [base, { ...after, recommendation: { nodeId: null, provider: null } }],
+  ]) assert.throws(() => checkedPlan({ tasks: invalid }), /草案格式无效/)
+  assert.match(stageBlock({ ...base, acceptanceCriteria: [''] }, [base], 'chosen'), /验收标准/)
+  for (const recommendation of [
+    { nodeId: 'other', provider: 'opencode', model: null }, { nodeId: 'chosen', provider: 'other', model: null },
+  ]) assert.match(stageBlock({ ...base, recommendation }, [base], 'chosen'), /不会改投/)
+})
+
+test('同一草案项跨编辑、重排和关闭表单重用派工键；不确定结果仅允许原样重试', async () => {
+  const { draftItemKeys, draftAttempts } = await import('../src/services/devPlanDraft.ts')
+  let issued = 0
+  const keys = draftItemKeys(() => 'fixture-' + ++issued)
+  const receipt = draftAttempts()
+  const first = keys.forTask('prepare')
+  const body = { clientRunKey: first, tasks: [{ title: '原任务', model: 'original', prompt: '原要求' }] }
+  receipt.bind(body)
+  assert.notEqual(first, keys.forTask('another'))
+  assert.equal(keys.forTask('prepare'), first)
+  assert.throws(() => receipt.bind({ ...body, tasks: [{ title: '编辑后', model: 'different', prompt: '新要求' }] }), /恢复上次提交内容/)
+  assert.deepEqual(receipt.previous(first), body)
+  assert.doesNotThrow(() => receipt.bind(receipt.previous(first)))
+  keys.clear()
+  assert.notEqual(keys.forTask('prepare'), first) // explicitly discarded and regenerated
 })

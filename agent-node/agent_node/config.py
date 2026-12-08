@@ -51,6 +51,9 @@ class NodeConfig:
     core_ingest_interval_seconds: int = 30
     orch_dispatch_enabled: bool = False
 
+    # A separately provisioned, local-only Hermes profile. Never sent to Core.
+    hermes_planner_home: Path | None = field(default=None, repr=False)
+
     @property
     def ws_url(self) -> str:
         parts = urlsplit(self.core_url)
@@ -198,6 +201,24 @@ def load_alist_config(raw: Any, env: dict[str, str]) -> PublishConfig | None:
     )
 
 
+def load_hermes_planner_home(raw: Any, roots: tuple[Path, ...]) -> Path | None:
+    # A broken optional profile must not interrupt ordinary chat, Node startup or updates.
+    if not isinstance(raw, dict) or raw.get("enabled") is not True or set(raw) != {"enabled", "profileHome"}:
+        return None
+    home = raw.get("profileHome")
+    if not isinstance(home, str) or not home or "\x00" in home:
+        return None
+    path = Path(home)
+    if not path.is_absolute() or path.name != "studiolo-planner":
+        return None
+    try:
+        if (path.resolve() != path or any(path.is_relative_to(root) or root.is_relative_to(path) for root in roots)):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path
+
+
 def load_node_config(config_path: str | Path | None = None, environ: dict[str, str] | None = None) -> NodeConfig:
     env = dict(os.environ if environ is None else environ)
     raw: dict[str, Any] = {}
@@ -248,6 +269,7 @@ def load_node_config(config_path: str | Path | None = None, environ: dict[str, s
         providers=providers,
         hermes_media=load_hermes_media_config(raw.get("hermesMedia") or {}, env),
         alist=load_alist_config(raw.get("alist"), env),
+        hermes_planner_home=load_hermes_planner_home(raw.get("hermesPlanner"), roots),
         core_ingest_enabled=(
             bool(raw.get("coreIngestEnabled", NodeConfig.core_ingest_enabled))
             if ingest_override is None else ingest_override.strip().lower() in {"1", "true"}

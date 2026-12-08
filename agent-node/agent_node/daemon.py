@@ -42,6 +42,7 @@ from .hermes_media import CAPABILITY as HERMES_MEDIA_CAPABILITY, MediaError, rel
 from .orch import DISPATCH_V2, WORKTREE_V1, OrchDispatcher, StartPrompt
 from .terminal_session import TerminalManager
 from .workspace_control import ATTACH_V1, CONTROL_V1, PRIVATE_OUTPUT_V1, WorkspaceTerminalControl
+from .workspace_planner import CAPABILITY as PLAN_V1, RESULT as PLAN_RESULT, WorkspacePlanner, uuid_text as planner_uuid
 from .port_preview import PortPreviewManager
 from .session_events import (
     DEFAULT_WINDOW_MESSAGES,
@@ -415,6 +416,8 @@ class AgentNodeDaemon:
         self._command_db = (staging_dir or Path.home() / ".studiolo" / "agent-node") / "chat-commands.sqlite3"
         self._project_permissions_file = self._command_db.with_name("project-permissions.json")
         self._project_permissions = self._load_project_permissions()
+        self.workspace_planner = WorkspacePlanner(config)
+        self._planner_connection: tuple[Any, str] | None = None
         self._adapter_capabilities: dict[str, tuple[str, ...]] = {}
         self._alist_publisher: LinkPublisher | None = (
             LinkPublisher(config.alist) if config.alist is not None else None
@@ -887,8 +890,10 @@ class AgentNodeDaemon:
                     "version": p.version,
                     "status": p.status,
                     "capabilities": [
-                        *p.capabilities,
+                        *(cap for cap in p.capabilities if cap != PLAN_V1),
                         "project-permissions",
+                        *([PLAN_V1] if name == "hermes" and p.provider == "hermes" and p.status == "ready"
+                           and await self.workspace_planner.available() else []),
                         *([WORKTREE_V1, DISPATCH_V2] if self.config.orch_dispatch_enabled and self._supports_orch_worktree(name) else []),
                         *([CONTROL_V1, ATTACH_V1, PRIVATE_OUTPUT_V1] if self.config.orch_dispatch_enabled and self._supports_orch_worktree(name)
                            and self._session_event_log is not None else []),
@@ -1429,6 +1434,18 @@ class AgentNodeDaemon:
         self, ws: Any, frame: dict[str, Any], *, node_id: str | None = None, _orch_prompt: bool = False,
     ) -> None:
         cmd = str(frame.get("type") or "")
+        if cmd == "workspace.plan_draft":
+            # Internal, authenticated Core channel only. Never relay to client sockets or the chat event log.
+            rpc_id = frame.get("_rpcId")
+            if (not self._planner_connection or self._planner_connection[0] is not ws
+                    or self._planner_connection[1] != node_id or not planner_uuid(rpc_id)
+                    or "_clientConnId" in frame or "requestId" in frame):
+                return
+            result = await self.workspace_planner.draft(frame, node_id)
+            async with self._send_lock:
+                if self._planner_connection and self._planner_connection[0] is ws:
+                    await ws.send(json.dumps({"type": PLAN_RESULT, "_rpcId": rpc_id, "result": result}, ensure_ascii=False))
+            return
         if ws is not None and cmd not in ("orch.session.read", "workspace.control.probe", "workspace.control.action"):
             self._ws = ws
         req_id = frame.get("requestId")
@@ -2826,6 +2843,8 @@ class AgentNodeDaemon:
             self.workspace_terminal_control.connect(
                 ws, ready.get("nodeId"), ready.get("controlConnectionId"), ready.get("serverCapabilities"),
             )
+            if planner_uuid(ready.get("nodeId")):
+                self._planner_connection = (ws, ready["nodeId"])
             if ready.get("nodeId"):
                 self._command_scope = sha256(f"{self.config.core_url}\n{ready['nodeId']}".encode()).hexdigest()
 
@@ -2863,6 +2882,7 @@ class AgentNodeDaemon:
                     bg_tasks.add(task)
                     task.add_done_callback(bg_tasks.discard)
             finally:
+                self._planner_connection = None
                 self.workspace_terminal_control.disconnect(ws)
                 if self._ws is ws:
                     self._ws = None
