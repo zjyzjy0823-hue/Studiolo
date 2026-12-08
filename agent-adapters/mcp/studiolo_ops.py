@@ -45,6 +45,7 @@ _ENUMS = {
     "version_source": {"loopback_http", "managed_process", "unknown"},
     "health": {"healthy", "unhealthy", "unknown", "not_applicable"},
     "heartbeat": {"fresh", "stale", "unknown", "not_applicable"},
+    "core_link": {"loopback_connected", "unknown", "not_applicable"},
 }
 # Unknown vendor text is reduced to one fixed code, never returned verbatim.
 _CHECK_CODES = frozenset({

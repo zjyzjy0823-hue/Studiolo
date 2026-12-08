@@ -74,13 +74,13 @@ def _write(result, as_json):
     if "component" in result:
         rows = {result["component"]: result}
     for name, row in rows.items():
-        print(f"{name.upper()}: {row.get('launch_state', '')}  "
+        print(f"{name.upper()}: {row.get('launch_state', '')}  布局={row.get('layout') or '未知'}  "
               f"运行版本={row.get('runtime_version') or '未知'}  运行提交={row.get('runtime_revision') or '未知'}")
         print(f"  磁盘提交（不等于运行提交）={row.get('checkout_revision') or '未知'}")
         if name == "core":
             print(f"  数据库修订={row.get('database_revision') or '未知'}")
         elif "heartbeat" in row:
-            print("  心跳=" + row["heartbeat"])
+            print("  心跳=" + row["heartbeat"] + "  本机 Core 连接=" + row.get("core_link", "unknown"))
     for key in ("blockers", "warnings"):
         if result.get(key):
             print(("未通过：" if key == "blockers" else "提示：") + ", ".join(result[key]))

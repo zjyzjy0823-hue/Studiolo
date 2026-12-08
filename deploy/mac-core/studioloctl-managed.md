@@ -17,6 +17,14 @@ studioloctl rollback --target core
 
 **预演不是绿灯。** 它只检查运行证据及静态发布约束，不会暂停接单、写数据库、读取备份密码或执行切换。通过后还须实际取得 Node 的持续空闲证明和可恢复备份；证据不足会停止。运维 MCP 只报告状态与预演。不要设置可远程执行的运维 shell。
 
+## 现有 Mac 的只读诊断
+
+`status` 和 `doctor` 也能识别已注册的旧 `ai.riri.studiolo-core` / `ai.riri.studiolo-agent-node` LaunchAgent，以及 `~/Projects/Nexa-LumaDock`、`~/Projects/Studiolo` 下的受支持运行位置。查询使用 launchd、进程工作目录及受进程归属校验的本机健康接口。磁盘 Git 提交**不等于运行提交**；未发布独立版本号的 Node 不会借用 Core 版本。对旧 Core 的通配监听只允许读取本机健康结果，不视为满足托管升级要求。
+
+Node 的 `core_link: loopback_connected` 说明两端进程之间存在相互对应的本机 TCP 连接，**不是应用心跳**。没有明确配置旧版只读观察器时，心跳与数据库修订可显示未知，不会借用生产应用、超级用户、备份账号或 Node 密钥。`doctor` 在这些证据不足时退出非零。任何受识别的旧部署都仍会拒绝 `upgrade --dry-run` 和实际由此 CLI 升级；不会自动接管或改配置。
+
+旧安装可由运维人员单独选择启用观察器。仅当确定本机使用对应数据库和唯一有效 Node 时，在 `~/.studiolo/ctl-legacy-observer/`（0700）准备 `profile.json` 和专用 `pgpass`（均 0600、不可为链接）。清单仅包含 `node_id`（原已注册 UUID）、`bin_dir`（受支持的版本化 Homebrew 路径，或用户 Applications 下版本化 Postgres.app 的 bin）、`port`、`database`、`user`。连接固定为本机回环。角色仅需连接、所需 schema 使用权，以及对 `alembic_version.version_num` 和 `agent_nodes` 的 `id/runtime_status/last_seen_at/revoked_at` 的只读权限，不授予 token 列权限。CLI 会拒用高权限、带有角色成员关系或写权限等不合格的账号；缺少这些读取权限或无法唯一确定节点，都只会报告未知。不要为了使诊断变绿而另行放宽 RLS。该清单不会被托管执行流程接受，不能用作接管或升级批准。
+
 ## 人工接管时需要准备的东西
 
 备份并验证旧系统后，选择维护窗口，独立确认现有 Node 和 provider 没有在执行工作，再迁移 launchd 配置。**此版本不会帮你中止旧任务、首次停机、迁移身份、部署依赖、填凭据或删除旧 checkout。** 原始 Node token、工作区配置、密钥、数据库、日志及 blob 路径全部保存在发布副本外。没有可靠的维护窗口或恢复演练时保留旧部署。

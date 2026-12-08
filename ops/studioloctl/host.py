@@ -20,6 +20,7 @@ import time
 
 
 LABEL = {"core": "com.studiolo.core", "node": "com.studiolo.agent-node"}
+LEGACY_LABEL = {"core": "ai.riri.studiolo-core", "node": "ai.riri.studiolo-agent-node"}
 SUBDIR = {"core": "backend", "node": "agent-node"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 NUM = r"(?:0|[1-9][0-9]{0,8})"
@@ -81,6 +82,7 @@ class NativeProbes:
         self.platform = sys.platform
         self.home = None
         self._db = _MISSING
+        self._legacy_db = _MISSING
         self._expected = {}
         self._listeners = {}
         if self.platform == "darwin":
@@ -145,6 +147,43 @@ class NativeProbes:
             return None
         return result
 
+    def legacy_job(self, label, path):
+        if label not in LEGACY_LABEL.values():
+            return None
+        before = _private_launch_file(path, self.home)
+        if not before:
+            return None
+        value = self._capture(["/usr/bin/plutil", "-extract", "Label", "raw", "-o", "-", str(path)])
+        if not value or value.rstrip("\n") != label:
+            return None
+        # Only top-level path/state/pid; nested environment and arguments are never copied.
+        project = r'/^\t(path|state|pid) = / { print }'
+        try:
+            with subprocess.Popen(
+                ["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=self._env, cwd="/",
+            ) as producer:
+                try:
+                    filtered = self._capture(["/usr/bin/awk", project], stdin=producer.stdout, limit=4096)
+                    producer.stdout.close()
+                    if producer.wait(timeout=2) != 0 or not filtered:
+                        return None
+                finally:
+                    if producer.poll() is None:
+                        producer.kill()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if _private_launch_file(path, self.home) != before:
+            return None
+        result = {}
+        for line in filtered.splitlines():
+            key, sep, value = line.lstrip("\t").partition(" = ")
+            if not sep or key not in ("state", "pid", "path") or key in result:
+                return None
+            result[key] = value
+        return result
+
     def plist(self, path, component):
         before = _private_launch_file(path, self.home)
         if not before:
@@ -191,6 +230,34 @@ class NativeProbes:
         if valid:
             self._listeners[(host, port)] = pid
         return valid
+
+    def legacy_listener(self, pid):
+        # Wildcard listen is acceptable only for reading an attributed local
+        # health response. Keep the managed listener check above unchanged.
+        port = 8000
+        text = self._capture(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
+                              "-i4TCP:8000", "-sTCP:LISTEN", "-Fn"])
+        lines = (text or "").splitlines()
+        valid = [s for s in lines if s.startswith("p")] == [f"p{pid}"] and {
+            s for s in lines if s.startswith("n")} in ({"n127.0.0.1:8000"}, {"n*:8000"}, {"n0.0.0.0:8000"})
+        if valid:
+            self._listeners[("127.0.0.1", port)] = pid
+        return valid
+
+    def legacy_core_link(self, node_pid, core_pid):
+        # A matching pair of established loopback sockets proves a transport,
+        # not a fresh application heartbeat or that the gateway can drain.
+        def sockets(pid):
+            result = self._capture(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
+                                    "-i4TCP:8000", "-sTCP:ESTABLISHED", "-Fn"])
+            lines = (result or "").splitlines()
+            if [s for s in lines if s.startswith("p")] != [f"p{pid}"]:
+                return set()
+            return {s[1:] for s in lines if re.fullmatch(
+                r"n127\.0\.0\.1:[1-9][0-9]{0,4}->127\.0\.0\.1:[1-9][0-9]{0,4}", s)}
+        node, core = sockets(node_pid), sockets(core_pid)
+        return any(dst == "127.0.0.1:8000" and f"{dst}->{src}" in core
+                   for src, dst in (pair.split("->") for pair in node))
 
     def _accepted(self, pid, host, port, peer_port):
         # A listener is not exclusive proof (SO_REUSEPORT). Confirm the actual
@@ -292,6 +359,12 @@ class NativeProbes:
         except (OSError, ValueError):
             return None
 
+    def legacy_db_observation(self):
+        from .legacy import observer
+        if self._legacy_db is _MISSING:
+            self._legacy_db = observer(self.home)
+        return self._legacy_db
+
     def managed_revision(self, component):
         from . import upgrade
         return upgrade.managed_revision(component)
@@ -387,7 +460,91 @@ def _empty(component):
             "runtime_version": None, "runtime_revision": None, "version_source": "unknown",
             "health": "unknown" if component == "core" else "not_applicable",
             "database_revision": None, "heartbeat": "unknown" if component == "node" else "not_applicable",
+            "core_link": "unknown" if component == "node" else "not_applicable",
             "blockers": [], "warnings": []}
+
+
+def _legacy_status(component, p, r):
+    """Observe the historical user jobs without qualifying them for any mutation."""
+    label = LEGACY_LABEL[component]
+    path = p.home / "Library/LaunchAgents" / (label + ".plist")
+    job = p.legacy_job(label, path) if hasattr(p, "legacy_job") else None
+
+    def blocked(reason):
+        r["blockers"].append(reason)
+        return r
+
+    if not isinstance(job, dict):
+        return blocked("unrecognized_launch_profile")
+    if job.get("path") != str(path):
+        return blocked("launch_profile_mismatch")
+    r["layout"] = "legacy"
+    r["warnings"].append("legacy_layout_not_managed")
+    pid = _pid(job, path)
+    if pid is None:
+        if job.get("state") in ("not running", "waiting", "exited", "spawn scheduled"):
+            r["launch_state"] = "stopped"
+            return blocked("service_stopped")
+        return blocked("launch_state_unverified")
+    observed = p.process_cwd(pid)
+    roots = tuple(p.home / "Projects" / name for name in ("Nexa-LumaDock", "Studiolo"))
+    root = next((base for base in roots if observed == base / SUBDIR[component]
+                 or (component == "core" and observed == base)), None)
+    if root is None or observed.resolve(strict=True) != observed:
+        return blocked("process_directory_mismatch")
+    checkout = p.checkout_revision(root / SUBDIR[component])
+    version, link = None, "unknown"
+    db = None
+    if component == "core":
+        if not p.legacy_listener(pid):
+            return blocked("loopback_listener_unverified")
+        health = p.health("127.0.0.1", 8000)
+        if not isinstance(health, dict):
+            r["health"] = "unhealthy"
+            return blocked("core_health_unavailable")
+        version = _match(health.get("version"), VERSION)
+        if not p.legacy_listener(pid):
+            return blocked("loopback_listener_unverified")
+        db = p.legacy_db_observation()
+    else:
+        core_label = LEGACY_LABEL["core"]
+        core_path = p.home / "Library/LaunchAgents" / (core_label + ".plist")
+        core_pid = _pid(p.legacy_job(core_label, core_path), core_path)
+        if core_pid is not None:
+            core_cwd = p.process_cwd(core_pid)
+            if (core_cwd in (root, root / "backend") and core_cwd.resolve(strict=True) == core_cwd
+                    and p.legacy_listener(core_pid)
+                    and p.legacy_core_link(pid, core_pid)
+                    and _pid(p.legacy_job(core_label, core_path), core_path) == core_pid
+                    and p.process_cwd(core_pid) == core_cwd):
+                link = "loopback_connected"
+                # A designated observer alone does not identify this running Node.
+                # Require same-checkout local peer and recheck both processes.
+                db = p.legacy_db_observation()
+                if (_pid(p.legacy_job(core_label, core_path), core_path) != core_pid
+                        or p.process_cwd(core_pid) != core_cwd):
+                    db, link = None, "unknown"
+    if _pid(p.legacy_job(label, path), path) != pid or p.process_cwd(pid) != observed:
+        return blocked("service_changed_during_probe")
+    r.update(launch_state="running", pid=pid, checkout_revision=_match(checkout, SHA))
+    if component == "core":
+        r["health"] = "healthy"
+        if version:
+            r.update(runtime_version=version, version_source="loopback_http")
+        r["database_revision"] = _match(db.get("revision"), ALEMBIC) if isinstance(db, dict) else None
+        if r["database_revision"] is None:
+            r["warnings"].append("database_revision_unavailable")
+    else:
+        r["core_link"] = link
+        r["heartbeat"] = _observed_heartbeat(db, datetime.now(timezone.utc))
+        if r["heartbeat"] == "unknown":
+            r["warnings"].append("node_heartbeat_unknown")
+        elif r["heartbeat"] == "stale":
+            return blocked("node_heartbeat_stale")
+    if version is None:
+        r["warnings"].append("running_version_unavailable")
+    r["ok"] = True
+    return r
 
 
 def component_status(component, *, probes=None):
@@ -407,7 +564,7 @@ def component_status(component, *, probes=None):
         path = p.home / "Library/LaunchAgents" / (LABEL[component] + ".plist")
         spec = _recognized(p.plist(path, component), component, p.home)
         if not spec:
-            return blocked("unrecognized_launch_profile")
+            return _legacy_status(component, p, r)
         work, managed, endpoint = spec
         r["layout"] = "managed" if managed else "legacy"
         real_work = work.resolve(strict=True)
@@ -487,7 +644,7 @@ def component_status(component, *, probes=None):
 
 def component_version(component, *, probes=None):
     status = component_status(component, probes=probes)
-    result = {k: status[k] for k in ("schema", "ok", "component", "runtime_version", "runtime_revision",
+    result = {k: status[k] for k in ("schema", "ok", "component", "layout", "runtime_version", "runtime_revision",
                                      "version_source", "checkout_revision", "database_revision",
                                      "blockers", "warnings")}
     result["operation"] = component + "_version"
