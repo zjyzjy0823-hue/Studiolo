@@ -271,30 +271,12 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <!-- 迷你拓扑缩略图 + Agent 头像 -->
-                <div class="ws-card-viz">
-                  <svg class="mini-dag" viewBox="0 0 156 38" fill="none" aria-hidden="true">
-                    <path
-                      d="M36 19 C56 19, 58 10, 78 10 M36 19 C56 19, 58 28, 78 28 M100 10 C114 10, 114 19, 130 19 M100 28 C114 28, 114 19, 130 19"
-                      stroke="currentColor"
-                      stroke-opacity="0.22"
-                      stroke-width="1.35"
-                    />
-                    <rect x="6" y="12" width="30" height="14" rx="3" fill="var(--solid)" stroke="currentColor" stroke-opacity="0.25" />
-                    <rect x="6" y="12" width="7" height="14" rx="2" fill="var(--accent)" fill-opacity="0.82" />
-                    <circle cx="89" cy="10" r="6" fill="var(--solid)" stroke="var(--accent)" stroke-width="1.5" />
-                    <circle cx="89" cy="28" r="6" fill="var(--solid)" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="2.5 2" />
-                    <rect x="130" y="12" width="14" height="14" rx="3.5" fill="var(--solid)" stroke="currentColor" stroke-opacity="0.24" />
-                  </svg>
-
-                  <div class="ws-card-avatars" aria-hidden="true">
-                    <span class="mini-av mini-av--opencode" title="OpenCode">
-                      <OpusIcon name="opencode" />
-                    </span>
-                    <span class="mini-av mini-av--hermes" title="Hermes">
-                      <img src="/hermes-agent.png" alt="" />
-                    </span>
-                  </div>
+                <div class="ws-card-viz" aria-label="行动摘要">
+                  <template v-if="ws.latestRunSummary">
+                    <span>{{ ws.latestRunSummary.totalNodeCount }} 个行动节点</span>
+                    <span>{{ ws.latestRunSummary.activeNodeCount }} 个运行中</span>
+                  </template>
+                  <span v-else class="summary-empty">暂无行动摘要</span>
                 </div>
 
                 <div class="ws-card-foot">
@@ -425,7 +407,7 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   background: var(--text);
   color: var(--inv);
-  font-size: 11px;
+  font-size: calc(11px * var(--fs));
   font-weight: 550;
   white-space: nowrap;
   pointer-events: none;

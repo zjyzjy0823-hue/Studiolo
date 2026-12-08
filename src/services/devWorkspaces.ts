@@ -2,6 +2,7 @@ import { apiRequest } from '../api/client'
 import { checkedPlan } from './devPlanDraft'
 import type { BoundWorkspaceRunInput } from './devWorkspaceRun'
 import type { OrchRun, OrchRunDetail } from './orch'
+import type { GraphDraftNode, WorkspaceGraph } from './devWorkspaceGraph'
 
 export type DevWorkspaceCore = { token: string; origin: string }
 export type PageResult<T> = { items: T[]; nextCursor: string | null }
@@ -17,6 +18,7 @@ export interface DevProject {
 }
 
 export interface DevWorkspace {
+  latestRunSummary?: { runId: string | null; stage: string; activeNodeCount: number; totalNodeCount: number; updatedAt: string | null } | null
   id: string
   workspaceId: string
   projectId: string
@@ -116,6 +118,16 @@ export function getDevWorkspace(core: DevWorkspaceCore, workspaceId: string, sig
   return apiRequest<DevWorkspace>(`${base}/workspaces/${encodeURIComponent(workspaceId)}`, { signal }, core.token, core.origin)
 }
 
+export function getWorkspaceGraph(core: DevWorkspaceCore, id: string, generation: number, signal?: AbortSignal) {
+  return apiRequest<WorkspaceGraph>(`${base}/workspaces/${encodeURIComponent(id)}/graph?generation=${generation}`,
+    { signal, cache: 'no-store' }, core.token, core.origin)
+}
+export function putWorkspaceGraph(core: DevWorkspaceCore, id: string, generation: number, expectedRevision: number,
+  nodes: GraphDraftNode[], signal?: AbortSignal) {
+  return apiRequest<WorkspaceGraph>(`${base}/workspaces/${encodeURIComponent(id)}/graph`,
+    { method: 'PUT', body: JSON.stringify({ generation, expectedRevision, nodes }), signal }, core.token, core.origin)
+}
+
 export async function generateDevPlanDraft(core: DevWorkspaceCore, workspaceId: string, goal: string, signal?: AbortSignal) {
   return checkedPlan(await post<unknown>(core, `/workspaces/${encodeURIComponent(workspaceId)}/plan-drafts`, { goal: goal.trim() }, signal))
 }
@@ -124,8 +136,9 @@ export function createDevWorkspace(core: DevWorkspaceCore, data: NewWorkspace, s
   return post<DevWorkspace>(core, '/workspaces', { ...data, pathPolicy: 'worktree' }, signal)
 }
 
-export function listDevCheckouts(core: DevWorkspaceCore, workspaceId: string, options: Pagination = {}) {
-  return page<DevCheckout>(core, `/workspaces/${encodeURIComponent(workspaceId)}/checkouts`, options)
+export function listDevCheckouts(core: DevWorkspaceCore, workspaceId: string, options: Pagination & { dispatchId?: string } = {}) {
+  return page<DevCheckout>(core, `/workspaces/${encodeURIComponent(workspaceId)}/checkouts`, options,
+    options.dispatchId ? { dispatchId: options.dispatchId } : {})
 }
 
 export function archiveDevWorkspace(core: DevWorkspaceCore, workspaceId: string, expectedGeneration: number, signal?: AbortSignal) {
@@ -202,14 +215,19 @@ export function devWorkspaceLocation(search = window.location.search) {
   const query = new URLSearchParams(search)
   const workspaceId = parseSessionUuid(query.get('workspace'))
   const dispatchId = workspaceId ? parseSessionUuid(query.get('session')) : ''
-  return { workspaceId, dispatchId }
+  const rawGen = query.get('generation') ?? ''
+  const generation = /^\d{1,9}$/.test(rawGen) ? Number(rawGen) : 0
+  return { workspaceId, dispatchId, ...(dispatchId && generation > 0 ? { generation } : {}) }
 }
 
-export function setDevWorkspaceLocation(workspaceId: string, dispatchId = '') {
+export function setDevWorkspaceLocation(workspaceId: string, dispatchId = '', generation?: number) {
   const url = new URL(window.location.href)
   if (workspaceId) url.searchParams.set('workspace', workspaceId)
   else url.searchParams.delete('workspace')
   if (workspaceId && dispatchId) url.searchParams.set('session', dispatchId)
   else url.searchParams.delete('session')
+  if (workspaceId && dispatchId && generation && Number.isSafeInteger(generation) && generation > 0) {
+    url.searchParams.set('generation', String(generation))
+  } else url.searchParams.delete('generation')
   window.history.replaceState(window.history.state, '', url)
 }

@@ -315,3 +315,36 @@ test('同一草案项跨编辑、重排和关闭表单重用派工键；不确�
   keys.clear()
   assert.notEqual(keys.forTask('prepare'), first) // explicitly discarded and regenerated
 })
+
+test('单次派工四要素必须一致；缺失或冲突不能回退其他回执', async () => {
+  const {exactCheckout, executionFacts} = await import('../src/services/devWorkspaceGraph.ts')
+  const w={workspaceId:'tenant',id:'ws'}, t={dispatchId:'attempt',checkoutId:'b',workspaceGeneration:1}
+  const row={workspaceId:'tenant',devWorkspaceId:'ws',workspaceGeneration:1,dispatchId:'attempt',id:'b'}
+  for (const attr of Object.keys(row)) {
+    const wrong={...row,[attr]:'other'}
+    assert.equal(exactCheckout([wrong],w,t), null)
+    assert.equal(exactCheckout([wrong,row],w,t), row)
+  }
+  assert.equal(exactCheckout([row],w,null), null)
+  assert.equal(exactCheckout([row],w,{...t,checkoutId:null}), null)
+  for (const status of ['failed','canceled','skipped','succeeded']) {
+    assert.deepEqual(executionFacts({status,startedAt:null,worktreePath:'a',endedAt:'time'}),{started:false,receipt:false})
+  }
+  assert.deepEqual(executionFacts(undefined,{startedAt:'real',receiptReceived:true}),{started:true,receipt:true})
+})
+
+test('画布连线只来自 dependsOn；编辑不回写执行状态，禁止环/悬空依赖与已派工节点覆盖', async () => {
+  const {nextGraphNodes,graphPositions,confirmedDispatchKey} = await import('../src/services/devWorkspaceGraph.ts')
+  const n=(id,deps=[])=>({id,title:id,prompt:'p',acceptanceCriteria:[],dependsOn:deps,agentProvider:'opencode',
+    model:null,sourceTicketId:null,state:'draft',runId:null,taskId:null,attempts:[]})
+  const a=n('a'),b=n('b'),c=n('c',['a','b'])
+  const pos=graphPositions([c,b,a]);assert.deepEqual(pos[0].from,['graph:a','graph:b'])
+  assert.deepEqual(pos[1].from,[]);assert.ok(pos[0].x>pos[1].x)
+  assert.throws(()=>nextGraphNodes([a,b,c],{...a,dependsOn:['c']}),/循环/)
+  assert.throws(()=>nextGraphNodes([a,b,c],'b'),/前置/)
+  assert.throws(()=>nextGraphNodes([{...a,state:'accepted',runId:'1'}],a),/已经派工/)
+  assert.ok(nextGraphNodes([a],b).every(node=>!('state' in node || 'attempts' in node || 'runId' in node)))
+  assert.equal(confirmedDispatchKey("w",1,a.id),confirmedDispatchKey("w",1,a.id));assert.notEqual(confirmedDispatchKey("w",1,a.id),confirmedDispatchKey("w",1,b.id))
+  assert.notEqual(confirmedDispatchKey("w",1,a.id),confirmedDispatchKey("w",2,a.id))
+  assert.notEqual(confirmedDispatchKey("w",1,a.id),confirmedDispatchKey("x",1,a.id))
+})

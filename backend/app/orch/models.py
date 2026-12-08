@@ -19,6 +19,7 @@ class OrchRun(Base):
     initiator_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     title: Mapped[str] = mapped_column(String(200))
     client_run_key: Mapped[str | None] = mapped_column(String(120))
+    create_digest: Mapped[str | None] = mapped_column(String(64))
     project_key: Mapped[str | None] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(20), default="queued")
     budget_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
@@ -34,6 +35,7 @@ class OrchTask(Base):
     __table_args__ = (
         UniqueConstraint("workspace_id", "run_id", "task_key", name="uq_orch_tasks_workspace_run_key"),
         Index("ix_orch_tasks_run_status", "run_id", "status"),
+        Index("uq_orch_graph_task_identity", "workspace_id", "dev_workspace_id", "workspace_generation", "run_id", "id", unique=True),
         ForeignKeyConstraint(("workspace_id", "dev_workspace_id"), ("dev_workspaces.workspace_id", "dev_workspaces.id"),
                              name="fk_orch_tasks_tenant_dev_workspace"),
         CheckConstraint("(dev_workspace_id IS NULL AND workspace_generation IS NULL) OR "

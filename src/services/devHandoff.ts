@@ -1,4 +1,8 @@
 import { ref } from 'vue'
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+import { readTicket, ticketHref } from './devInbox'
+import type { DevWorkspaceCore } from './devWorkspaces'
 
 export type DevTicketType = 'bug' | 'feature' | 'improvement' | 'other'
 
@@ -25,7 +29,18 @@ export const stagedInboxTicket = ref<StagedInboxTicket | null>(null)
 // 本地轻缓存：在后端尚未落库 type/labels 字段前，保留当前会话内新建工单的视觉分类元数据。
 const localTicketMeta = new Map<string, DevTicketVisualMeta>()
 
-export function stageTicketForWorkspace(ticket: Omit<StagedInboxTicket, 'stagedAt'>) {
+const handoffKey = 'studiolo:dev-inbox-handoff:v2'
+let currentScope = ''
+function scopeFor(core: DevWorkspaceCore) {
+  // Fingerprint the exact credential, never store it or trust the fingerprint for authorization.
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([core.origin, core.token]))))
+}
+export function stageTicketForWorkspace(ticket: Omit<StagedInboxTicket, 'stagedAt'>, core?: DevWorkspaceCore | null) {
+  currentScope = core ? scopeFor(core) : ''
+  try {
+    if (currentScope) sessionStorage.setItem(handoffKey, JSON.stringify([currentScope, ticket.id]))
+    else sessionStorage.removeItem(handoffKey)
+  } catch { /* In-memory handoff still works in the same authorized session. */ }
   stagedInboxTicket.value = {
     ...ticket,
     labels: [...ticket.labels],
@@ -35,6 +50,30 @@ export function stageTicketForWorkspace(ticket: Omit<StagedInboxTicket, 'stagedA
 
 export function clearStagedInboxTicket() {
   stagedInboxTicket.value = null
+  currentScope = ''
+  try { sessionStorage.removeItem(handoffKey) } catch { /* storage unavailable */ }
+}
+
+/** On a refresh restore only an ID, then authorize and read its content again in Core. */
+export async function restoreStagedInboxTicket(core: DevWorkspaceCore | null, signal: AbortSignal) {
+  if (!core) { stagedInboxTicket.value = null; currentScope = ''; return }
+  const scope = scopeFor(core)
+  if (currentScope === scope && stagedInboxTicket.value) return
+  stagedInboxTicket.value = null
+  currentScope = scope
+  let id = ''
+  try {
+    const [saved, ref] = JSON.parse(sessionStorage.getItem(handoffKey) || '[]')
+    if (scope === saved && typeof ref === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref)) id = ref
+  } catch { return }
+  if (!id) return
+  try {
+    const t = await readTicket(core, id, signal) as Awaited<ReturnType<typeof readTicket>> & DevTicketVisualMeta
+    if (signal.aborted || currentScope !== scope || t.id !== id) return
+    const body = t.rationale == null ? splitTicketDescription(t.description) : { body: t.description, rationale: t.rationale }
+    stagedInboxTicket.value = { id, title: t.title, description: body.body, rationale: body.rationale,
+      type: t.type ?? 'other', labels: t.labels ?? [], href: ticketHref(id), stagedAt: Date.now() }
+  } catch { /* No authorization or unavailable: never display stale private ticket body. */ }
 }
 
 export function rememberTicketMeta(ticketId: string, meta: DevTicketVisualMeta) {

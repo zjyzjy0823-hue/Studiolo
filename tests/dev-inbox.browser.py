@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import socket
 from urllib.parse import urlsplit
@@ -20,7 +21,7 @@ if os.environ.get("STUDIOLO_DEV_INBOX") != "1":
     raise RuntimeError("Enable the isolated development inbox")
 from app.main import app
 
-DIST = Path.cwd() / "dist"
+DIST = Path(os.environ.get("STUDIOLO_INBOX_SMOKE_DIST", Path.cwd() / "dist"))
 app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="dev_inbox_assets")
 
 
@@ -57,20 +58,38 @@ async def exercise(base):
             user_context = await browser.new_context(viewport={"width": 1280, "height": 850})
             page = await init(user_context, owner)
             await page.goto(base + "/dev-inbox", wait_until="domcontentloaded")
-            await page.get_by_label("标题", exact=True).fill("编译后的浏览器工单")
-            await page.get_by_label("说明", exact=True).fill("保留精确工单链接")
+            await page.get_by_role("button", name="新建工单", exact=True).click()
+            dlg = page.get_by_role("dialog", name="新建工单")
+            await dlg.get_by_role("button", name="Bug 反馈", exact=True).click()
+            await dlg.get_by_label("工单标题", exact=True).fill("编译后的浏览器工单")
+            await dlg.get_by_label("为什么要开这个工单", exact=True).fill("保存结构化动机")
+            await dlg.get_by_label("详细说明", exact=True).fill("保留精确工单链接")
+            await dlg.get_by_role("button", name="os:windows", exact=True).click()
             await page.get_by_role("button", name="创建工单").click()
-            heading = page.get_by_role("heading", name="编译后的浏览器工单", exact=True)
+            heading = page.get_by_role("heading", name=re.compile("编译后的浏览器工单"))
             await expect(heading).to_be_visible()
+            await expect(dlg).not_to_be_visible()
+            await expect(page.get_by_text("保存结构化动机", exact=True)).to_be_visible()
+            await expect(page.locator(".issue-hero").get_by_text("os:windows", exact=True)).to_be_visible()
+            await page.get_by_role("button", name="开始处理", exact=True).click()
+            await expect(page.get_by_role("button", name="退回待处理", exact=True)).to_be_visible()
+            await page.get_by_label("处理中", exact=True).click()
+            await expect(page.locator(".gh-row")).to_have_count(1)
+            await page.get_by_label("工单类型筛选").select_option("feature")
+            await expect(page.locator(".gh-row")).to_have_count(0)
+            await page.get_by_label("工单类型筛选").select_option("bug")
+            await expect(page.locator(".gh-row")).to_have_count(1)
             deep = page.url
             assert "?ticket=" in deep
             await page.get_by_label("跟进备注").fill("第一次跟进")
             await page.get_by_role("button", name="添加备注").click()
             await expect(page.get_by_text("第一次跟进", exact=True)).to_be_visible()
-            # A second tab still holds revision 2 when the first tab resolves the ticket.
+            # A second tab holds the original revision when the first tab resolves the ticket.
             peer = await user_context.new_page()
             await peer.goto(deep)
             await expect(peer.get_by_text("第一次跟进", exact=True)).to_be_visible()
+            await expect(peer.get_by_text("保存结构化动机", exact=True)).to_be_visible()
+            await expect(peer.locator(".issue-hero").get_by_text("os:windows", exact=True)).to_be_visible()
             await page.get_by_role("button", name="标记已处理").click()
             await expect(page.get_by_role("button", name="重新打开", exact=True)).to_be_visible()
             await peer.get_by_role("button", name="标记已处理").click()
@@ -90,7 +109,7 @@ async def exercise(base):
             await expect(stranger.get_by_role("alert")).to_contain_text("无权查看")
             assert await stranger.get_by_text("第一次跟进", exact=True).count() == 0
             assert not errors, errors
-            print("PASS: native ticket create, stable detail link, note, stale second-tab refusal, reopen, mobile-width refresh and foreign-tenant denial.")
+            print("PASS: typed ticket creation, structured metadata, underlying queue filters, stable detail link, note, stale second-tab refusal, reopen, mobile-width refresh and foreign-tenant denial.")
         finally:
             await browser.close()
 

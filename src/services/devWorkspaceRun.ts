@@ -17,6 +17,8 @@ export interface BoundWorkspaceRunInput {
     isolation: 'worktree'
     devWorkspaceId: string
     workspaceGeneration: number
+    actionNodeId?: string
+    graphRevision?: number
     baseSha: string
     payload: { nodeId: string; cwd: string; model: string; prompt: string }
   }]

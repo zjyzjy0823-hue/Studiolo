@@ -137,3 +137,46 @@ class WorkspaceControlLease(Base):
     fence: Mapped[int] = mapped_column(BigInteger)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WorkspaceGraph(Base):
+    """The editable document; execution evidence never lives in this JSON."""
+    __tablename__ = "dev_workspace_graphs"
+    __table_args__ = (
+        ForeignKeyConstraint(("workspace_id", "dev_workspace_id"), ("dev_workspaces.workspace_id", "dev_workspaces.id"),
+                             name="fk_dev_graph_tenant_workspace", ondelete="CASCADE"),
+        CheckConstraint("generation > 0 AND revision >= 1", name="ck_dev_graph_revision"),
+    )
+    workspace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dev_workspace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    generation: Mapped[int] = mapped_column(primary_key=True)
+    revision: Mapped[int] = mapped_column()
+    node_count: Mapped[int] = mapped_column()
+    nodes_json: Mapped[list[dict]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WorkspaceGraphRun(Base):
+    """An immutable, single human confirmation; retries remain attempts of this task."""
+    __tablename__ = "dev_workspace_graph_runs"
+    __table_args__ = (
+        ForeignKeyConstraint(("workspace_id", "dev_workspace_id", "generation"),
+                             ("dev_workspace_graphs.workspace_id", "dev_workspace_graphs.dev_workspace_id",
+                              "dev_workspace_graphs.generation"), name="fk_dev_graph_run_generation", ondelete="CASCADE"),
+        ForeignKeyConstraint(("workspace_id", "source_ticket_id"), ("dev_inbox_tickets.workspace_id", "dev_inbox_tickets.id"),
+                             name="fk_dev_graph_run_ticket"),
+        ForeignKeyConstraint(("workspace_id", "dev_workspace_id", "generation", "run_id", "task_id"),
+                             ("orch_tasks.workspace_id", "orch_tasks.dev_workspace_id", "orch_tasks.workspace_generation",
+                              "orch_tasks.run_id", "orch_tasks.id"), name="fk_dev_graph_run_bound_task", ondelete="CASCADE"),
+        Index("ix_dev_graph_ticket_runs", "workspace_id", "source_ticket_id", "created_at"),
+    )
+    workspace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dev_workspace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    generation: Mapped[int] = mapped_column(primary_key=True)
+    action_node_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_ticket_id: Mapped[str | None] = mapped_column(String(36))
+    graph_revision: Mapped[int] = mapped_column()
+    title: Mapped[str] = mapped_column(String(200))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orch_runs.id", ondelete="CASCADE"), unique=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("orch_tasks.id", ondelete="CASCADE"), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

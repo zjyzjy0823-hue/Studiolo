@@ -217,6 +217,8 @@ function resetView() {
             class="dag-node kind-source"
             :class="{ 'is-selected': node.id === selectedId }"
             :style="{ left: `${node.px}px`, top: `${node.py}px` }"
+            :aria-label="node.label"
+            :data-graph-node="node.id.startsWith('graph:') ? node.id.slice(6) : undefined"
             :aria-pressed="node.id === selectedId"
             @click="emit('select', node.id)"
           >
@@ -238,6 +240,8 @@ function resetView() {
             class="dag-node kind-avatar"
             :class="[`st-${node.status}`, { 'is-selected': node.id === selectedId }]"
             :style="{ left: `${node.px}px`, top: `${node.py}px` }"
+            :aria-label="node.label"
+            :data-graph-node="node.id.startsWith('graph:') ? node.id.slice(6) : undefined"
             :aria-pressed="node.id === selectedId"
             @click="emit('select', node.id)"
           >
@@ -286,6 +290,8 @@ function resetView() {
             class="dag-node kind-tile"
             :class="[`role-${node.role}`, `st-${node.status}`, { 'is-selected': node.id === selectedId }]"
             :style="{ left: `${node.px}px`, top: `${node.py}px` }"
+            :aria-label="node.label"
+            :data-graph-node="node.id.startsWith('graph:') ? node.id.slice(6) : undefined"
             :aria-pressed="node.id === selectedId"
             @click="emit('select', node.id)"
           >
@@ -439,7 +445,7 @@ function resetView() {
   white-space: nowrap;
 }
 .src-copy span {
-  font-size: 10px;
+  font-size: calc(10px * var(--fs));
   color: var(--text-3);
   font-family: var(--font-mono);
   overflow: hidden;
@@ -567,7 +573,7 @@ function resetView() {
   top: calc(100% + 7px);
   left: 50%;
   transform: translateX(-50%);
-  font-size: 11px;
+  font-size: calc(11px * var(--fs));
   font-weight: 560;
   color: var(--text-2);
   white-space: nowrap;
@@ -620,7 +626,7 @@ function resetView() {
   min-width: 24px;
   padding: 0 6px;
   border-radius: 5px;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--fs));
   font-weight: 600;
   color: var(--text-2);
   display: inline-grid;

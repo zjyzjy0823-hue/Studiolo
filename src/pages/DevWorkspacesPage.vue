@@ -15,7 +15,7 @@ import {
 import {
   createWorkspaceDraftKeys, devWorkspaceError, eligibleDevHosts, normalizedCommit, observedFleetRepos,
 } from '../services/devWorkspacePresentation'
-import { clearStagedInboxTicket, stagedInboxTicket } from '../services/devHandoff'
+import { clearStagedInboxTicket, restoreStagedInboxTicket, stagedInboxTicket } from '../services/devHandoff'
 
 defineProps<{ mobile?: boolean }>()
 const emit = defineEmits<{ navigate: [page: string]; action: [message: string]; back: [] }>()
@@ -42,6 +42,7 @@ const checkoutError = ref('')
 const linkError = ref('')
 const sessionRevision = ref(0)
 
+let handoffRead: AbortController | undefined
 let linkRead: AbortController | undefined
 let projectRead: AbortController | undefined
 const workspaceReads = new Map<string, AbortController>()
@@ -232,6 +233,7 @@ function refreshRunEvidence() {
 }
 
 function reset() {
+  handoffRead?.abort()
   linkRead?.abort()
   projectRead?.abort()
   for (const ctrl of workspaceReads.values()) ctrl.abort()
@@ -254,7 +256,12 @@ function reset() {
   keyStore.clear()
 }
 
-watch(core, () => { reset(); void restoreWorkspaceLink() }, { immediate: true, flush: 'sync' })
+watch(core, async route => {
+  reset()
+  const read = handoffRead = new AbortController()
+  await restoreStagedInboxTicket(route, read.signal)
+  if (!read.signal.aborted && core.value === route) void restoreWorkspaceLink()
+}, { immediate: true, flush: 'sync' })
 watch(showArchived, () => {
   for (const p of projects.value) void loadWorkspacesForProject(p.id)
 })

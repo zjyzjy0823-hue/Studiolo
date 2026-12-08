@@ -338,9 +338,12 @@ def record_checkout(
 
 def list_checkouts(
     db: Session, workspace_id: str, dev_workspace_id: str, *, cursor: str | None, limit: int,
+    dispatch_id: str | None = None,
 ) -> tuple[DevWorkspace, list[Checkout], str | None]:
     workspace = get_workspace(db, workspace_id, dev_workspace_id)
     query = select(Checkout).where(Checkout.workspace_id == workspace_id, Checkout.dev_workspace_id == workspace.id)
+    if dispatch_id is not None:
+        query = query.where(Checkout.dispatch_id == dispatch_id)
     if cursor:
         query = query.where(Checkout.id > cursor)
     rows, next_cursor = _limit(list(db.scalars(query.order_by(Checkout.id).limit(limit + 1))), limit)

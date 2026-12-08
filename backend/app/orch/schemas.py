@@ -32,10 +32,17 @@ class TaskInput(_Input):
     dev_workspace_id: UUID | None = None
     workspace_generation: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
 
+    action_node_id: UUID | None = None
+    graph_revision: int | None = Field(default=None, strict=True, ge=1, le=2**31-1)
+
     @model_validator(mode="after")
     def validate_base(self) -> Self:
         if (self.dev_workspace_id is None) != (self.workspace_generation is None):
             raise ValueError("devWorkspaceId and workspaceGeneration are required together")
+        if (self.action_node_id is None) != (self.graph_revision is None):
+            raise ValueError("actionNodeId and graphRevision are required together")
+        if self.action_node_id is not None and self.dev_workspace_id is None:
+            raise ValueError("An action node requires a registered workspace")
         if self.dev_workspace_id is not None and self.isolation != "worktree":
             raise ValueError("Registered workspace requires worktree isolation")
         if self.base_sha is not None:
@@ -55,6 +62,9 @@ class RunInput(_Input):
 
     @model_validator(mode="after")
     def validate_dag(self) -> Self:
+        if any(task.action_node_id for task in self.tasks) and (
+                len(self.tasks) != 1 or not self.client_run_key or self.tasks[0].depends_on):
+            raise ValueError("Confirm one independent graph node with a clientRunKey")
         graph = {task.key: task.depends_on for task in self.tasks}
         if len(graph) != len(self.tasks):
             raise ValueError("Task keys must be unique")

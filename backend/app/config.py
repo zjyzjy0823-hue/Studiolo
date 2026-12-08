@@ -35,6 +35,7 @@ class RuntimeConfig:
     orch_dispatch_enabled: bool = False
     orch_outbox_enabled: bool = False
     dev_inbox_enabled: bool = False
+    dev_agent_tools_enabled: bool = False
     workspace_control_enabled: bool = False
     workspace_handoff_enabled: bool = False
 
@@ -121,6 +122,7 @@ def load_runtime_config(environ: Mapping[str, str] | None = None) -> RuntimeConf
         client_debug_log=environ.get("STUDIOLO_CLIENT_DEBUG_LOG", "false").strip().lower() in ("1", "true", "yes"),
         orch_dispatch_enabled=environ.get("STUDIOLO_ORCH_DISPATCH", "false").strip().lower() in ("1", "true", "yes"),
         orch_outbox_enabled=environ.get("STUDIOLO_ORCH_OUTBOX", "false").strip().lower() in ("1", "true", "yes"),
+        dev_agent_tools_enabled=environ.get("STUDIOLO_DEV_AGENT_TOOLS", "false").strip().lower() in ("1", "true", "yes"),
         dev_inbox_enabled=environ.get("STUDIOLO_DEV_INBOX", "false").strip().lower() in ("1", "true", "yes"),
         workspace_control_enabled=environ.get("STUDIOLO_WORKSPACE_CONTROL", "false").strip().lower() in ("1", "true", "yes"),
         workspace_handoff_enabled=environ.get("STUDIOLO_WORKSPACE_HANDOFF", "false").strip().lower() in ("1", "true", "yes"),

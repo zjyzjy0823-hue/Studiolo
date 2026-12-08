@@ -173,7 +173,7 @@ async def scenario(base, directory):
             stages = dialog.get_by_role("button", name="预填这条任务", exact=True)
             await expect(stages.last).to_be_disabled()
             await stages.first.click()
-            submit_dialog = page.get_by_role("dialog", name="提交隔离任务")
+            submit_dialog = page.get_by_role("form", name="行动节点草稿")
             await expect(submit_dialog.get_by_label("任务标题", exact=True)).to_have_value("人工复核测试包")
             await expect(submit_dialog.get_by_label("任务要求", exact=True)).to_have_value(re.compile(CRITERION))
             model = submit_dialog.get_by_role("combobox", name="OpenCode 模型", exact=True)
@@ -183,6 +183,8 @@ async def scenario(base, directory):
             await expect(submit).to_be_disabled()
             assert node.delivered.empty() and not any(p.split("?")[0] == RUNS for p in requests)
             await model.select_option(MODEL)
+            await expect(submit).to_be_disabled()
+            await submit_dialog.get_by_role("button",name="保存草稿",exact=True).click()
             await expect(submit).to_be_enabled()
             assert node.delivered.empty() and not any(p.split("?")[0] == RUNS for p in requests)
             node.allow_dispatch = True
@@ -193,8 +195,7 @@ async def scenario(base, directory):
             attempt = await asyncio.wait_for(node.delivered.get(), timeout=8)
             assert attempt["devWorkspaceId"] == rows[0]["id"] and attempt["model"] == MODEL
             await submit_dialog.get_by_label("任务标题", exact=True).fill("不应覆盖上次提交")
-            await submit.click()
-            await expect(submit_dialog.get_by_role("alert")).to_contain_text("上次提交的结果尚未确认")
+            await expect(submit).to_be_disabled()
             assert len(posts) == 1
             await restore.click()
             await expect(submit_dialog.get_by_label("任务标题", exact=True)).to_have_value("人工复核测试包")
@@ -206,7 +207,8 @@ async def scenario(base, directory):
             await page.get_by_role("button", name="帮我拆任务", exact=True).click()
             await expect(stages.first).to_be_disabled()
             await dialog.get_by_role("button", name="收起草案", exact=True).click()
-            await page.get_by_role("button", name=re.compile("^Other workspace ")).click()
+            await page.get_by_role("button", name="返回工作区大厅").click()
+            await page.get_by_role("button", name="进入工作区 Other workspace", exact=True).click()
             await expect(page.get_by_role("heading", name="Other workspace", exact=True)).to_be_visible()
             await page.get_by_role("button", name="帮我拆任务", exact=True).click()
             await expect(dialog.get_by_label("工作目标", exact=True)).to_have_value("")

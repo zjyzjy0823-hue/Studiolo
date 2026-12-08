@@ -18,16 +18,8 @@ const emit = defineEmits<{ navigate: [page: string]; action: [message: string]; 
 const fleet = useFleetStore()
 const core = computed(() => fleet.coreWorkspaceRoute)
 
-type OptionalBackendFields = {
-  type?: DevTicketType
-  labels?: string[]
-  rationale?: string | null
-  number?: number | null
-  commentCount?: number | null
-  authorName?: string | null
-}
-type RichSummary = Summary & OptionalBackendFields
-type RichTicket = Ticket & OptionalBackendFields
+type RichSummary = Summary
+type RichTicket = Ticket
 
 const TYPE_META: Record<DevTicketType, { label: string; tone: string; defaultLabel: string }> = {
   bug: { label: 'Bug 反馈', tone: 'bug', defaultLabel: 'bug' },
@@ -49,6 +41,8 @@ const ALL_LABELS = [
 const filter = ref<TicketStatus>('pending')
 const search = ref('')
 const activeLabel = ref('')
+const activeType = ref<DevTicketType | ''>('')
+const structured = ref<boolean | null>(null)
 const rows = ref<RichSummary[]>([])
 const cursor = ref<string | null>(null)
 const queueCounts = ref<Partial<Record<TicketStatus, number>>>({})
@@ -121,7 +115,7 @@ function labelTone(name: string): string {
 }
 
 function ticketLabels(item: RichSummary | RichTicket): string[] {
-  if (Array.isArray(item.labels) && item.labels.length) return item.labels
+  if (Array.isArray(item.labels)) return item.labels
   return readCachedTicketMeta(item.id)?.labels ?? []
 }
 
@@ -147,11 +141,13 @@ const availableFilterLabels = computed(() => {
 })
 
 const filteredRows = computed(() => {
+  if (structured.value === true) return rows.value
   const q = search.value.trim().toLowerCase()
   const lbl = activeLabel.value
   return rows.value.filter(row => {
     const labels = ticketLabels(row)
     if (lbl && !labels.includes(lbl)) return false
+    if (activeType.value && ticketType(row) !== activeType.value) return false
     if (!q) return true
     return row.title.toLowerCase().includes(q)
       || row.id.toLowerCase().includes(q)
@@ -161,10 +157,8 @@ const filteredRows = computed(() => {
 
 const parsedDetail = computed(() => {
   if (!detail.value) return { rationale: '', body: '' }
-  const split = splitTicketDescription(detail.value.description)
-  const rationale = (detail.value.rationale ?? '').trim() || split.rationale
-  const body = detail.value.rationale ? detail.value.description.trim() : split.body
-  return { rationale, body }
+  if (detail.value.rationale != null) return { rationale: detail.value.rationale, body: detail.value.description }
+  return splitTicketDescription(detail.value.description)
 })
 
 const sortedEvents = computed(() => {
@@ -191,6 +185,10 @@ function formatFullTime(value: string): string {
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false })
 }
 
+function attemptHref(workspace: string, session: string, gen: number) {
+  return '/dev-workspaces?' + new URLSearchParams({ workspace, session, generation: String(gen) })
+}
+
 function shortId(id: string): string {
   return id.length > 8 ? id.slice(0, 8) : id
 }
@@ -215,12 +213,15 @@ async function loadList(after: string | null = null) {
     cursor.value = null
   }
   try {
-    const p = await listTickets(c, state, after, req.signal)
+    const p = await listTickets(c, state, after, req.signal, {
+      label: activeLabel.value, type: activeType.value || undefined, q: search.value.trim(),
+    })
     if (req.signal.aborted) return
     const merged = after ? [...rows.value, ...(p.items as RichSummary[])] : (p.items as RichSummary[])
     rows.value = merged
     cursor.value = p.nextCursor
-    queueCounts.value = { ...queueCounts.value, [state]: merged.length }
+    structured.value = p.counts !== undefined
+    queueCounts.value = p.counts ?? {}
     if (!selected.value && merged.length && !props.mobile) {
       select(merged[0].id, false)
     }
@@ -311,6 +312,10 @@ async function openCreateModal() {
 
 function closeCreateModal() {
   if (busy.value) return
+  dismissCreateModal()
+}
+
+function dismissCreateModal() {
   createOpen.value = false
   const dlg = createDlgRef.value
   if (dlg?.open) dlg.close()
@@ -356,21 +361,25 @@ function onDialogCancel(e: Event) {
 async function submitCreate() {
   const c = core.value
   const cleanTitle = createTitle.value.trim()
-  if (!c || busy.value || !cleanTitle) return
-  const composed = composeTicketDescription(createRationale.value, createBody.value)
+  if (!c || busy.value || !cleanTitle || structured.value === null) return
+  // Old Core accepts legacy prose only. Never silently retry a failed structured write as legacy.
+  const fields = structured.value ? {
+    type: createType.value, labels: [...createLabels.value].sort(), rationale: createRationale.value.trim(),
+  } : undefined
+  const composed = fields ? createBody.value.trim() : composeTicketDescription(createRationale.value, createBody.value)
   const req = writeCtrl = new AbortController()
   busy.value = true
   formError.value = ''
   try {
-    const ticket = await createTicket(c, key('create', cleanTitle, composed), cleanTitle, composed, req.signal)
+    const ticket = await createTicket(c, key('create', cleanTitle, composed, JSON.stringify(fields ?? null)), cleanTitle, composed, req.signal, fields)
     if (req.signal.aborted) return
     pending = null
-    rememberTicketMeta(ticket.id, {
+    if (!fields) rememberTicketMeta(ticket.id, {
       type: createType.value,
       labels: createLabels.value,
       rationale: createRationale.value.trim(),
     })
-    closeCreateModal()
+    dismissCreateModal()
     select(ticket.id)
     filter.value = 'pending'
     void loadList()
@@ -411,6 +420,8 @@ async function act(kind: EventKind, explicitTarget?: RichTicket) {
     void loadList()
     if (kind === 'resolve') emit('action', '已标记为已处理')
     else if (kind === 'reopen') emit('action', '已重新打开工单')
+    else if (kind === 'start') emit('action', '已标为处理中（未启动 Agent）')
+    else if (kind === 'defer') emit('action', '已退回待处理')
     else emit('action', '已添加跟进备注')
   } catch (e) {
     if (!req.signal.aborted && selected.value === t.id) actionError.value = failure(e)
@@ -439,24 +450,26 @@ async function rowTransition(row: RichSummary, kind: 'resolve' | 'reopen') {
 async function handoffToWorkspace(row: RichSummary) {
   openMenuId.value = null
   const c = core.value
+  if (!c) return
   let full: RichTicket | null = detail.value && detail.value.id === row.id ? detail.value : null
   if (!full && c) {
     try {
       full = (await readTicket(c, row.id, new AbortController().signal)) as RichTicket
-    } catch {
-      full = null
+    } catch (e) {
+      emit('action', failure(e)); return
     }
   }
-  const split = splitTicketDescription(full?.description ?? '')
+  if (!full || core.value !== c) return
+  const split = full.rationale != null ? { rationale: full.rationale, body: full.description } : splitTicketDescription(full.description)
   stageTicketForWorkspace({
     id: row.id,
     title: full?.title ?? row.title,
-    description: split.body || full?.description || '',
+    description: split.body,
     rationale: (full?.rationale ?? '') || split.rationale,
     labels: ticketLabels(full ?? row),
     type: ticketType(full ?? row),
     href: ticketHref(row.id),
-  })
+  }, c)
   emit('action', '已带入工作区草稿（未启动 Agent）')
   emit('navigate', 'DevWorkspaces')
 }
@@ -467,7 +480,8 @@ async function copyPermalink() {
   try {
     await navigator.clipboard.writeText(href)
   } catch {
-    // 剪贴板权限受限时静默降级
+    emit('action', '无法访问剪贴板，请复制地址栏中的工单链接。')
+    return
   }
   copiedLink.value = true
   if (copyTimer) clearTimeout(copyTimer)
@@ -532,10 +546,13 @@ watch(core, () => {
   rows.value = []
   cursor.value = null
   queueCounts.value = {}
+  structured.value = null
+  filter.value = 'pending'
+  search.value = ''; activeLabel.value = ''; activeType.value = ''
   refresh()
 }, { immediate: true, flush: 'sync' })
 
-watch(filter, () => { void loadList() })
+watch([filter, search, activeLabel, activeType], () => { void loadList() })
 watch(selected, () => {
   note.value = ''
   actionError.value = ''
@@ -607,6 +624,10 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
               </svg>
               <span v-if="queueCounts.pending !== undefined" class="mini-cnt num">{{ queueCounts.pending }}</span>
             </button>
+            <button v-if="structured" type="button" class="state-icon-btn" :aria-pressed="filter === 'active'"
+              aria-label="处理中" data-tip="Active · 处理中" @click="switchFilter('active')">
+              <span aria-hidden="true">◐</span><span class="mini-cnt num">{{ queueCounts.active }}</span>
+            </button>
             <button
               type="button"
               class="state-icon-btn"
@@ -650,9 +671,13 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
             <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
             </svg>
-            <input v-model="search" type="search" aria-label="筛选工单" autocomplete="off" />
+            <input v-model="search" type="search" aria-label="筛选工单" maxlength="160" autocomplete="off" />
           </div>
           <div class="label-filters" role="group" aria-label="标签筛选">
+            <select v-model="activeType" aria-label="工单类型筛选" class="lf-btn">
+              <option value="">全部类型</option>
+              <option v-for="(value, name) in TYPE_META" :key="name" :value="name">{{ value.label }}</option>
+            </select>
             <button
               v-for="lbl in availableFilterLabels"
               :key="lbl"
@@ -689,6 +714,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                     <circle cx="8" cy="8" r="6.1" stroke="currentColor" stroke-width="1.55" />
                     <circle class="ic-core" cx="8" cy="8" r="2.1" fill="currentColor" />
                   </svg>
+                  <span v-else-if="r.status === 'active'" aria-label="处理中">◐</span>
                   <svg v-else class="st-ic closed" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <circle cx="8" cy="8" r="6.1" stroke="currentColor" stroke-width="1.55" />
                     <path class="ic-check" d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" />
@@ -697,8 +723,9 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                 <span class="gh-row-body">
                   <span class="gh-row-title-text">{{ r.title }}</span>
                   <span class="gh-row-labels">
+                    <span v-if="r.type" class="lbl" :class="TYPE_META[r.type].tone">{{ TYPE_META[r.type].label }}</span>
                     <span
-                      v-for="lbl in ticketLabels(r).slice(0, 3)"
+                      v-for="lbl in ticketLabels(r).filter(l => l !== r.type).slice(0, 3)"
                       :key="lbl"
                       class="lbl"
                       :class="labelTone(lbl)"
@@ -707,7 +734,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                   <span class="gh-row-meta">
                     <span class="mono num">{{ r.number ? `#${r.number}` : `#${shortId(r.id)}` }}</span>
                     <span class="meta-author">{{ r.authorName || 'Studiolo 自建' }} · {{ formatRelativeTime(r.createdAt) }}</span>
-                    <span class="mini-stat num">v{{ r.revision }}</span>
+                    <span class="mini-stat num">{{ r.commentCount != null ? r.commentCount + ' 备注' : 'v' + r.revision }}</span>
                   </span>
                 </span>
               </a>
@@ -728,7 +755,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                 </button>
                 <div v-if="openMenuId === r.id" class="row-menu" role="menu">
                   <button
-                    v-if="r.status === 'pending'"
+                    v-if="r.status !== 'resolved'"
                     type="button"
                     role="menuitem"
                     :disabled="busy"
@@ -789,20 +816,22 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                 <span class="issue-num mono num">{{ detail.number ? `#${detail.number}` : `#${shortId(detail.id)}` }}</span>
               </h2>
               <div class="issue-hero-meta">
-                <span class="state-pill animate-pop" :class="detail.status === 'pending' ? 'open' : 'closed'">
+                <span class="state-pill animate-pop" :class="detail.status !== 'resolved' ? 'open' : 'closed'">
                   <svg v-if="detail.status === 'pending'" class="st-ic open" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <circle cx="8" cy="8" r="6.1" stroke="currentColor" stroke-width="1.55" />
                     <circle class="ic-core" cx="8" cy="8" r="2.1" fill="currentColor" />
                   </svg>
+                  <span v-else-if="detail.status === 'active'" aria-hidden="true">◐</span>
                   <svg v-else class="st-ic closed animate-draw" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <circle cx="8" cy="8" r="6.1" stroke="currentColor" stroke-width="1.55" />
                     <path class="ic-check" d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" />
                   </svg>
-                  <span>{{ detail.status === 'pending' ? '待处理' : '已处理' }}</span>
+                  <span>{{ {pending:'待处理',active:'处理中',resolved:'已处理'}[detail.status] }}</span>
                 </span>
                 <span>{{ detail.authorName || 'Studiolo 自建' }} · 第 {{ detail.revision }} 版 · {{ formatFullTime(detail.createdAt) }}</span>
+                <span v-if="detail.type" class="lbl" :class="TYPE_META[detail.type].tone">{{ TYPE_META[detail.type].label }}</span>
                 <span
-                  v-for="lbl in ticketLabels(detail)"
+                  v-for="lbl in ticketLabels(detail).filter(l => l !== detail?.type)"
                   :key="lbl"
                   class="lbl"
                   :class="labelTone(lbl)"
@@ -859,8 +888,8 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                 <article v-if="e.kind === 'note'" class="comment-card" :class="{ 'is-new': e.id === newestEventId }">
                   <div class="comment-card-head">
                     <div class="op-author">
-                      <span class="op-avatar">S</span>
-                      <strong>跟进备注</strong>
+                      <span class="op-avatar">{{ e.authorName?.slice(0,1) || 'S' }}</span>
+                      <strong>{{ e.authorName || 'Studiolo' }} · 跟进备注</strong>
                       <span class="mono num">#{{ e.revision }}</span>
                     </div>
                     <span>{{ formatFullTime(e.createdAt) }}</span>
@@ -879,7 +908,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                     </svg>
                   </span>
                   <div class="tl-event-text">
-                    <b>{{ e.kind === 'resolve' ? '标记已处理' : '重新打开' }}</b>
+                    <b>{{ {resolve:'标记已处理',reopen:'重新打开',start:'开始处理',defer:'退回待处理'}[e.kind] }} · {{ e.authorName || 'Studiolo' }}</b>
                     <span class="mono num">#{{ e.revision }}</span>
                     <span class="faint">{{ formatFullTime(e.createdAt) }}</span>
                   </div>
@@ -887,6 +916,21 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
               </template>
             </div>
 
+            <section v-if="detail.linkedRuns?.length" aria-label="工作区执行记录" class="tl-wrap">
+              <strong>关联工作区执行（最近 100 项）</strong>
+              <article v-for="run in detail.linkedRuns" :key="run.runId" class="comment-card">
+                <div class="comment-card-head">{{ run.title }} · {{ run.workspaceName }} · 第 {{ run.generation }} 代</div>
+                <div class="comment-card-body">
+                  <span v-if="!run.attempts.length">已登记，暂无派工回执</span>
+                  <p v-for="attempt in run.attempts" :key="attempt.dispatchId">
+                    <a :href="attemptHref(run.workspaceId, attempt.dispatchId, run.generation)">
+                      第 {{ attempt.attempt }} 次派工 · {{ attempt.receiptReceived ? '已收到执行回执' : '暂无执行回执' }}
+                    </a>
+                    <span v-if="attempt.headSha"> · 观测到 HEAD {{ attempt.headSha.slice(0, 12) }}</span>
+                  </p>
+                </div>
+              </article>
+            </section>
             <!-- 底部备注编辑器 -->
             <form class="composer-box" @submit.prevent="act('note')">
               <div class="composer-tabs">
@@ -924,13 +968,14 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
               </div>
 
               <div class="composer-foot">
+                <button v-if="structured && detail.status !== 'resolved'" type="button" class="ibtn ibtn-ghost" :disabled="busy || detailLoading" @click="act(detail.status === 'pending' ? 'start' : 'defer')">{{ detail.status === 'pending' ? '开始处理' : '退回待处理' }}</button>
                 <button
                   type="button"
                   class="ibtn ibtn-ghost"
                   :disabled="busy || detailLoading"
-                  @click="act(detail.status === 'pending' ? 'resolve' : 'reopen')"
+                  @click="act(detail.status !== 'resolved' ? 'resolve' : 'reopen')"
                 >
-                  {{ detail.status === 'pending' ? '标记已处理' : '重新打开' }}
+                  {{ detail.status !== 'resolved' ? '标记已处理' : '重新打开' }}
                 </button>
                 <button type="submit" class="ibtn ibtn-create" :disabled="busy || detailLoading || !note.trim()">
                   添加备注
@@ -1044,11 +1089,12 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
               </div>
             </div>
 
+            <p v-if="structured === false" class="inline-alert">当前为旧版 Core，类型和标签仅在本次会话显示，正文与动机会保存。</p>
             <p v-if="formError" class="inline-alert" role="alert">{{ formError }}</p>
 
             <div class="dlg-foot">
               <button type="button" class="ibtn ibtn-ghost" :disabled="busy" @click="closeCreateModal">取消</button>
-              <button type="submit" class="ibtn ibtn-create" :disabled="busy || !createTitle.trim()">
+              <button type="submit" class="ibtn ibtn-create" :disabled="busy || structured === null || !createTitle.trim()">
                 <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
                 <span>{{ busy ? '创建中…' : '创建工单' }}</span>
               </button>
@@ -1209,7 +1255,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
   border-radius: 6px;
   background: var(--text);
   color: var(--inv);
-  font-size: 11px;
+  font-size: calc(11px * var(--fs));
   font-weight: 550;
   white-space: nowrap;
   pointer-events: none;
@@ -1311,7 +1357,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
 .state-icon-btn:hover { background: var(--surface-3); }
 .state-icon-btn:active { transform: scale(.94); }
 .state-icon-btn[aria-pressed="true"] { background: var(--solid); box-shadow: var(--shadow-1); }
-.state-icon-btn .mini-cnt { font-size: 10.5px; font-weight: 650; color: var(--text-3); line-height: 1; }
+.state-icon-btn .mini-cnt { font-size: calc(10.5px * var(--fs)); font-weight: 650; color: var(--text-3); line-height: 1; }
 .state-icon-btn[aria-pressed="true"] .mini-cnt { color: var(--text); }
 
 .filter-strip {
@@ -1588,7 +1634,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
   border-radius: 50%;
   display: inline-grid;
   place-items: center;
-  font-size: 11px;
+  font-size: calc(11px * var(--fs));
   font-weight: 700;
   background: var(--accent-soft);
   color: var(--accent);
@@ -1603,7 +1649,7 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
   border-radius: 6px;
   color: var(--text-3);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--fs));
   cursor: pointer;
   transition: background-color var(--dur-1), color var(--dur-1);
 }

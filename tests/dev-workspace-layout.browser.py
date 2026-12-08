@@ -58,6 +58,8 @@ async def scenario(base):
 
             async def view(workspace, selected):
                 await expect(page.get_by_role("heading", name=workspace["name"], exact=True)).to_be_visible()
+                if not await layout.is_visible():
+                    await page.get_by_role("button", name="工作区更多操作").click()
                 await expect(selected).to_have_attribute("aria-pressed", "true")
 
             def url(row):
@@ -68,48 +70,50 @@ async def scenario(base):
                                      ".map(k => [k, localStorage.getItem(k)])", PREFIX)
 
             async def columns():
-                return await page.locator(".ws-layout-panes").evaluate(
+                return await page.locator(".bottom-split").evaluate(
                     "(el) => getComputedStyle(el).gridTemplateColumns.trim().split(/ +/).length")
             await page.goto(url(a))
-            await view(a, stacked)
-            assert await pref_rows() == []
-            await split.click()
             await view(a, split)
             assert await columns() == 2
+            assert await pref_rows() == []
+            await stacked.click()
+            await view(a, stacked)
+            assert await columns() == 1
             rows = await pref_rows()
-            assert len(rows) == 1 and re.fullmatch(re.escape(PREFIX) + "[a-f0-9]{64}", rows[0][0]) and rows[0][1] == "split"
+            assert len(rows) == 1 and re.fullmatch(re.escape(PREFIX) + "[a-f0-9]{64}", rows[0][0]) and rows[0][1] == "stacked"
             assert all(raw not in rows[0][0] for raw in (owner, base, a["id"], a["workspaceId"]))
 
-            # The stored wide preference stays selected but must not force a narrow viewport to overflow.
             await page.set_viewport_size({"width": 390, "height": 844})
-            await view(a, split)
+            await view(a, stacked)
             assert await columns() == 1
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-            await page.set_viewport_size({"width": 1460, "height": 960})
+            await page.set_viewport_size({"width":1460,"height":960})
             await page.reload()
-            await view(a, split)
-            assert await columns() == 2
+            await view(a, stacked)
+            assert await columns() == 1
 
-            # Selecting a different record must not write the previous workspace's preference.
-            await page.get_by_role("button", name=re.compile("^Layout B ")).click()
-            await view(b, stacked)
+            # Another record/account must not inherit or overwrite A's preference.
+            await page.goto(url(b))
+            await view(b, split)
             assert await pref_rows() == rows
-            await page.get_by_role("button", name=re.compile("^Layout A ")).click()
-            await view(a, split)
             await page.evaluate("token => localStorage.setItem('studiolo:access-token', token)", peer)
             await page.goto(url(affiliate))
-            await view(affiliate, stacked)
+            await view(affiliate, split)
             assert await pref_rows() == rows
             await page.evaluate("token => localStorage.setItem('studiolo:access-token', token)", owner)
             await page.goto(url(a))
+            await view(a, stacked)
+            await split.click()
             await view(a, split)
-            await stacked.click()
-            await view(a, stacked)
             assert await pref_rows() == []
+            await page.set_viewport_size({"width":390,"height":844})
+            assert await columns() == 1
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            await page.set_viewport_size({"width":1460,"height":960})
             await page.reload()
-            await view(a, stacked)
+            await view(a, split)
 
-            # A policy denying our preference alone must leave layout usable in memory.
+            # A policy denying storage still permits this view's temporary choice.
             await page.evaluate("""prefix => {
                 const original = Storage.prototype.setItem;
                 Storage.prototype.setItem = function(key, value) {
@@ -117,12 +121,12 @@ async def scenario(base):
                     return original.call(this, key, value);
                 }
             }""", PREFIX)
-            await split.click()
-            await view(a, split)
+            await stacked.click()
+            await view(a, stacked)
             await expect(page.get_by_text("临时布局，离开此页后不保留。窄屏始终纵向。")).to_be_visible()
             assert await pref_rows() == []
             await page.reload()
-            await view(a, stacked)
+            await view(a, split)
         finally:
             await browser.close()
 

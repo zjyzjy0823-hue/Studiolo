@@ -15,11 +15,11 @@ from ..runtime_mode import require_core_mode
 from ..security import current_user, node_from_token
 from ..tenancy import apply_workspace_scope, workspace_scope
 from ..workspaces import get_personal_workspace
-from . import plan_drafts as planner, service, session_recovery as recovery
+from . import action_graph as graphs, plan_drafts as planner, service, session_recovery as recovery
 from .control_plane import ClaimInput, workspace_control
 from .schemas import (
     ArchiveInput, CheckoutList, CheckoutOut, ExecutionHostList, ExecutionHostOut, ProjectInput, ProjectList, ProjectOut,
-    RenewInput, WorkspaceInput, WorkspaceList, WorkspaceOut,
+    LatestRunSummary, RenewInput, WorkspaceInput, WorkspaceList, WorkspaceOut,
 )
 
 
@@ -118,13 +118,34 @@ def list_workspaces(
             db, tenant, project_id=str(project_id) if project_id else None, include_archived=include_archived,
             cursor=str(cursor) if cursor else None, limit=limit,
         )
-        return WorkspaceList(items=[WorkspaceOut.model_validate(row) for row in rows], next_cursor=next_cursor)
+        summaries = graphs.list_summaries(db, tenant, rows)
+        return WorkspaceList(items=[WorkspaceOut.model_validate(row).model_copy(update={
+            "latest_run_summary": LatestRunSummary.model_validate(summaries[row.id]) if row.id in summaries else None,
+        }) for row in rows], next_cursor=next_cursor)
 
 
 @router.get("/workspaces/{dev_workspace_id}", response_model=WorkspaceOut)
 def read_workspace(dev_workspace_id: UUID, user: User = Depends(current_user), db: Session = Depends(get_db)):
     with _tenant(db, user) as tenant:
         return WorkspaceOut.model_validate(service.get_workspace(db, tenant, str(dev_workspace_id)))
+
+
+@router.get("/workspaces/{dev_workspace_id}/graph", response_model=graphs.GraphOut)
+def read_workspace_graph(dev_workspace_id: UUID, response: Response, generation: int = Query(ge=1, le=2**31-1),
+                         user: User = Depends(current_user), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    with _tenant(db, user) as tenant:
+        return graphs.read_graph(db, tenant, str(dev_workspace_id), generation)
+
+
+@router.put("/workspaces/{dev_workspace_id}/graph", response_model=graphs.GraphOut)
+def save_workspace_graph(dev_workspace_id: UUID, payload: graphs.GraphUpdate, response: Response,
+                         user: User = Depends(current_user), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    with _tenant(db, user) as tenant:
+        result = graphs.save_graph(db, tenant, str(dev_workspace_id), payload)
+        db.commit()
+        return result
 
 
 @router.post("/workspaces/{dev_workspace_id}/plan-drafts", response_model=planner.Draft)
@@ -165,11 +186,13 @@ async def draft_workspace_plan(
 @router.get("/workspaces/{dev_workspace_id}/checkouts", response_model=CheckoutList)
 def list_checkouts(
     dev_workspace_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=100),
+    dispatch_id: UUID | None = Query(None, alias="dispatchId"),
     user: User = Depends(current_user), db: Session = Depends(get_db),
 ):
     with _tenant(db, user) as tenant:
         workspace, rows, next_cursor = service.list_checkouts(
             db, tenant, str(dev_workspace_id), cursor=str(cursor) if cursor else None, limit=limit,
+            dispatch_id=str(dispatch_id) if dispatch_id else None,
         )
         items = [CheckoutOut.model_validate(row).model_copy(update={
             "is_current": workspace.archived_at is None and row.workspace_generation == workspace.generation,

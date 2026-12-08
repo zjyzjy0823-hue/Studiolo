@@ -3,12 +3,15 @@ import { computed, ref } from 'vue'
 import type { AgentNode } from '../../types/fleet'
 import type { DevCheckout, DevWorkspace, WorkspaceSession, WorkspaceSessionRead } from '../../services/devWorkspaces'
 import { checkoutEvidence } from '../../services/devWorkspacePresentation'
+import { exactCheckout, type GraphAttempt } from '../../services/devWorkspaceGraph'
 import type { CanvasNode } from './DevWorkspaceAgentCanvas.vue'
 
 const props = defineProps<{
   workspace: DevWorkspace
   selectedNode: CanvasNode | null
+  target?: { dispatchId: string; checkoutId?: string | null; workspaceGeneration: number } | null
   selectedSession: WorkspaceSession | null
+  graphAttempt?: GraphAttempt | null
   sessionRead: WorkspaceSessionRead | null
   activeRunStatus?: {
     id: string
@@ -18,6 +21,9 @@ const props = defineProps<{
     accepted: boolean
     started: boolean
     receiptReady: boolean
+    dispatchId?: string
+    checkoutId?: string | null
+    generation: number
     failed: boolean
     unknown: boolean
   } | null
@@ -35,17 +41,7 @@ const emit = defineEmits<{
 const copiedPath = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
-const matchedCheckout = computed<DevCheckout | null>(() => {
-  if (props.selectedSession) {
-    const byId = props.checkouts.find(
-      c => c.id === props.selectedSession!.checkoutId || c.dispatchId === props.selectedSession!.dispatchId,
-    )
-    if (byId) return byId
-  }
-  return props.checkouts.find(c => c.isCurrent && c.workspaceGeneration === props.workspace.generation)
-    ?? props.checkouts[0]
-    ?? null
-})
+const matchedCheckout = computed(() => exactCheckout(props.checkouts, props.workspace, props.target))
 
 const evidence = computed(() =>
   matchedCheckout.value ? checkoutEvidence(matchedCheckout.value, props.workspace) : null,
@@ -63,49 +59,23 @@ const targetNodeInfo = computed(() => {
 
 // 严格区分：已接单 / 已执行 / 已收到回执，绝不混为一谈
 const stageStates = computed(() => {
-  const node = props.selectedNode
-  if (!node || node.role === 'source' || node.role === 'draft' || node.role === 'planner') {
-    return {
-      accepted: { cls: '', sub: '尚未向 Core 提交派工' },
-      executed: { cls: '', sub: '等待确认节点运行回执' },
-      receipt: { cls: '', sub: matchedCheckout.value ? '工作区已有历史工作树回执' : '尚无实体工作树回执' },
-    }
-  }
-  if (props.activeRunStatus) {
-    const r = props.activeRunStatus
-    return {
-      accepted: { cls: r.accepted ? 'done' : '', sub: r.accepted ? 'Core 已登记本次派工' : '等待 Core 登记' },
-      executed: {
-        cls: r.failed ? 'fail' : r.unknown ? 'warn' : r.started ? (r.receiptReady ? 'done' : 'active') : '',
-        sub: r.message,
-      },
-      receipt: {
-        cls: r.receiptReady ? (r.failed ? 'fail' : 'done') : (matchedCheckout.value?.state === 'ready' ? 'active' : ''),
-        sub: matchedCheckout.value ? (evidence.value?.label ?? '已收到工作树回执') : '尚未收到最终工作树回执',
-      },
-    }
-  }
+  const r = props.activeRunStatus
   const s = props.selectedSession
-  const st = (s?.dispatchStatus || '').toLowerCase()
-  const finished = ['succeeded', 'completed'].includes(st)
-  const failed = ['failed', 'canceled', 'skipped', 'error'].includes(st)
-  const running = ['running', 'started', 'dispatched'].includes(st)
+  const a = props.graphAttempt
+  const started = r?.started === true || !!a?.startedAt || s?.dispatchStatus === 'running'
+  const received = r?.receiptReady === true || a?.receiptReceived === true
   return {
-    accepted: { cls: s ? 'done' : '', sub: s ? `尝试 #${s.attempt} · Core 已登记` : '未登记' },
-    executed: {
-      cls: finished ? 'done' : failed ? 'fail' : running ? 'active' : 'warn',
-      sub: finished ? 'Core 已收到完成回报' : failed ? `状态：${s?.dispatchStatus}` : running ? '已派发至目标节点' : '状态待核对',
-    },
-    receipt: {
-      cls: matchedCheckout.value?.state === 'ready' ? 'done' : matchedCheckout.value?.state === 'blocked' || matchedCheckout.value?.state === 'missing' ? 'fail' : '',
-      sub: matchedCheckout.value ? (evidence.value?.label ?? '已收到工作树回执') : '未回报工作树目录',
-    },
+    accepted: { cls: r?.accepted || s || a ? 'done' : '', sub: r?.accepted ? 'Core 已登记本次派工' :
+      (s || a) ? `尝试 #${s?.attempt ?? a?.attempt} · Core 已登记` : '未选中已登记的尝试' },
+    executed: { cls: started ? 'active' : '', sub: started ? 'Core 已记录运行开始' :
+      matchedCheckout.value?.state === 'ready' ? '工作树已就绪；尚无运行开始凭据' : '尚无运行开始凭据' },
+    receipt: { cls: received ? 'done' : '', sub: received ? '已收到最终回执' : '暂无可核对的最终回执' },
   }
 })
 
 const shaMatchesPin = computed(() => {
-  if (!matchedCheckout.value?.baseSha || !props.workspace.desiredBaseSha) return null
-  return matchedCheckout.value.baseSha.toLowerCase() === props.workspace.desiredBaseSha.toLowerCase()
+  if (!matchedCheckout.value?.baseSha || !matchedCheckout.value.desiredBaseSha) return null
+  return matchedCheckout.value.baseSha.toLowerCase() === matchedCheckout.value.desiredBaseSha.toLowerCase()
 })
 
 function shortSha(sha: string | null | undefined) {
@@ -122,7 +92,7 @@ async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text)
   } catch {
-    // 忽略无权限环境
+    emit('action', '无法访问剪贴板，未复制。'); return
   }
   copiedPath.value = true
   if (copyTimer) clearTimeout(copyTimer)
@@ -142,21 +112,21 @@ async function copyText(text: string) {
         <div class="v-step" :class="stageStates.accepted.cls">
           <span class="v-dot" />
           <div class="v-copy">
-            <b>已接单</b>
+            <b>派工登记</b>
             <span>{{ stageStates.accepted.sub }}</span>
           </div>
         </div>
         <div class="v-step" :class="stageStates.executed.cls">
           <span class="v-dot" />
           <div class="v-copy">
-            <b>已执行</b>
+            <b>执行开始</b>
             <span>{{ stageStates.executed.sub }}</span>
           </div>
         </div>
         <div class="v-step" :class="stageStates.receipt.cls">
           <span class="v-dot" />
           <div class="v-copy">
-            <b>已收到回执</b>
+            <b>最终回执</b>
             <span>{{ stageStates.receipt.sub }}</span>
           </div>
         </div>
@@ -176,7 +146,7 @@ async function copyText(text: string) {
         </div>
         <div class="row">
           <dt>工作区代数</dt>
-          <dd class="mono num">第 {{ selectedSession?.workspaceGeneration ?? workspace.generation }} 代</dd>
+          <dd class="mono num">第 {{ target?.workspaceGeneration ?? workspace.generation }} 代</dd>
         </div>
         <div v-if="selectedSession?.provider || activeRunStatus" class="row">
           <dt>Agent 提供方</dt>
@@ -209,7 +179,7 @@ async function copyText(text: string) {
 
       <p v-if="checkoutError" class="prop-err" role="alert">{{ checkoutError }}</p>
       <p v-else-if="checkoutLoading && !checkouts.length" class="prop-muted" role="status">正在加载回执…</p>
-      <p v-else-if="!matchedCheckout" class="prop-muted">尚未收到实体工作树回执。</p>
+      <p v-else-if="!matchedCheckout" class="prop-muted">本次暂无可核对的工作树回执。</p>
 
       <dl v-else class="prop-kv">
         <div class="row">
@@ -290,7 +260,7 @@ async function copyText(text: string) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: calc(11px * var(--fs));
   font-weight: 660;
   color: var(--text-3);
   letter-spacing: .04em;
@@ -358,7 +328,7 @@ async function copyText(text: string) {
 
 .prop-kv { display: grid; gap: 9px; margin: 0; }
 .prop-kv .row { display: grid; gap: 2px; }
-.prop-kv dt { font-size: 11px; color: var(--text-3); }
+.prop-kv dt { font-size: calc(11px * var(--fs)); color: var(--text-3); }
 .prop-kv dd {
   margin: 0;
   font-size: calc(12.5px * var(--fs));
@@ -384,7 +354,7 @@ async function copyText(text: string) {
   height: 19px;
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--fs));
   font-weight: 580;
   background: var(--surface-3);
   color: var(--text-2);
@@ -407,7 +377,7 @@ async function copyText(text: string) {
   word-break: break-all;
 }
 .path-copy:hover { color: var(--accent); background: var(--accent-soft); }
-.copy-flag { font-family: var(--font-sans); font-size: 10.5px; color: var(--accent); flex: none; }
+.copy-flag { font-family: var(--font-sans); font-size: calc(10.5px * var(--fs)); color: var(--accent); flex: none; }
 
 .cred-details summary { cursor: pointer; list-style: none; }
 .cred-details summary::-webkit-details-marker { display: none; }

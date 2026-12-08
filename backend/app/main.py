@@ -21,6 +21,7 @@ from .api.data.routes import router as data_router, v1_router as v1_data_router
 from .api.devices.routes import router as devices_router, legacy_router as legacy_devices_router, runtime_router as device_runtime_router
 from .api.websites import router as websites_router
 from .api.agent_actions import router as agent_actions_router
+from .dev_agent_tools.routes import router as dev_agent_tools_router
 from .dev_inbox.routes import router as dev_inbox_router
 from .dev_workspaces.routes import router as dev_workspaces_router
 from .fleet.routes import router as fleet_router, ws_router as fleet_ws_router
@@ -108,7 +109,7 @@ for router in (
     v1_data_router, v1_automation_router, automation_client_router, automation_event_router, settings.router, ledger.router,
     workspace.router, clients.router, client_runtime.router, core.router, sync.router, agent_actions_router,
     fleet_router, fleet_ws_router, space_router, client_space_reads_router, core_space_reads_router, scheduler_router,
-    orch_router, orch_report_router, dev_workspaces_router, dev_inbox_router,
+    orch_router, orch_report_router, dev_workspaces_router, dev_inbox_router, dev_agent_tools_router,
 ):
     app.include_router(router)
 
