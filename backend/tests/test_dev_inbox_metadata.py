@@ -52,7 +52,9 @@ def test_agent_identity_survives_shared_request_keys_without_owner_impersonation
     raw = spec(type="improvement", labels=["ui"])
     human = post(api, raw, owner)
     with workspace_scope(tenant), database() as db:
-        a, b = service.Actor.agent("agent-a", "Hermes A"), service.Actor.agent("agent-b", "Hermes B")
+        scopes = {"ticket:create", "ticket:note"}
+        a = service.Actor.agent("agent-a", "Hermes A", scopes=scopes)
+        b = service.Actor.agent("agent-b", "Hermes B", scopes=scopes)
         t, created = service.create(db, tenant, NewTicket.model_validate(raw), actor=a)
         assert created and t.id != human["id"]
         other, created = service.create(db, tenant, NewTicket.model_validate(raw), actor=b)
@@ -66,7 +68,7 @@ def test_agent_identity_survives_shared_request_keys_without_owner_impersonation
         second, _ = service.append(db, tenant, t.id, b, AddEvent.model_validate(e | {"expectedRevision":2}))
         assert note.id != second.id
         assert service.append(db, tenant, t.id, a, AddEvent.model_validate(e))[0].id == note.id
-        with pytest.raises(RegistryError, match="ticket_agent_note_only"):
+        with pytest.raises(RegistryError, match="scope_denied"):
             service.append(db, tenant, t.id, a, AddEvent.model_validate(event("resolve", 3)))
         agent_ticket = t.id
         db.commit()
@@ -97,7 +99,7 @@ def test_populated_sqlite_upgrade_keeps_uuid_notes_descriptions_and_actor(monkey
                        "(:tid,:wid,'studiolo',:key,'Old ticket',:body,CURRENT_TIMESTAMP,'pending',2)"), values)
         c.execute(text("INSERT INTO dev_inbox_events(id,workspace_id,ticket_id,request_key,kind,note,revision,status,actor_user_id,created_at) VALUES "
                        "(:event,:wid,:tid,:key,'note','existing note',2,'pending',:uid,CURRENT_TIMESTAMP)"), values)
-    command.upgrade(config, "0035_dev_inbox_metadata")
+    command.upgrade(config, "head")
     with Session(engine) as db, workspace_scope(wid):
         t = db.get(Ticket, tid)
         assert (t.description, t.rationale, t.actor_key, t.author_name, t.type, t.comment_count, t.number) == (

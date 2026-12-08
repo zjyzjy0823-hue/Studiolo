@@ -908,7 +908,8 @@ defineExpose({ openCreate: openCreateModal, handleMobileBack })
                     </svg>
                   </span>
                   <div class="tl-event-text">
-                    <b>{{ {resolve:'标记已处理',reopen:'重新打开',start:'开始处理',defer:'退回待处理'}[e.kind] }} · {{ e.authorName || 'Studiolo' }}</b>
+                    <b>{{ {resolve:'标记已处理',reopen:'重新打开',start:'开始处理',defer:'退回待处理',set_labels:'更新标签'}[e.kind] }} · {{ e.authorName || 'Studiolo' }}</b>
+                    <span v-if="e.kind === 'set_labels'">{{ e.previousLabels?.join('、') || '无标签' }} → {{ e.labels?.join('、') || '无标签' }}</span>
                     <span class="mono num">#{{ e.revision }}</span>
                     <span class="faint">{{ formatFullTime(e.createdAt) }}</span>
                   </div>

@@ -24,7 +24,7 @@ from ..models import Agent, User, utcnow
 from ..security import bearer, current_user
 from ..tenancy import apply_workspace_scope, workspace_scope
 from ..utils.time import aware_utc
-from .contract import IssueGrant, TOOLS
+from .contract import IssueGrant, TICKET_EVENTS, TOOLS
 from .models import Call, Grant
 
 
@@ -136,6 +136,11 @@ def dump(value):
     return value.model_dump(mode="json", by_alias=True)
 
 
+def _attempt_summary(attempt):
+    fields = {"dispatchId", "checkoutId", "attempt", "state", "startedAt", "receiptReceived", "headSha"}
+    return {k: v for k, v in attempt.items() if k in fields}
+
+
 def invoke(db, tenant, g, agent, name, args):
     if name == "ticket_list":
         filters = {"type": args.type, "label": args.label, "q": args.q}
@@ -146,14 +151,23 @@ def invoke(db, tenant, g, agent, name, args):
         tid = str(args.ticket_id)
         ticket = dump(TicketDetail.model_validate(inbox.get_ticket(db, tenant, tid)))
         ticket.pop("linkedRuns", None)
+        ticket["permalink"] = f"/dev-inbox?ticket={tid}"
+        if "workspace:receipt:read" in g.scopes and g.dev_workspace_ids:
+            from ..dev_workspaces.action_graph import ticket_links
+            fields = {"workspaceId", "generation", "actionNodeId", "runId", "taskId", "state"}
+            ticket["linkedRuns"] = [
+                {**{k: v for k, v in link.items() if k in fields},
+                 "attempts": [_attempt_summary(a) for a in link["attempts"]]}
+                for link in map(dump, ticket_links(db, tenant, tid, allowed_workspace_ids=g.dev_workspace_ids))
+            ]
         rows, before = inbox.list_events(db, tenant, tid, args.before, args.limit)
         return {"ticket": ticket, "events": [dump(EventsOut.model_validate(e)) for e in rows], "nextBefore": before}
     if name == "ticket_create":
-        t, _ = inbox.create(db, tenant, args, actor=inbox.Actor.agent(agent.id, agent.name))
+        t, _ = inbox.create(db, tenant, args, actor=inbox.Actor.agent(agent.id, agent.name, scopes=g.scopes))
         return {"ticketId": t.id, "revision": t.revision}
-    if name == "ticket_note":
-        data = AddEvent(requestKey=args.request_key, kind="note", note=args.note, expectedRevision=args.expected_revision)
-        e, _ = inbox.append(db, tenant, str(args.ticket_id), inbox.Actor.agent(agent.id, agent.name), data)
+    if name in TICKET_EVENTS:
+        data = AddEvent(kind=TICKET_EVENTS[name][0], **args.model_dump(by_alias=True, exclude={"ticket_id"}))
+        e, _ = inbox.append(db, tenant, str(args.ticket_id), inbox.Actor.agent(agent.id, agent.name, scopes=g.scopes), data)
         return {"ticketId": e.ticket_id, "eventId": e.id, "revision": e.revision}
 
     from ..dev_workspaces.action_graph import DraftNode, GraphUpdate, read_graph, save_graph
@@ -181,9 +195,8 @@ def invoke(db, tenant, g, agent, name, args):
             fields.add("sourceTicketId")
         result["nodes"] = [{k: v for k, v in n.items() if k in fields} for n in graph["nodes"]]
     else:
-        fields = {"dispatchId", "checkoutId", "attempt", "state", "startedAt", "receiptReceived", "headSha"}
-        result["nodes"] = [{"id": n["id"], "attempts": [{k: v for k, v in attempt.items() if k in fields}
-                            for attempt in n.get("attempts", [])]} for n in graph["nodes"]]
+        result["nodes"] = [{"id": n["id"], "attempts": [_attempt_summary(a) for a in n.get("attempts", [])]}
+                           for n in graph["nodes"]]
     return result
 
 

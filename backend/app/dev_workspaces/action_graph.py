@@ -203,13 +203,19 @@ def save_graph(db: Session, tenant: str, dev_id: str, payload: GraphUpdate) -> G
     return read_graph(db, tenant, dev_id, payload.generation)
 
 
-def ticket_links(db: Session, tenant: str, ticket_id: str) -> list[TicketLink]:
+def ticket_links(db: Session, tenant: str, ticket_id: str, *,
+                 allowed_workspace_ids: list[str] | None = None) -> list[TicketLink]:
     _require_scope(tenant)
-    rows = db.execute(select(WorkspaceGraphRun, DevWorkspace.name)
+    query = (select(WorkspaceGraphRun, DevWorkspace.name)
         .join(DevWorkspace, and_(DevWorkspace.id == WorkspaceGraphRun.dev_workspace_id,
                                  DevWorkspace.workspace_id == tenant))
-        .where(WorkspaceGraphRun.workspace_id == tenant, WorkspaceGraphRun.source_ticket_id == ticket_id)
-        .order_by(WorkspaceGraphRun.created_at.desc(), WorkspaceGraphRun.action_node_id).limit(100)).all()
+        .where(WorkspaceGraphRun.workspace_id == tenant, WorkspaceGraphRun.source_ticket_id == ticket_id))
+    # Restrict rows before LIMIT or loading attempts; unrelated links cannot crowd out or leak into the page.
+    if allowed_workspace_ids is not None:
+        if not allowed_workspace_ids:
+            return []
+        query = query.where(WorkspaceGraphRun.dev_workspace_id.in_(allowed_workspace_ids))
+    rows = db.execute(query.order_by(WorkspaceGraphRun.created_at.desc(), WorkspaceGraphRun.action_node_id).limit(100)).all()
     attempts = _attempts(db, tenant, (b for b, _ in rows))
     return [TicketLink(workspace_id=b.dev_workspace_id, workspace_name=name, generation=b.generation,
             action_node_id=b.action_node_id, title=b.title, run_id=b.run_id, task_id=b.task_id,

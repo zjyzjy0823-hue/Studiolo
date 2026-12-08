@@ -1,4 +1,5 @@
 """User-scoped intake only: never dispatches, interprets text, or modifies a provider."""
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
@@ -41,18 +42,23 @@ class Actor:
     kind: Literal["user", "agent"]
     id: str
     name: str
+    scopes: frozenset[str] = frozenset()
 
     @property
     def key(self) -> str:
         return f"{self.kind}:{self.id}"
 
     @classmethod
-    def agent(cls, id: str, name: str):
-        return cls("agent", str(id), name)
+    def agent(cls, id: str, name: str, *, scopes: Iterable[str] = ()):
+        return cls("agent", str(id), name, frozenset(scopes))
 
     @classmethod
     def user(cls, id: int, name: str):
         return cls("user", str(id), name)
+
+    def require_ticket_scope(self, scope: str):
+        if self.kind == "agent" and scope not in self.scopes:
+            raise RegistryError(403, "scope_denied")
 
 
 def _owner(db: Session, tenant: str) -> Actor:
@@ -63,6 +69,7 @@ def _owner(db: Session, tenant: str) -> Actor:
 def create(db: Session, tenant: str, data: NewTicket, *, actor: Actor | None = None) -> tuple[Ticket, bool]:
     tenant = _tenant(tenant)
     actor = actor or _owner(db, tenant)
+    actor.require_ticket_scope("ticket:create")
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     # Serialize all new numbers (and same-key races) before checking the receipt. The insert
     # obtains sqlite's database write lock; PG additionally locks the existing counter row.
@@ -73,7 +80,11 @@ def create(db: Session, tenant: str, data: NewTicket, *, actor: Actor | None = N
     keys = dict(workspace_id=tenant, actor_key=actor.key, source_key=str(data.request_key))
     ticket = db.scalar(select(Ticket).filter_by(**keys))
     if ticket is not None:
-        if (ticket.title, ticket.description, ticket.type, sorted(ticket.labels), ticket.rationale) != (
+        # Labels are now editable. A retried create compares against the labels at creation, not today's.
+        initial = db.scalar(select(TicketEvent.previous_labels).where(TicketEvent.workspace_id == tenant,
+            TicketEvent.ticket_id == ticket.id, TicketEvent.kind == "set_labels").order_by(TicketEvent.revision).limit(1))
+        create_labels = ticket.labels if initial is None else initial
+        if (ticket.title, ticket.description, ticket.type, create_labels, ticket.rationale) != (
             data.title, data.description, data.type, data.labels, data.rationale
         ):
             raise RegistryError(409, "ticket_request_conflict")
@@ -138,22 +149,31 @@ _TRANSITIONS = {("pending", "start"): "active", ("active", "defer"): "pending",
                 ("pending", "resolve"): "resolved", ("active", "resolve"): "resolved",
                 ("resolved", "reopen"): "pending"}
 
+EVENT_SCOPES = {"note": "ticket:note", "start": "ticket:status:write", "defer": "ticket:status:write",
+                "resolve": "ticket:status:write", "reopen": "ticket:status:write", "set_labels": "ticket:labels:write"}
+
 
 def append(db: Session, tenant: str, ticket_id: str, actor: Actor | int, data: AddEvent) -> tuple[TicketEvent, bool]:
-    ticket = get_ticket(db, tenant, ticket_id, lock=True)
     if isinstance(actor, int):
         actor = Actor.user(actor, db.scalars(select(User.username).where(User.id == actor)).one())
-    if actor.kind == "agent" and data.kind != "note":
-        raise RegistryError(403, "ticket_agent_note_only")
+    actor.require_ticket_scope(EVENT_SCOPES[data.kind])
+    ticket = get_ticket(db, tenant, ticket_id, lock=True)
     keys = dict(workspace_id=tenant, ticket_id=ticket_id, actor_key=actor.key, request_key=str(data.request_key))
     old = db.scalar(select(TicketEvent).filter_by(**keys))
     if old is not None:
-        if (old.kind, old.note, old.revision) != (data.kind, data.note, data.expected_revision + 1):
+        if (old.kind, old.note, old.labels, old.revision) != (data.kind, data.note, data.labels, data.expected_revision + 1):
             raise RegistryError(409, "ticket_event_request_conflict")
         return old, False
     if ticket.revision != data.expected_revision:
         raise RegistryError(409, "ticket_revision_changed")
-    if data.kind == "note":
+    previous_labels = None
+    if data.kind == "set_labels":
+        previous_labels = ticket.labels
+        if previous_labels == data.labels:
+            raise RegistryError(409, "ticket_labels_unchanged")
+        current = {row.label: row for row in ticket.label_rows}
+        ticket.label_rows = [current.get(label) or TicketLabel(label=label) for label in data.labels]
+    elif data.kind == "note":
         ticket.comment_count += 1
     else:
         status = _TRANSITIONS.get((ticket.status, data.kind))
@@ -162,7 +182,8 @@ def append(db: Session, tenant: str, ticket_id: str, actor: Actor | int, data: A
         ticket.status = status
     ticket.revision += 1
     ticket.updated_at = utcnow()
-    row = TicketEvent(id=str(uuid4()), kind=data.kind, note=data.note, revision=ticket.revision,
+    row = TicketEvent(id=str(uuid4()), kind=data.kind, note=data.note, previous_labels=previous_labels,
+                      labels=data.labels, revision=ticket.revision,
                       status=ticket.status, author_name=actor.name, created_at=ticket.updated_at,
                       actor_user_id=int(actor.id) if actor.kind == "user" else None, **keys)
     db.add(row)

@@ -25,7 +25,7 @@ class Output(BaseModel):
 
 Status = Literal["pending", "active", "resolved"]
 TicketType = Literal["bug", "feature", "improvement", "other"]
-EventKind = Literal["note", "resolve", "reopen", "start", "defer"]
+EventKind = Literal["note", "resolve", "reopen", "start", "defer", "set_labels"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32), AfterValidator(no_nul)]
 Labels = Annotated[list[Label], Field(max_length=8), AfterValidator(lambda labels: sorted(set(labels)))]
 Search = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160), AfterValidator(no_nul)]
@@ -47,11 +47,14 @@ class AddEvent(Input):
     expected_revision: int = Field(strict=True, ge=1, le=2_147_483_646)
     kind: EventKind
     note: Prose | None = None
+    labels: Labels | None = None
 
     @model_validator(mode="after")
-    def validate_note(self) -> Self:
+    def validate_payload(self) -> Self:
         if (self.kind == "note" and not self.note) or (self.kind != "note" and self.note is not None):
             raise ValueError("Only a note event accepts and requires note text")
+        if (self.kind == "set_labels") != (self.labels is not None):
+            raise ValueError("Only a set_labels event accepts and requires a label list (use [] to clear)")
         return self
 
 
@@ -77,7 +80,7 @@ class TicketSummary(Attribution):
 class TicketDetail(TicketSummary):
     description: str
     rationale: str | None
-    # Only the session-authenticated detail projection adds cross-resource information.
+    # Human detail can include all tenant links; agent detail uses its own grant-filtered projection.
     linked_runs: list[TicketLink] = Field(default_factory=list)
 
 
@@ -86,6 +89,8 @@ class EventsOut(Attribution):
     ticket_id: UUID
     kind: EventKind
     note: str | None
+    previous_labels: list[str] | None = None
+    labels: list[str] | None = None
     revision: int
     status: Status
     created_at: Timestamp
