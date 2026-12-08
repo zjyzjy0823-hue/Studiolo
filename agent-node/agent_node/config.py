@@ -39,6 +39,30 @@ class HermesMediaConfig:
 
 
 @dataclass(frozen=True)
+class HermesManagedNativeConfig:
+    profile_home: Path = field(repr=False)
+    workspace: Path
+
+
+def load_hermes_managed_native(raw: Any, roots: tuple[Path, ...]) -> HermesManagedNativeConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"profileHome", "workspace"}:
+        raise ValueError("Hermes wsManagedNative requires profileHome and workspace")
+    if any(not isinstance(value, str) or not value or "\x00" in value for value in raw.values()):
+        raise ValueError("Hermes managed paths must be nonempty strings")
+    home, work = (Path(raw[key]) for key in ("profileHome", "workspace"))
+    if (not home.is_absolute() or home.name != "studiolo-native-hermes" or home.resolve() != home
+            or not work.is_absolute() or work.resolve() != work
+            or any(home.is_relative_to(root) or root.is_relative_to(home) for root in roots)
+            or home.is_relative_to(work) or work.is_relative_to(home)):
+        raise ValueError("Hermes managed profile must be canonical and outside all Node workspaces")
+    if not work.is_dir():
+        raise ValueError("Hermes managed workspace directory does not exist")
+    return HermesManagedNativeConfig(home, ensure_allowed_path(work, roots))
+
+
+@dataclass(frozen=True)
 class NodeConfig:
     core_url: str
     node_token: str = field(repr=False)

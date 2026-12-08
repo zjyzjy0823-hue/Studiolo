@@ -1,6 +1,6 @@
 """根据节点本地配置统一构建启用的 AgentAdapter 注册表。"""
 
-from ..config import NodeConfig
+from ..config import NodeConfig, load_hermes_managed_native
 from .antigravity import AntigravityAdapter
 from .base import AgentAdapter
 from .codex import CodexAdapter
@@ -36,11 +36,14 @@ def build_adapter_registry(config: NodeConfig) -> dict[str, AgentAdapter]:
             serve_url=hm.get("serveUrl"),
             api_key=hm.get("apiKey"),
         )
+        native = load_hermes_managed_native(hm.get("wsManagedNative"), roots)
+        if native is not None and hm.get("transport", "ws") != "ws":
+            raise ValueError("Hermes wsManagedNative requires the ws transport")
         if hm.get("transport", "ws") == "ws":
             registry["hermes"] = HermesWsAdapter(
                 roots, **common, ws_url=hm.get("wsUrl"), ws_port=hm.get("wsPort"),
                 token_file=hm.get("wsTokenFile"), token=hm.get("wsToken"), media=config.hermes_media,
-                control_socket=hm.get("wsControlSocket"),
+                control_socket=hm.get("wsControlSocket"), managed_native=native,
             )
         else:
             registry["hermes"] = HermesAdapter(roots, **common, mode=str(hm.get("mode") or "acp"))

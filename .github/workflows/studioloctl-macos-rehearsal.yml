@@ -7,6 +7,10 @@ on:
       - 'scripts/studioloctl'
       - 'tests/studioloctl*.py'
       - 'agent-node/agent_node/maintenance.py'
+      - 'agent-node/agent_node/adapters/hermes_*.py'
+      - 'agent-node/agent_node/adapters/registry.py'
+      - 'agent-node/agent_node/config.py'
+      - 'agent-node/requirements.txt'
       - 'agent-adapters/hermes/maintenance/**'
 permissions:
   contents: read
@@ -66,11 +70,11 @@ jobs:
             git -C "$source" apply "$patches/$patch"
           done
           python -m venv "$staging/test-env"
-          "$staging/test-env/bin/python" -m pip install -r "$patches/managed_native_ci_requirements.txt"
+          "$staging/test-env/bin/python" -m pip install -r "$patches/managed_native_ci_requirements.txt" -r "$GITHUB_WORKSPACE/agent-node/requirements.txt"
           echo "HERMES_QA_STAGING=$staging" >> "$GITHUB_ENV"
-      - name: Rehearse with real local Unix socket and synthetic model
+      - name: Rehearse real Node and native Unix socket with a synthetic model
         env:
           TMPDIR: /private/tmp
         run: |
           "$HERMES_QA_STAGING/test-env/bin/python" -B agent-adapters/hermes/maintenance/managed_native_qa.py \
-            "$HERMES_QA_STAGING/hermes-agent-0.23.6" --native-process
+            "$HERMES_QA_STAGING/hermes-agent-0.23.6" --native-process --node-dispatch

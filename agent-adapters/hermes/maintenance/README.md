@@ -43,7 +43,7 @@ python "$ARTIFACT/native_gateway_qa.py" "$HERMES_QA"
 只有跟踪中的操作、运行时任务和 SQLite 的排队/执行中/未知记录都已经结清，才报告这个
 隔离范围内的空闲。控制失联、观测不可靠或设置有变化不得推断可重启。状态仍写
 `wholeGatewayProven: false`；`studioloctl` 不使用它放行生产升级。现有 Node 的
-Dashboard 票据方式、用户现有 Hermes 配置和功能迁移没有在这里验收。
+Dashboard 票据方式保持默认，现有 Hermes 配置和功能迁移没有在这里验收。
 
 ```bash
 git -C "$HERMES_QA" apply --check "$ARTIFACT/hermes-agent-v0.23.6-managed-native.patch"
@@ -57,3 +57,40 @@ WebSocket，只用合成回环模型；测试覆盖拒绝其他入口、忙时�
 重启、旧回执可查及显式解除恢复。第二条再使用真正的本机 Unix socket 和完整启动入口；
 没有该能力时拒绝启动，不能将组件测试替代它。两者都重建临时 HOME、清空继承的凭据，
 不启动或操作正式服务。
+
+### Studiolo Node 显式接入
+
+只在另建的专用原生文本环境中，可在 Node 本地配置添加（路径为示例）：
+
+```json
+{
+  "allowedRoots": ["/home/me/studiolo-text-workspace"],
+  "providers": {
+    "hermes": {
+      "transport": "ws",
+      "wsManagedNative": {
+        "profileHome": "/home/me/studiolo-native-hermes",
+        "workspace": "/home/me/studiolo-text-workspace"
+      }
+    }
+  }
+}
+```
+
+`profileHome` 必须由同一系统用户拥有，不可以加入 `allowedRoots`，也不能与任何工作区
+重叠。Node 验证私有 socket 的对端系统 UID、单一专用 profile、运行实例和 epoch，使用一次性
+票据连接数字回环地址，不跟随跳转、不使用 HTTP 票据，也不回退 Dashboard。仅支持固定模型
+的文本会话及历史，无附件、工具、模型切换、worktree 或原生 Cron。旧配置不设此字段即可保留原行为；
+不要把 `wsUrl`、`wsPort`、`serveUrl`、`wsControlSocket`、任何 Dashboard 票据、API Key
+或 `hermesMedia` 同此专用模式混配。
+
+加入 Node 的测试需同一测试 venv 具备 `agent-node/requirements.txt` 的依赖：
+
+```bash
+python "$ARTIFACT/managed_native_qa.py" "$HERMES_QA" --native-process --node-dispatch
+```
+
+这条命令启动真正的 `python -m agent_node` 与专用 Hermes 原生进程。隔离夹具只提供 Core
+协议收发端和合成回环模型，不代表实际 Core 验收；真实检查 Node 开会话、派发文本、维护中拒接
+新会话、已接任务正常结束，以及在 Hermes 更换实例后仍能读取 Node 派单的原始终态回执和历史。
+省略 `--native-process` 只验证进程内组件，使用测试签票，不能代替 Unix socket 或生产验收。
