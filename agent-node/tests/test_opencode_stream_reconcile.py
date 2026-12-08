@@ -11,6 +11,7 @@ SESSION = "ses-test"
 PROMPT_PATH = f"/api/session/{SESSION}/prompt"
 HISTORY_PATH = f"/api/session/{SESSION}/history"
 TURN_IDS = {"sessionId": SESSION, "runId": "run-1", "requestId": "req-1"}
+ACCEPTED = {"type": "Accepted", "provider": "opencode", **TURN_IDS}
 
 
 def _text_delta():
@@ -88,6 +89,7 @@ def test_closed_v2_stream_reconciles_success_after_watermark(tmp_path, outer, in
         ("GET", HISTORY_PATH, {"limit": "100", "after": "7"}),
     ]
     assert emitted == [
+        ACCEPTED,
         {"type": "TextDelta", "sessionId": SESSION, "runId": "run-1", "text": "hello"},
         {"type": "Completed", **TURN_IDS},
     ]
@@ -105,7 +107,7 @@ def test_closed_v2_stream_reconciles_latest_terminal_failure(tmp_path):
     emitted, requests = _run_turn(tmp_path, [_text_delta()], history)
 
     assert requests[-1] == ("GET", HISTORY_PATH, {"limit": "100"})
-    assert [event["type"] for event in emitted] == ["TextDelta", "Failed"]
+    assert [event["type"] for event in emitted] == ["Accepted", "TextDelta", "Failed"]
     assert emitted[-1] == {
         "type": "Failed", "provider": "opencode", **TURN_IDS, "code": "429", "message": "Model unavailable",
     }
@@ -116,7 +118,7 @@ def test_closed_v2_stream_reconciles_interruption_from_list(tmp_path):
 
     emitted, _ = _run_turn(tmp_path, [], history)
 
-    assert emitted == [{
+    assert emitted == [ACCEPTED, {
         "type": "Failed", "provider": "opencode", **TURN_IDS, "code": "cancelled",
         "message": "已中断当前 OpenCode 任务",
     }]
@@ -137,7 +139,7 @@ def test_closed_v2_stream_falls_back_without_durable_terminal(tmp_path, history)
     emitted, requests = _run_turn(tmp_path, [], history)
 
     assert requests[-1] == ("GET", HISTORY_PATH, {"limit": "100"})
-    assert emitted == [{
+    assert emitted == [ACCEPTED, {
         "type": "Failed", "provider": "opencode", **TURN_IDS, "code": "stream_closed",
         "message": "opencode v2 事件流已关闭但未收到完成信号",
     }]
@@ -150,5 +152,5 @@ def test_v2_stream_terminal_skips_durable_history(tmp_path):
     ])
 
     assert requests == [("GET", "/api/event", {}), ("POST", PROMPT_PATH, {})]
-    assert [event["type"] for event in emitted] == ["TextDelta", "Completed"]
+    assert [event["type"] for event in emitted] == ["Accepted", "TextDelta", "Completed"]
     assert emitted[-1] == {"type": "Completed", **TURN_IDS}

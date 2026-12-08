@@ -1,0 +1,80 @@
+name: Studioloctl macOS rehearsal
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/studioloctl-macos-rehearsal.yml'
+      - 'ops/studioloctl/**'
+      - 'scripts/studioloctl'
+      - 'tests/studioloctl*.py'
+      - 'agent-node/agent_node/maintenance.py'
+      - 'agent-node/agent_node/adapters/hermes_*.py'
+      - 'agent-node/agent_node/adapters/registry.py'
+      - 'agent-node/agent_node/config.py'
+      - 'agent-node/requirements.txt'
+      - 'agent-adapters/hermes/maintenance/**'
+permissions:
+  contents: read
+jobs:
+  disposable-mac:
+    name: Disposable Intel Mac rehearsal
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use a canonical disposable temp directory
+        run: echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
+      - name: Verify native launchd observation of a disposable fixture
+        run: python -B tests/studioloctl-macos-native.integration.py -v
+      - name: Rehearse guarded switches and failed Core recovery with fixture processes
+        run: |
+          python -B -m unittest discover -s ops/studioloctl/tests -v
+          python -B tests/studioloctl-managed.integration.py -v
+      - name: Restore and verify a disposable PostgreSQL backup
+        run: |
+          brew list --versions postgresql@16 || brew install postgresql@16
+          python -B tests/studioloctl.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" -v
+      - name: Restore 0034 and migrate only a second disposable database
+        run: |
+          python -m pip install -r backend/requirements-postgres.txt
+          python -B tests/studioloctl-pg.integration.py --pg-bin "$(brew --prefix postgresql@16)/bin" --app-schema -v RealPG.test_rehearse_legacy_restore_then_migrate_only_the_clone
+  hermes-private-native:
+    name: Hermes isolated native socket on Intel Mac
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare pinned upstream and temporary dependency environment
+        run: |
+          staging="$(mktemp -d "$RUNNER_TEMP/hermes-reference.XXXXXX")"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            'https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/v0.23.6' -o "$staging/hermes.tar.gz"
+          printf '%s  %s\n' bca0f1f0b7a240ae11d0ccda09187701dbd2dab25df52fb8cf20b5cc815b306c "$staging/hermes.tar.gz" | shasum -a 256 -c
+          tar -xzf "$staging/hermes.tar.gz" -C "$staging"
+          source="$staging/hermes-agent-0.23.6"
+          patches="$GITHUB_WORKSPACE/agent-adapters/hermes/maintenance"
+          for patch in hermes-agent-v0.23.6-canonical-maintenance.patch hermes-agent-v0.23.6-managed-native.patch; do
+            git -C "$source" apply --check "$patches/$patch"
+            git -C "$source" apply "$patches/$patch"
+          done
+          python -m venv "$staging/test-env"
+          "$staging/test-env/bin/python" -m pip install -r "$patches/managed_native_ci_requirements.txt" -r "$GITHUB_WORKSPACE/agent-node/requirements.txt"
+          echo "HERMES_QA_STAGING=$staging" >> "$GITHUB_ENV"
+      - name: Rehearse real Node and native Unix socket with a synthetic model
+        env:
+          TMPDIR: /private/tmp
+        run: |
+          "$HERMES_QA_STAGING/test-env/bin/python" -B agent-adapters/hermes/maintenance/managed_native_qa.py \
+            "$HERMES_QA_STAGING/hermes-agent-0.23.6" --native-process --node-dispatch

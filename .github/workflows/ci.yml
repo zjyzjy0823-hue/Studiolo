@@ -63,6 +63,11 @@ jobs:
         working-directory: backend
       - name: Verify unified MCP and legacy stdio entry
         run: python -m pytest -q agent-adapters/mcp/tests
+      - name: Verify offline deployment CLI, MCP and managed transaction fixtures
+        run: |
+          python -IB ops/studioloctl/tests/test_read.py -v
+          python -B tests/studioloctl.integration.py -v
+          python -B tests/studioloctl-managed.integration.py -v
   backend-postgres:
     runs-on: ubuntu-latest
     services:

@@ -255,7 +255,8 @@ class PreviewServer(uvicorn.Server):
 
 
 class PortPreviewManager:
-    def __init__(self) -> None:
+    def __init__(self, *, guard_app=None) -> None:
+        self._guard_app = guard_app
         self._leases: dict[tuple[str, str, int], Preview] = {}
         self._opening: dict[tuple[str, str, int], object] = {}
 
@@ -289,6 +290,8 @@ class PortPreviewManager:
             token = secrets.token_urlsafe(32)
             lifetime = PreviewLifetime(_TTL)
             app = _make_app(host, port, target_port, tls, token, lifetime)
+            if self._guard_app:
+                app = self._guard_app(app)
             server = PreviewServer(uvicorn.Config(app, log_level="warning", access_log=False,
                                                    proxy_headers=False, timeout_graceful_shutdown=2))
             task = asyncio.create_task(server.serve(sockets=[listener]))

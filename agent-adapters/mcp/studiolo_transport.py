@@ -103,10 +103,17 @@ def read_private_config(path):
     cfg = _load_json(raw)
     if isinstance(cfg, dict) and set(cfg) == {"coreUrl", "token"}:
         cfg = {"core": {"url": cfg["coreUrl"], "token": cfg["token"]}}
-    if not isinstance(cfg, dict) or not cfg or cfg.keys() - TOKEN.keys():
-        raise Failure("Expected core and/or local configuration")
+    if not isinstance(cfg, dict) or not cfg or cfg.keys() - (TOKEN.keys() | {"ops"}):
+        raise Failure("Expected a configured core, local or ops group")
     result = {}
     for group, entry in cfg.items():
+        if group == "ops":
+            if (not isinstance(entry, dict) or set(entry) != {"readOnly", "operatorUid"}
+                    or entry["readOnly"] is not True or type(entry["operatorUid"]) is not int
+                    or not 0 < entry["operatorUid"] <= 2**31 - 1):
+                raise Failure("Ops requires an explicit non-root operator UID and read-only mode")
+            result[group] = (entry["operatorUid"],)
+            continue
         if not isinstance(entry, dict) or entry.keys() != {"url", "token"}:
             raise Failure("Invalid connection configuration")
         token = entry["token"]

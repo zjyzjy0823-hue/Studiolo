@@ -24,7 +24,9 @@ import httpx
 import websockets
 from websockets.asyncio.client import ClientConnection
 
-from ..config import HermesMediaConfig, PathOutsideAllowedRootsError, ensure_allowed_path
+from ..config import (
+    HermesManagedNativeConfig, HermesMediaConfig, PathOutsideAllowedRootsError, ensure_allowed_path,
+)
 from ..hermes_media import transcript_attachment_paths
 from ..hermes_process import annotate_background_history, started_background_process
 from ..session_events import (
@@ -37,6 +39,7 @@ from .base import (
 )
 from .base import safe_token_int
 from .hermes import HermesAdapter, _gateway_history, _hermes_context, _HISTORY_LIMIT
+from . import hermes_native
 from .hermes_replay import merge_transcript_snapshot, normalize_gateway_replay, transcript_compaction
 from .jsonrpc import JsonRpcError
 
@@ -275,6 +278,12 @@ def _tool_output(value: Any) -> str | None:
     return json.dumps(value, ensure_ascii=False)
 
 
+class _NativeWebSocket(websockets.connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        # No native bootstrap ticket may leave the verified loopback listener.
+        return exc
+
+
 class HermesWsAdapter(HermesAdapter):
     """Keep Hermes' public adapter contract, including daemon type checks and REST CronPort."""
 
@@ -283,8 +292,15 @@ class HermesWsAdapter(HermesAdapter):
         serve_url: str | None = None, api_key: str | None = None, ws_url: str | None = None,
         ws_port: int | str | None = None, token_file: str | Path | None = None, token: str | None = None,
         media: HermesMediaConfig | None = None, control_socket: str | Path | None = None,
+        managed_native: HermesManagedNativeConfig | None = None,
     ) -> None:
+        if managed_native is not None and any(value is not None for value in (
+            serve_url, api_key, ws_url, ws_port, token_file, token, media, control_socket,
+        )):
+            raise ValueError("Hermes managed native transport cannot use Dashboard credentials or endpoints")
         super().__init__(allowed_roots, command=command, mode=mode, serve_url=serve_url, api_key=api_key)
+        self._managed_native = managed_native
+        self._native_runtime: hermes_native.Runtime | None = None
         if ws_url is None:
             if ws_port is not None:
                 ws_url = f"ws://127.0.0.1:{int(ws_port)}/api/ws"
@@ -361,10 +377,21 @@ class HermesWsAdapter(HermesAdapter):
 
     @asynccontextmanager
     async def _dial(self) -> AsyncIterator[ClientConnection]:
-        url, protocols = await self._credentials()
         options: dict[str, Any] = {"open_timeout": 5, "close_timeout": 1, "max_size": 64 * 1024 * 1024}
         if self._local and "proxy" in signature(websockets.connect).parameters:
             options["proxy"] = None
+        if self._managed_native is not None:
+            runtime, protocols = await asyncio.to_thread(hermes_native.credentials, self._managed_native.profile_home)
+            async with _NativeWebSocket(runtime.ws_url, subprotocols=protocols, **options) as sock:
+                if sock.subprotocol != hermes_native.WS_PROTOCOL:
+                    raise ConnectionError("Managed Hermes did not negotiate the native protocol")
+                self._native_runtime = runtime
+                try:
+                    yield sock
+                finally:
+                    self._native_runtime = None
+            return
+        url, protocols = await self._credentials()
         async with AsyncExitStack() as stack:
             try:
                 socket = await stack.enter_async_context(websockets.connect(url, subprotocols=protocols, **options))
@@ -405,6 +432,11 @@ class HermesWsAdapter(HermesAdapter):
                     try:
                         async with asyncio.timeout(10):
                             ready = await asyncio.shield(connection.ready)
+                        if self._managed_native is not None:
+                            runtime = self._native_runtime
+                            if (runtime is None or ready.get("session_authority") is not True
+                                    or not runtime.matches(await connection.call("runtime.describe", timeout=3))):
+                                raise ConnectionError("Managed Hermes WebSocket authority did not match the native control peer")
                         self._canonical = bool(ready.get("session_authority"))
                         self._epoch = str(ready.get("replay_epoch") or "")
                         with suppress(JsonRpcError):
@@ -514,6 +546,8 @@ class HermesWsAdapter(HermesAdapter):
             generation = result.get("execution_generation")
             info = result.get("info")
             cwd = info.get("cwd") if isinstance(info, dict) else None
+            if self._managed_native is not None:
+                cwd = str(self._managed_workspace(cwd))
             if self.on_session_event and isinstance(runtime_id, str) and runtime_id and isinstance(cwd, str) and cwd:
                 # A subscription's resume also attaches this connection to the live events.
                 with suppress(PathOutsideAllowedRootsError):
@@ -551,13 +585,17 @@ class HermesWsAdapter(HermesAdapter):
     async def probe(self) -> AdapterProbe:
         caps = ("chat", "history", "approval", "worktree", "models", "cron", "files", "diff", "checkpoints",
                 "todos", "context-usage", "context-compact", "session-model", "session-effort")
+        version = "gateway-ws"
+        if self._managed_native is not None:
+            caps = ("chat", "history")
+            version = "gateway-ws-managed-native-text"
         try:
             connection = await self._online(timeout=3)
             await connection.call("gateway.ping", timeout=3)
             status = "ready"
         except (*_TRANSPORT_ERRORS, JsonRpcError):
             status = "unavailable"
-        return AdapterProbe(provider=self.provider, version="gateway-ws", status=status, capabilities=caps)
+        return AdapterProbe(provider=self.provider, version=version, status=status, capabilities=caps)
 
     def _on_frame(self, frame: dict[str, Any]) -> None:
         params = frame.get("params") or {}
@@ -628,7 +666,19 @@ class HermesWsAdapter(HermesAdapter):
         with suppress(ConnectionError):
             await connection.write({"id": rid, "error": {"code": -32601, "message": "Unsupported client request"}})
 
+    def _managed_workspace(self, gateway_cwd: Any) -> Path:
+        native = self._managed_native
+        assert native is not None
+        if gateway_cwd not in (None, "", str(native.profile_home)) or (
+            native.workspace.resolve(strict=True) != native.workspace
+        ):
+            raise PathOutsideAllowedRootsError("Hermes managed profile workspace did not match")
+        return ensure_allowed_path(native.workspace, self.allowed_roots)
+
     def _remember_info(self, sid: str, session: _Session, info: dict[str, Any]) -> None:
+        if self._managed_native is not None:
+            self._session_cwds[sid] = None
+            info = {**info, "cwd": str(self._managed_workspace(info.get("cwd")))}
         session.info.update(info)
         model = info.get("model")
         provider = info.get("provider") or session.info.get("provider")
@@ -815,6 +865,12 @@ class HermesWsAdapter(HermesAdapter):
 
     async def _read_snapshot_transcript(self, stored_id: str) -> list[dict[str, Any]] | None:
         """Fetch raw rows for the epoch snapshot in gateway display order."""
+        if self._managed_native is not None:
+            try:
+                async with asyncio.timeout(10):
+                    return await self._managed_transcript(await self._online(), stored_id)
+            except (*_TRANSPORT_ERRORS, JsonRpcError, ValueError):
+                return None
         if self._canonical:
             rows: deque[dict[str, Any]] = deque()
             params = {"session_id": stored_id, "order": "latest", "limit": _HISTORY_LIMIT}
@@ -940,8 +996,23 @@ class HermesWsAdapter(HermesAdapter):
                     return epoch, frames, incomplete
         return epoch, [], True
 
+    @staticmethod
+    async def _managed_transcript(connection: _GatewayConnection, stored_id: str) -> list[dict[str, Any]]:
+        # This profile intentionally has no generic transcript RPC. Its resume
+        # attaches an existing session only and neither refreshes hooks nor opens work.
+        result = await connection.call("session.resume", {"session_id": stored_id, "omit_messages": False})
+        rows = result.get("messages")
+        if (result.get("session_id") != stored_id or result.get("stored_session_id") != stored_id
+                or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
+            raise ValueError("Invalid managed Hermes transcript")
+        return rows
+
     async def _read_transcript(self, connection: _GatewayConnection, session: _Session,
                                limit: int = _HISTORY_LIMIT, *, attachment_reference: str | None = None) -> list[dict[str, Any]]:
+        if self._managed_native is not None:
+            if attachment_reference is not None:
+                return []
+            return _transcript_history(await self._managed_transcript(connection, session.stored_id))[-limit:]
         rows: deque[dict[str, Any]] = deque()
         history: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -1100,7 +1171,13 @@ class HermesWsAdapter(HermesAdapter):
              "updatedAt": row.get("last_active_at") or row.get("last_active") or row.get("started_at")}
             for row in listing
         ][offset:offset + limit]
-        if not self._canonical and any(not row.get("cwd") for row in rows):
+        if self._managed_native is not None:
+            managed_rows = []
+            for row in rows:
+                with suppress(PathOutsideAllowedRootsError):
+                    managed_rows.append({**row, "cwd": str(self._managed_workspace(row.get("cwd")))})
+            rows = managed_rows
+        elif not self._canonical and any(not row.get("cwd") for row in rows):
             await self._enrich_legacy_list(rows, offset, limit)
         return self._session_summaries(rows)
 
@@ -1128,8 +1205,11 @@ class HermesWsAdapter(HermesAdapter):
 
     async def open_session(self, *, cwd: str, session_id: str | None = None,
                            use_worktree: bool = False) -> dict[str, Any]:
+        native = self._managed_native
+        if native is not None and (use_worktree or ensure_allowed_path(cwd, self.allowed_roots) != self._managed_workspace(None)):
+            raise ValueError("Hermes managed native is text-only and requires its configured workspace")
         connection = await self._online()
-        seed = session_id or f"hermes-{uuid4().hex[:8]}"
+        seed = session_id or (f"hermes-{uuid4().hex}" if native is not None else f"hermes-{uuid4().hex[:8]}")
         path, worktree = prepare_session_dir(cwd, self.allowed_roots, session_id=seed, use_worktree=use_worktree)
         async with self._history_lock:
             if session_id:
@@ -1144,7 +1224,8 @@ class HermesWsAdapter(HermesAdapter):
                 path = self._require_cwd(sid)
             else:
                 # Studiolo is a local desktop UI; "acp" was the old stdio adapter's label before the WS migration.
-                params = {"cwd": str(path), "source": "gui" if self._canonical else "desktop"}
+                params = {"cwd": str(native.profile_home if native else path),
+                          "source": "gui" if self._canonical else "desktop"}
                 params["request_id" if self._canonical else "idempotency_key"] = seed
                 result = await connection.call("session.create", params, timeout=30)
                 sid = result.get("stored_session_id") or result.get("session_id")
@@ -1445,6 +1526,9 @@ class HermesWsAdapter(HermesAdapter):
         attachments: list[dict[str, Any]] | None = None,
         options: dict[str, Any] | None = None,
     ) -> None:
+        native = self._managed_native is not None
+        if native and (attachments or options or not 0 < len(text) <= 32768 or text.lstrip().startswith("/")):
+            raise ValueError("Hermes managed native accepts only plain text without runtime options or attachments")
         sid = session_id
         connection = await self._online()
         turn = _Turn(request_id, emit, request_approval)
@@ -1481,6 +1565,8 @@ class HermesWsAdapter(HermesAdapter):
             params = {"session_id": session.runtime_id, "text": merge_prompt_with_attachments(text, attachments)}
             if canonical:
                 params["submission_id"] = request_id
+                if native:
+                    params["finite"] = True  # Keep the actual final model result in the durable authority receipt.
             else:
                 # Another viewer may start a turn after activate. Never redirect
                 # that viewer's active generation as a side effect of send.
