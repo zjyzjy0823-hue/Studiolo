@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Use a canonical disposable temp directory
+        run: echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
       - name: Verify native launchd observation of a disposable fixture
         run: python -B tests/studioloctl-macos-native.integration.py -v
       - name: Rehearse guarded switches and failed Core recovery with fixture processes
