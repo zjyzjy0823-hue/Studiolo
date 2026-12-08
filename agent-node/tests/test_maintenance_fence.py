@@ -20,6 +20,7 @@ from agent_node.adapters.dsh import DshAdapter
 from agent_node.adapters.hermes import HermesAdapter
 from agent_node.adapters.hermes_ws import HermesWsAdapter
 from agent_node.adapters.mock import MockAdapter
+from agent_node.adapters.opencode import OpenCodeAdapter
 from agent_node.config import DirectTransferConfig, NodeConfig
 from agent_node.daemon import AgentNodeDaemon
 from agent_node.maintenance import MaintenanceFence
@@ -193,6 +194,68 @@ def test_real_orch_nested_prompt_settles_but_independent_reentry_is_refused(setu
                                     '_rpcId':'fixture'}, node_id=s.node_id)
         assert ws.frames[-1] == {'type':'WorkspaceControlResult','_rpcId':'fixture',
                                 'result':{'ok':False,'code':'node_maintenance'}}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["hermes", "opencode"])
+def test_external_adapter_receipt_does_not_prove_gateway_drained(setup, provider):
+    """Real Node admission/receipt boundary; the provider transport is a controlled fixture."""
+    s = setup
+    adapter = (HermesWsAdapter((s.work,)) if provider == "hermes"
+               else OpenCodeAdapter((s.work,), serve_url="http://127.0.0.1:1"))
+    d = node(s, {provider: adapter})
+
+    class Wire:
+        def __init__(self):
+            self.frames = []
+
+        async def send(self, raw):
+            self.frames.append(json.loads(raw))
+
+    async def run():
+        ws = Wire()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def provider_turn(*, session_id, request_id, emit, **_):
+            await emit({"type": "Accepted", "sessionId": session_id, "requestId": request_id})
+            started.set()
+            await finish.wait()
+            await emit({"type": "Completed", "sessionId": session_id, "requestId": request_id})
+
+        adapter.send_prompt = AsyncMock(side_effect=provider_turn)
+
+        def prompt(key):
+            return {"type": "prompt.send", "provider": provider, "sessionId": "fixture-session",
+                    "cwd": str(s.work), "requestId": key, "text": "isolated rehearsal"}
+
+        first = asyncio.create_task(d.handle_command(ws, prompt("first"), node_id=s.node_id))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            nonce = hold(s)
+            d._maintenance.refresh(d._maintenance_idle, s.node_id, time.time())
+            assert json.loads(s.ack.read_text())["idle"] is False
+            await d.handle_command(ws, prompt("second"), node_id=s.node_id)
+            assert any(f["type"] == "Failed" and f.get("requestId") == "second"
+                       and f.get("code") == "node_maintenance" for f in ws.frames)
+            assert adapter.send_prompt.await_count == 1
+
+            finish.set()
+            await asyncio.wait_for(first, 5)
+            assert sum(f["type"] == "Completed" and f.get("requestId") == "first" for f in ws.frames) == 1
+            assert not d._active_runs
+
+            # A completed Node receipt is not proof that another gateway entry
+            # cannot have work. Losing fresh evidence also cannot create proof.
+            for heartbeat in (time.time(), None):
+                d._maintenance.refresh(d._maintenance_idle, s.node_id, heartbeat)
+                ack = json.loads(s.ack.read_text())
+                assert ack["nonce"] == nonce and ack["idle"] is False
+                assert ack["last_heartbeat"] == heartbeat
+        finally:
+            finish.set()
+            if not first.done():
+                await asyncio.wait_for(first, 5)
+
     asyncio.run(run())
 
 
