@@ -1,8 +1,10 @@
 """Hosted rehearsal: one unique user launchd job, no installed service or credentials."""
+import json
 import os
 from pathlib import Path
 import plistlib
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops"))
-from studioloctl import host
+from studioloctl import host, launch, managed
 
 
 @unittest.skipUnless(sys.platform == "darwin", "native test requires a disposable Mac")
@@ -62,6 +64,104 @@ class NativeObservation(unittest.TestCase):
             finally:
                 result = launch("bootout", f"{domain}/{label}")
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_native_switch_with_failed_health_restores_previous_version(self):
+        """Real launchd + release pointers + socket/PID health; tiny HTTP data, no live service."""
+        self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+        self.assertNotEqual(os.getuid(), 0)
+        label = "com.studiolo.qa.switch." + secrets.token_hex(10)
+        old, bad = "a" * 40, "b" * 40
+        # Production launch health uses a fixed port. Do not touch a runner
+        # which already has anything serving that port.
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 8000))
+
+        with tempfile.TemporaryDirectory(prefix="studiolo-native-switch-") as directory:
+            home = Path(directory).resolve()
+            ctl = home / ".studiolo-core/ctl"
+            for child in ("releases", "current", "state", "backups", "runtimes"):
+                (ctl / child).mkdir(mode=0o700, parents=True)
+            ctl.chmod(0o700)
+            pins = {}
+            for revision, claimed, actual in ((old, "1.0.0", "1.0.0"), (bad, "1.0.1", "0.0.1")):
+                rel = ctl / "releases" / revision
+                for file, body in {
+                    "backend/qa_core.py": """from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(PAYLOAD)
+    def log_message(self, *_):
+        pass
+HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
+""".replace("PAYLOAD", repr(json.dumps({"service": "studiolo", "status": "ok",
+                                                                  "version": actual}).encode())),
+                    "backend/migrations/versions/base.py": "revision='qa_base'\ndown_revision=None\n",
+                    "agent-node/qa_marker": "no real provider",
+                }.items():
+                    dest = rel / file
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(body)
+                pins[revision] = {"tree_sha256": managed.digest_release(rel), "core_version": claimed,
+                                  "schema_head": "qa_base"}
+
+            profile = ctl / "profile.json"
+            profile.write_text(json.dumps({"format": 1, "node_id": "01234567-89ab-4def-8123-0123456789ab",
+                                           "releases": pins}))
+            profile.chmod(0o600)
+            pointer = ctl / "current/core"
+            pointer.symlink_to(ctl / "releases" / old)
+            layout = managed.Layout(home)
+
+            def until(probe, timeout=12):
+                end = time.monotonic() + timeout
+                while True:
+                    try:
+                        return probe()
+                    except (managed.Block, OSError):
+                        if time.monotonic() >= end:
+                            raise
+                        time.sleep(.15)
+
+            with mock.patch.dict(launch.LABEL, {"core": label}):
+                plist = layout.plist("core")
+                plist.parent.mkdir(parents=True)
+                plist.write_bytes(plistlib.dumps({"Label": label,
+                    "ProgramArguments": [sys.executable, "-B", "-S", "qa_core.py"],
+                    "WorkingDirectory": str(pointer/"backend"), "RunAtLoad": True, "KeepAlive": True}))
+                plist.chmod(0o600)
+                native = launch.Launch(layout)
+                try:
+                    self.assertIsNone(native.pid("core"))
+                    native.bootstrap("core")
+                    before = until(lambda: native.core(old))
+                    native.bootout("core")
+                    layout.switch("core", bad)
+                    native.bootstrap("core")
+                    candidate = until(lambda: native.live("core", bad))
+                    self.assertNotEqual(candidate, before)
+
+                    def rejected_candidate():
+                        try:
+                            native.core(bad)
+                        except managed.Block as exc:
+                            if str(exc) == "core_health_unverified":
+                                return True
+                            raise
+                        self.fail("wrong release health was incorrectly accepted")
+
+                    self.assertTrue(until(rejected_candidate))
+                    native.bootout("core")
+                    layout.switch("core", old)
+                    native.bootstrap("core")
+                    recovered = until(lambda: native.core(old))
+                    self.assertNotEqual(recovered, candidate)
+                    self.assertEqual(layout.active("core"), old)
+                finally:
+                    # Only the randomly named QA job in this disposable runner.
+                    native.cmd("/bin/launchctl", "bootout", f"{native.domain}/{label}")
 
 
 if __name__ == "__main__":
